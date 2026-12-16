@@ -1,0 +1,58 @@
+/* Skin: aurora — the default.
+
+   Soft radii, flat surfaces, a thin accent marker, modest motion. These values
+   match the :root defaults in tokens.css, restated here so the skin is explicit
+   rather than "whatever the base happens to be" — a change to the base defaults
+   should not silently change what `aurora` means.
+
+   Contract: form and motion only. See docs/ui-skins.md. */
+
+[data-skin="aurora"] {
+  --r-xs: 4px;
+  --r-sm: 7px;
+  --r-md: 11px;
+  --r-lg: 16px;
+  --r-xl: 24px;
+
+  --shadow-1: 0 1px 2px rgb(var(--shadow-color) / calc(0.4 * var(--shadow-strength)));
+  --shadow-2: 0 4px 16px rgb(var(--shadow-color) / calc(0.45 * var(--shadow-strength)));
+  --shadow-3: 0 12px 40px rgb(var(--shadow-color) / calc(0.55 * var(--shadow-strength)));
+
+  --t-fast: 120ms;
+  --t-med: 220ms;
+  --t-slow: 380ms;
+
+  --titlebar-h: 36px;
+  --nowplaying-h: 86px;
+
+  --ctl-size: 34px;
+  --ctl-size-sm: 30px;
+  --ctl-size-primary: 38px;
+  --ctl-radius: var(--r-full);
+  --press-scale: 0.92;
+
+  --skin-ctl-bg: transparent;
+  --skin-ctl-bg-active: var(--bg-hover);
+
+  --row-h: 36px;
+  --art-size-bar: 52px;
+  --art-radius: var(--r-sm);
+  --art-tile-min: 168px;
+  --slider-h: 4px;
+  --slider-thumb: 12px;
+}
+
+/* Compact density. Declared per skin rather than as a shared multiplier: a
+   custom property cannot reference itself (`--x: calc(var(--x) - 4px)` is a
+   cycle and resolves to nothing), and a uniform scale factor would make some
+   skins cramped and others barely changed. Specificity (0,2,0) beats the
+   skin's own (0,1,0). */
+[data-skin="aurora"][data-density="compact"] {
+  --ctl-size: 30px;
+  --ctl-size-sm: 27px;
+  --ctl-size-primary: 34px;
+  --row-h: 30px;
+  --nowplaying-h: 74px;
+  --art-size-bar: 44px;
+  --art-tile-min: 146px;
+}

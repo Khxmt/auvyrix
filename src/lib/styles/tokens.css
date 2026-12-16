@@ -1,0 +1,149 @@
+/* Auvyrix design tokens.
+
+   Four independent appearance axes, each set as an attribute on <html>:
+
+     data-theme    colour              dark (default) | light
+     data-skin     form and motion     aurora (default) | deck | mono
+     data-density  scale               comfortable (default) | compact
+                   (each skin declares its own compact sizes)
+     data-motion   duration override   full (default) | reduced
+
+   A skin may override form and motion tokens only, never a colour token — that
+   separation is what keeps skin x theme from multiplying into a combinatorial
+   stylesheet. The exact list a skin may touch is the token contract in
+   docs/ui-skins.md.
+
+   Keep the brand colours in sync with tools/gen_icons.py. */
+
+:root {
+  /* --- surfaces --- [theme] */
+  --bg-base: #0a0c11;
+  --bg-surface: #141821;
+  --bg-elevated: #1c2230;
+  --bg-sunken: #06080c;
+  --bg-overlay: rgb(10 12 17 / 0.92);
+  --bg-hover: rgb(255 255 255 / 0.045);
+  --bg-press: rgb(255 255 255 / 0.08);
+  --bg-selected: rgb(45 212 191 / 0.12);
+
+  /* --- brand --- [theme] */
+  --accent: #2dd4bf;
+  --accent-alt: #22d3ee;
+  --accent-soft: rgb(45 212 191 / 0.18);
+  --accent-glow: rgb(45 212 191 / 0.35);
+  --accent-gradient: linear-gradient(135deg, var(--accent-alt), var(--accent));
+  --on-accent: #04100e;
+
+  /* --- text --- [theme] */
+  --text: #f2f5fa;
+  --text-muted: #8a93a6;
+  --text-faint: #5a6273;
+
+  /* --- lines --- [theme] */
+  --border: rgb(255 255 255 / 0.07);
+  --border-strong: rgb(255 255 255 / 0.14);
+
+  /* --- status --- [theme] */
+  --danger: #f87171;
+  --warning: #fbbf24;
+  --success: #34d399;
+
+  /* --- radii --- [skin] */
+  --r-xs: 4px;
+  --r-sm: 7px;
+  --r-md: 11px;
+  --r-lg: 16px;
+  --r-xl: 24px;
+  --r-full: 999px;
+
+  /* --- elevation --- [skin geometry, theme colour]
+     Shadows are composed from a theme-supplied colour and strength so that a
+     skin can change elevation without needing a second rule for light mode.
+     A skin overriding these must keep the rgb(var(--shadow-color) / ...) form. */
+  --shadow-color: 0 0 0;
+  --shadow-strength: 1;
+  --shadow-1: 0 1px 2px rgb(var(--shadow-color) / calc(0.4 * var(--shadow-strength)));
+  --shadow-2: 0 4px 16px rgb(var(--shadow-color) / calc(0.45 * var(--shadow-strength)));
+  --shadow-3: 0 12px 40px rgb(var(--shadow-color) / calc(0.55 * var(--shadow-strength)));
+
+  /* --- motion --- [skin, overridden by data-motion]
+     Durations are deliberately short; a player should feel instant, with the
+     spring reserved for direct-manipulation gestures. The reduced-motion
+     collapse lives in reduced-motion.css, which must stay imported last. */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --t-fast: 120ms;
+  --t-med: 220ms;
+  --t-slow: 380ms;
+
+  /* --- layout --- [skin] */
+  --titlebar-h: 36px;
+  --nowplaying-h: 86px;
+  --rail-w: 228px;
+  --rail-w-min: 64px;
+
+  /* --- controls --- [skin; compact sizes are declared per skin]
+     Transport and icon-button geometry. `--press-scale` is a transform, not a
+     size change, so press feedback stays on the compositor. */
+  --ctl-size: 34px;
+  --ctl-size-sm: 30px;
+  --ctl-size-primary: 38px;
+  --ctl-radius: var(--r-full);
+  --press-scale: 0.92;
+
+  /* Control surfaces, composed from theme tokens so a skin never needs a second
+     rule for light mode. */
+  --skin-ctl-bg: transparent;
+  --skin-ctl-bg-active: var(--bg-hover);
+
+  /* --- rows --- [skin; compact size is declared per skin] */
+  --row-h: 36px;
+
+  /* --- artwork --- [skin] */
+  --art-size-bar: 52px;
+  --art-radius: var(--r-sm);
+  /* Smallest acceptable album tile in the browse grid. The grid divides the
+     row evenly, so this sets how many covers fit, not their exact width. Read
+     from script by the virtualized grid, which needs a number to work out
+     which rows are on screen — see src/lib/tokens.ts. */
+  --art-tile-min: 168px;
+
+  /* --- slider --- [skin] */
+  --slider-h: 4px;
+  --slider-thumb: 12px;
+
+  /* --- type --- */
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+}
+
+[data-theme="light"] {
+  --bg-base: #f7f9fc;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-sunken: #eef1f6;
+  --bg-overlay: rgb(255 255 255 / 0.92);
+  --bg-hover: rgb(10 12 17 / 0.04);
+  --bg-press: rgb(10 12 17 / 0.08);
+  --bg-selected: rgb(13 148 136 / 0.12);
+
+  --accent: #0d9488;
+  --accent-alt: #0891b2;
+  --accent-soft: rgb(13 148 136 / 0.14);
+  --accent-glow: rgb(13 148 136 / 0.3);
+  --on-accent: #ffffff;
+
+  --text: #0f1420;
+  --text-muted: #5b6475;
+  --text-faint: #8d95a5;
+
+  --border: rgb(10 12 17 / 0.1);
+  --border-strong: rgb(10 12 17 / 0.18);
+
+  /* Light surfaces need a cooler, much weaker shadow. Setting the colour and
+     strength here means every skin inherits the correction automatically. */
+  --shadow-color: 15 20 32;
+  --shadow-strength: 0.24;
+}

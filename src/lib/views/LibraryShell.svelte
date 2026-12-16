@@ -1,0 +1,255 @@
+<script lang="ts">
+  /** Frame shared by the three library browse screens.
+   *
+   *  Each of Albums, Artists and Genres is a heading, a search box and a list;
+   *  only the list differs. The states around it — an unscanned library, a
+   *  scan in progress, a failed query, a search that replaces the browse —
+   *  are identical, and are handled once here so the three views cannot drift
+   *  into saying different things about the same condition.
+   *
+   *  Search is deliberately global rather than per-view: the index covers
+   *  titles, artists, albums and genres together, so filtering it down to
+   *  "albums only" would hide the track the user is typing the name of. */
+
+  import type { Snippet } from 'svelte';
+  import Icon from '../icons/Icon.svelte';
+  import TrackList from '../TrackList.svelte';
+  import LibraryDetail from './LibraryDetail.svelte';
+  import { library } from '../stores/library.svelte';
+  import { ui } from '../stores/ui.svelte';
+
+  interface Props {
+    title: string;
+    /** Rows in the browse list, for the count line. */
+    count: number;
+    /** Plural noun for the count line — "albums", "artists", "genres". */
+    noun: string;
+    browse: Snippet;
+  }
+
+  let { title, count, noun, browse }: Props = $props();
+
+  const query = $derived(ui.query.trim());
+
+  /** A drill-down covers the browse screen rather than replacing it.
+   *
+   *  Unmounting the list would throw away its scroll position, and coming back
+   *  from one album to the top of a four-thousand-tile grid is not an
+   *  acceptable way to browse. It also gives the shared-element transition
+   *  something to grow out of: the tile is still there, behind the cover. */
+  const drilled = $derived(library.selection !== null);
+
+  // One watcher per mounted library screen, torn down with it. The store
+  // keeps the timer to the life of a running scan.
+  $effect(() => library.watchScan());
+
+  // The search box drives the backend's FTS index, debounced in the store.
+  $effect(() => {
+    library.search(ui.query);
+  });
+
+  /** One line under the heading: what the view holds, or what the library is
+   *  doing instead of holding it. */
+  const summary = $derived.by(() => {
+    if (library.scanning) {
+      const progress = library.scan;
+      const total = progress?.files_total ?? 0;
+      const seen = Math.min(progress?.files_seen ?? 0, total);
+      return total > 0 ? `Scanning — ${seen} of ${total} files` : 'Scanning…';
+    }
+    if (query) {
+      const hits = library.hits.length;
+      return `${hits} ${hits === 1 ? 'result' : 'results'} for “${query}”`;
+    }
+    return `${count} ${count === 1 ? noun.replace(/s$/, '') : noun}`;
+  });
+</script>
+
+<div class="stack">
+  <!-- `inert` rather than only hidden: the list behind the detail must not be
+       reachable by tab or by a screen reader while it is covered. -->
+  <div class="screen" inert={drilled}>
+    <header class="head">
+      <h1>{title}</h1>
+      <p>{summary}</p>
+    </header>
+
+    <div class="search">
+      <Icon name="search" size={15} />
+      <input
+        type="text"
+        bind:value={ui.query}
+        placeholder="Search titles, artists, albums, genres"
+        spellcheck="false"
+        autocomplete="off"
+        aria-label="Search the library"
+      />
+      {#if ui.query !== ''}
+        <button class="clear" onclick={() => (ui.query = '')} aria-label="Clear search">
+          <Icon name="close" size={14} />
+        </button>
+      {/if}
+    </div>
+
+    {#if library.error}
+      <p class="error" role="alert">{library.error}</p>
+    {/if}
+
+    {#if query}
+      {#if library.hits.length > 0}
+        <TrackList
+          tracks={library.hits}
+          source="Search: {query}"
+          showArtwork
+          label="Search results"
+        />
+      {:else}
+        <div class="empty">
+          <Icon name="search" size={36} weight={1.4} />
+          <p>{library.searching ? 'Searching…' : `Nothing matches “${query}”.`}</p>
+        </div>
+      {/if}
+    {:else if library.isEmpty && !library.scanning}
+      <div class="empty">
+        <Icon name="folder" size={36} weight={1.4} />
+        <p>No music indexed yet.</p>
+        <button class="link" onclick={() => ui.go('settings')}>
+          Add a music folder in Settings
+        </button>
+      </div>
+    {:else if count === 0 && library.loading}
+      <div class="empty">
+        <Icon name="waveform" size={36} weight={1.4} />
+        <p>Loading…</p>
+      </div>
+    {:else}
+      {@render browse()}
+    {/if}
+  </div>
+
+  {#if library.selection}
+    <div class="over">
+      <LibraryDetail selection={library.selection} />
+    </div>
+  {/if}
+</div>
+
+<style>
+  .stack {
+    position: relative;
+    height: 100%;
+  }
+
+  .over {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    background: var(--bg-sunken);
+  }
+
+  .screen {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 22px 24px 0;
+    gap: 12px;
+  }
+
+  .head {
+    flex: none;
+  }
+
+  h1 {
+    font-family: var(--font-display);
+    font-size: 22px;
+  }
+
+  .head p {
+    margin: 2px 0 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .search {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex: none;
+    padding: 0 12px;
+    height: calc(var(--ctl-size) + 6px);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    color: var(--text-faint);
+  }
+
+  .search:focus-within {
+    border-color: var(--accent);
+  }
+
+  input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: none;
+    outline: none;
+    font-size: 13px;
+    color: var(--text);
+  }
+
+  input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .clear {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--r-full);
+    color: var(--text-faint);
+  }
+
+  .clear:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .error {
+    flex: none;
+    margin: 0;
+    padding: 9px 12px;
+    border-radius: var(--r-sm);
+    background: color-mix(in oklab, var(--danger) 14%, transparent);
+    color: var(--danger);
+    font-size: 12.5px;
+  }
+
+  .empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    color: var(--text-faint);
+  }
+
+  .empty p {
+    margin: 0;
+    font-size: 13px;
+  }
+
+  .link {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .link:hover {
+    text-decoration: underline;
+  }
+</style>

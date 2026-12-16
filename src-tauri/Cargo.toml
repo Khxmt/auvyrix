@@ -1,0 +1,98 @@
+[package]
+name = "auvyrix"
+version = "0.1.0"
+description = "Bit-perfect lossless music player for Windows"
+authors = ["Auvyrix contributors"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/auvyrix/auvyrix"
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+# Tauri convention: the app lives in a lib so integration tests can link it.
+name = "auvyrix_lib"
+# `rlib` only. Tauri's template also asks for `staticlib` and `cdylib`, which exist
+# for the iOS and Android targets; this is a Windows desktop app and `main.rs` links
+# the rlib, so nothing ever consumed them. They also broke the build: linking the
+# cdylib on MSVC failed with `unresolved external symbol anon.<hash>.N.llvm.<id>`,
+# LLVM-private constants belonging to generic instantiations shared in from
+# `symphonia-core` and `zune-jpeg`, which the DLL link cannot resolve across
+# codegen units. Dropping the two unused crate types removes the link step
+# entirely and takes a multi-minute DLL and static archive off every build.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = ["protocol-asset"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# --- audio engine ---
+symphonia = { version = "0.6.1", features = ["aac", "alac", "mpa", "isomp4", "caf", "aiff"] }
+cpal = "0.18.2"
+crossbeam-channel = "0.5.17"
+parking_lot = "0.13.0"
+
+# --- library ---
+# SQLite compiled in rather than linked from the system: one engine on every
+# machine, and FTS5 guaranteed present. MIT; SQLite itself is public domain.
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+# Tag reading. Symphonia exposes tags too, but lofty handles more of the
+# real-world mess — multi-value fields, ID3 inside FLAC, MP4 freeform atoms.
+# MIT/Apache-2.0.
+lofty = "0.24.0"
+# Directory walk with symlink control and a depth limit. Unlicense/MIT.
+walkdir = "3.1.1"
+# Data-parallel tag reads during a scan; the walk stays serial. MIT/Apache-2.0.
+rayon = "1.12.0"
+# Filesystem watch for the incremental rescan. CC0-1.0/Artistic-2.0.
+notify = "8.2.1"
+# Thumbnail decode and resize. Only the two formats cover art actually uses, so
+# the dependency tree stays small and fewer parsers see untrusted bytes.
+# MIT/Apache-2.0.
+image = { version = "0.25.9", default-features = false, features = ["jpeg", "png"] }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28.0"
+# Direct WASAPI render-client access (GetBuffer/ReleaseBuffer) for the
+# exclusive hot path, bypassing the wasapi crate's staging-copy helper.
+# Same version wasapi itself uses, so this adds no new crate to the tree.
+# MIT/Apache-2.0.
+windows = { version = "0.62.2", features = ["Win32_Media_Audio"] }
+
+[dev-dependencies]
+# Temp directories for the settings round-trip tests. MIT/Apache-2.0.
+tempfile = "3.23.0"
+
+[features]
+# Tauri's custom-protocol is enabled by `tauri build`; dev builds use the dev server.
+custom-protocol = ["tauri/custom-protocol"]
+# The synthetic-library seeder and the phase 4 measurement test. Available in a
+# debug build without this, since `library::bench` is also gated on
+# `debug_assertions`; the feature exists so the measurement can be taken in a
+# *release* build, where the query timings are the ones a user actually sees.
+# It does not expose the Tauri commands — those stay debug-only, because they
+# write invented rows into a real library. Off by default; never enabled by a
+# shipped build.
+bench = []
+
+[profile.release]
+# Audio DSP benefits measurably from LTO + a single codegen unit.
+lto = true
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+strip = true
+
+[profile.dev]
+# Debug builds must still decode audio in real time, or playback stutters while developing.
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

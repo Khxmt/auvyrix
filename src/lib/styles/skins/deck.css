@@ -1,0 +1,65 @@
+/* Skin: deck — art-forward and tactile.
+
+   An original design in the idiom of a dense mobile player: artwork is the
+   largest thing on screen, transport buttons are big enough to hit without
+   looking, and every press has a visible response. It shares no layout, drawing
+   or string with any proprietary player — see CONTRIBUTING.md.
+
+   Contract: form and motion only. See docs/ui-skins.md. */
+
+[data-skin="deck"] {
+  /* Rounder than aurora throughout; controls are fully circular. */
+  --r-xs: 6px;
+  --r-sm: 10px;
+  --r-md: 16px;
+  --r-lg: 22px;
+  --r-xl: 30px;
+
+  /* Controls sit above their surface rather than in it. Composed from the
+     theme's shadow colour, so this stays correct in light mode. */
+  --shadow-1: 0 2px 5px rgb(var(--shadow-color) / calc(0.5 * var(--shadow-strength)));
+  --shadow-2: 0 8px 26px rgb(var(--shadow-color) / calc(0.58 * var(--shadow-strength)));
+  --shadow-3: 0 20px 56px rgb(var(--shadow-color) / calc(0.68 * var(--shadow-strength)));
+
+  /* Slightly slower, with the spring doing the work. Direct manipulation and
+     press feedback both read as physical rather than instant. */
+  --ease-out: cubic-bezier(0.2, 0.9, 0.3, 1);
+  --ease-spring: cubic-bezier(0.3, 1.55, 0.6, 1);
+  --t-fast: 150ms;
+  --t-med: 280ms;
+  --t-slow: 440ms;
+
+  /* A taller bar, because the artwork inside it is the point. */
+  --nowplaying-h: 104px;
+  --art-size-bar: 72px;
+  --art-radius: var(--r-md);
+  --art-tile-min: 212px;
+
+  /* Chunky transport. The primary button is deliberately oversized. */
+  --ctl-size: 42px;
+  --ctl-size-sm: 36px;
+  --ctl-size-primary: 54px;
+  --ctl-radius: var(--r-full);
+  --press-scale: 0.86;
+
+  /* Every icon button carries a visible surface, not just a hover state. */
+  --skin-ctl-bg: color-mix(in oklab, var(--text) 7%, transparent);
+  --skin-ctl-bg-active: color-mix(in oklab, var(--text) 14%, transparent);
+
+  --row-h: 46px;
+
+  /* A thicker track that is easier to grab mid-scrub. */
+  --slider-h: 6px;
+  --slider-thumb: 16px;
+}
+
+/* Compact density: smaller, but still the chunkiest of the three. */
+[data-skin="deck"][data-density="compact"] {
+  --ctl-size: 36px;
+  --ctl-size-sm: 32px;
+  --ctl-size-primary: 46px;
+  --row-h: 38px;
+  --nowplaying-h: 88px;
+  --art-size-bar: 60px;
+  --art-tile-min: 182px;
+}

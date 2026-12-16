@@ -1,0 +1,428 @@
+//! Media library.
+//!
+//! Two ways in, deliberately:
+//!
+//! - [`list_folder`] reads one directory straight from disk. No database, no
+//!   tags, no artwork. It is what the Folders view browses with, and it keeps
+//!   working on a folder that was never scanned — a plugged-in drive should be
+//!   playable before it is indexed.
+//! - [`db`] + [`scanner`] are the library proper: tags, artwork, search, and
+//!   an incremental rescan driven by [`watcher`].
+//!
+//! Treat everything here as untrusted input. Paths come from the webview,
+//! directory contents come from the user's disk, and tags come from files
+//! written by other software — so listings are bounded, walks do not follow
+//! symlinks, tag strings are capped, and artwork is size-limited before any
+//! decoder sees it.
+
+pub mod artwork;
+/// Synthetic libraries for the phase 4 frame-rate measurement.
+///
+/// Present in a debug build, and in a release build only when the `bench`
+/// feature is on — which is how the query timings get measured at the
+/// optimisation level a user actually runs. The Tauri commands that drive it
+/// stay `debug_assertions`-only regardless, so no shipped binary can write
+/// invented rows into a real library.
+#[cfg(any(debug_assertions, feature = "bench"))]
+pub mod bench;
+pub mod db;
+pub mod scanner;
+pub mod tags;
+pub mod watcher;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use serde::Serialize;
+
+/// Handle to the indexed library: the query connection, the one scan allowed
+/// at a time, and the watch that triggers rescans.
+///
+/// Held as `Arc<Library>` in Tauri state. The `Arc` is not decoration — the
+/// filesystem watcher needs to ask for a rescan, and a `Weak<Library>` lets it
+/// do that without an `AppHandle` and without keeping the library alive past
+/// shutdown.
+///
+/// Two connections exist by design. Queries take the mutex here; a scan opens
+/// its own on its own thread. `Connection` is not `Sync`, and WAL mode means
+/// the scanner's writes never block a browse — which is the whole reason a
+/// scan can run while the user keeps using the app.
+pub struct Library {
+    db: Mutex<Connection>,
+    db_path: PathBuf,
+    cache_dir: PathBuf,
+    scan: scanner::SharedScanState,
+    /// Dropping the watcher unsubscribes, so replacing the roots means
+    /// replacing what is in here.
+    watcher: Mutex<Option<watcher::LibraryWatcher>>,
+}
+
+impl Library {
+    /// Open the database (creating and migrating it if needed) and prepare the
+    /// artwork cache directory.
+    pub fn open(db_path: &Path, cache_dir: &Path) -> Result<Self, db::DbError> {
+        let conn = db::open(db_path)?;
+        Ok(Self {
+            db: Mutex::new(conn),
+            db_path: db_path.to_path_buf(),
+            cache_dir: cache_dir.to_path_buf(),
+            scan: Arc::new(scanner::ScanState::default()),
+            watcher: Mutex::new(None),
+        })
+    }
+
+    /// Open the library, falling back to an in-memory database if the file
+    /// cannot be used.
+    ///
+    /// Never fails, for the same reason [`settings::load_from`] never fails: a
+    /// broken file must not stop the app from starting. A *corrupt* database
+    /// is moved aside and recreated, because a library is a rescan away and
+    /// keeping an unreadable file would mean failing forever. A database from
+    /// a **newer build** is left strictly alone — the user downgraded, and
+    /// deleting their library over it would be the worse mistake.
+    ///
+    /// [`settings::load_from`]: crate::settings::load_from
+    pub fn open_or_degraded(db_path: &Path, cache_dir: &Path) -> Self {
+        match Self::open(db_path, cache_dir) {
+            Ok(library) => return library,
+            Err(db::DbError::FromTheFuture { found, known }) => {
+                tracing::error!(
+                    found,
+                    known,
+                    path = %db_path.display(),
+                    "library database is newer than this build; leaving it untouched and                      running without a library"
+                );
+            }
+            Err(e) => {
+                tracing::error!(error = %e, path = %db_path.display(), "library database                      unreadable; moving it aside and starting a fresh one");
+                let aside = db_path.with_extension("db.broken");
+                let _ = std::fs::remove_file(&aside);
+                if std::fs::rename(db_path, &aside).is_ok() {
+                    if let Ok(library) = Self::open(db_path, cache_dir) {
+                        return library;
+                    }
+                }
+            }
+        }
+
+        // Last resort: the app runs, the library is empty, and nothing it
+        // scans will survive a restart. Loud in the log, because the user's
+        // folders will silently fail to stick otherwise.
+        tracing::warn!("library running in memory only; scans will not persist");
+        Self {
+            db: Mutex::new(db::open_in_memory().expect("an in-memory database always opens")),
+            db_path: db_path.to_path_buf(),
+            cache_dir: cache_dir.to_path_buf(),
+            scan: Arc::new(scanner::ScanState::default()),
+            watcher: Mutex::new(None),
+        }
+    }
+
+    /// Run a read against the library.
+    ///
+    /// The closure runs under the mutex, so it must not block: these are
+    /// indexed queries measured in milliseconds, and a slow one here stalls
+    /// every other command.
+    pub fn query<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, db::DbError>,
+    ) -> Result<T, db::DbError> {
+        let conn = self.db.lock();
+        f(&conn)
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Where the database file lives, for the one caller that needs to open a
+    /// second connection and *write*: [`bench::seed`]. [`query`] hands out a
+    /// shared reference, and an insert needs `&mut Connection`.
+    ///
+    /// [`query`]: Self::query
+    #[cfg(any(debug_assertions, feature = "bench"))]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn scan_progress(&self) -> scanner::ScanProgress {
+        self.scan.snapshot()
+    }
+
+    pub fn cancel_scan(&self) {
+        self.scan.request_cancel();
+    }
+
+    /// Start a scan of `roots` on a worker thread.
+    ///
+    /// Returns `Err` when one is already running: two scanners would compete
+    /// for the same rows, and a user double-clicking Rescan should get one
+    /// scan and a clear answer, not two.
+    pub fn start_scan(self: &Arc<Self>, roots: Vec<PathBuf>) -> Result<(), String> {
+        if roots.is_empty() {
+            return Err("no music folders are configured".into());
+        }
+        if self.scan.is_running() {
+            return Err("a scan is already running".into());
+        }
+
+        let library = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("auvyrix-library-scan".into())
+            .spawn(move || {
+                // The scan thread owns its own connection: `Connection` is not
+                // `Sync`, and holding the query mutex for a whole scan would
+                // freeze the UI's reads for minutes.
+                let mut conn = match db::open(&library.db_path) {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        tracing::error!(error = %e, "scan could not open the database");
+                        return;
+                    }
+                };
+                match scanner::scan(&mut conn, &roots, &library.cache_dir, &library.scan) {
+                    Ok(summary) => tracing::info!(
+                        files = summary.files_seen,
+                        written = summary.tracks_written,
+                        removed = summary.tracks_removed,
+                        truncated = summary.truncated,
+                        "library scan finished"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "library scan ended early"),
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    /// Watch `roots` and rescan after each quiet burst of changes. Replaces
+    /// any previous watch; an empty list just stops watching.
+    pub fn watch_roots(self: &Arc<Self>, roots: Vec<PathBuf>) {
+        if roots.is_empty() {
+            *self.watcher.lock() = None;
+            return;
+        }
+
+        let weak = Arc::downgrade(self);
+        let scan_roots = roots.clone();
+        let watcher = watcher::watch(&roots, move || {
+            let Some(library) = weak.upgrade() else { return };
+            // A rescan refused because one is already running is the right
+            // outcome: that scan will see these changes.
+            if let Err(e) = library.start_scan(scan_roots.clone()) {
+                tracing::debug!(reason = %e, "watch-triggered rescan skipped");
+            }
+        });
+
+        match watcher {
+            Ok(watcher) => *self.watcher.lock() = Some(watcher),
+            Err(e) => tracing::warn!(error = %e, "library watch could not start"),
+        }
+    }
+
+    /// Drop every track under `root`, for a folder the user removed.
+    pub fn forget_root(&self, root: &str) -> Result<usize, db::DbError> {
+        let conn = self.db.lock();
+        db::delete_under(&conn, root)
+    }
+}
+
+/// Extensions the current decoder set can actually open.
+///
+/// Kept in step with the Symphonia features in `Cargo.toml`. DSD, WavPack, APE
+/// and Musepack are absent on purpose: there is no decoder for them, and
+/// listing a file the player cannot open is worse than not listing it.
+const AUDIO_EXTENSIONS: [&str; 10] =
+    ["flac", "mp3", "m4a", "mp4", "aac", "wav", "wave", "aiff", "aif", "ogg"];
+
+/// Upper bound on entries returned from one directory.
+///
+/// A directory with a million files should degrade to a truncated list, not an
+/// unbounded allocation driven by whatever is on disk.
+const MAX_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderEntry {
+    /// Absolute path, used as the load target and as a stable list key.
+    pub path: String,
+    /// File name without its extension — the phase 1 stand-in for a title.
+    pub name: String,
+    /// Lowercased extension, for the format hint in the list.
+    pub extension: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderListing {
+    pub path: String,
+    pub entries: Vec<FolderEntry>,
+    /// True when the directory held more than [`MAX_ENTRIES`] playable files.
+    pub truncated: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LibraryError {
+    #[error("'{0}' is not a directory")]
+    NotADirectory(String),
+    #[error("cannot read '{path}': {source}")]
+    Read { path: String, source: std::io::Error },
+}
+
+/// Whether the current decoder set can open this path, by extension.
+///
+/// Shared with the scanner and the watcher so that "playable" means one thing
+/// across the library: a file the folder listing offers is a file the scanner
+/// indexes.
+pub(crate) fn is_audio(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// List the playable files directly inside `dir`, sorted by name.
+///
+/// Not recursive: one directory, one listing. Unreadable entries are skipped
+/// rather than failing the whole call, because a single permission-denied file
+/// should not hide the rest of an album.
+pub fn list_folder(dir: &Path) -> Result<FolderListing, LibraryError> {
+    if !dir.is_dir() {
+        return Err(LibraryError::NotADirectory(dir.display().to_string()));
+    }
+
+    let read = std::fs::read_dir(dir)
+        .map_err(|source| LibraryError::Read { path: dir.display().to_string(), source })?;
+
+    let mut entries: Vec<FolderEntry> = Vec::new();
+    let mut truncated = false;
+
+    for entry in read.flatten() {
+        let path: PathBuf = entry.path();
+        if !is_audio(&path) {
+            continue;
+        }
+        // `file_type` avoids following a symlink to a directory.
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+
+        if entries.len() >= MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let extension =
+            path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+
+        entries.push(FolderEntry {
+            path: path.display().to_string(),
+            name,
+            extension,
+            size_bytes: entry.metadata().map(|m| m.len()).unwrap_or(0),
+        });
+    }
+
+    // Case-insensitive, so "Zebra" and "apple" sort the way a listener expects
+    // rather than the way ASCII does.
+    entries.sort_by_key(|e| e.name.to_lowercase());
+
+    Ok(FolderListing { path: dir.display().to_string(), entries, truncated })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), b"x").expect("writing the fixture");
+    }
+
+    #[test]
+    fn lists_only_playable_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        touch(dir.path(), "song.mp3");
+        touch(dir.path(), "track.flac");
+        touch(dir.path(), "cover.jpg");
+        touch(dir.path(), "notes.txt");
+
+        let listing = list_folder(dir.path()).expect("listing");
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["song", "track"]);
+        assert!(!listing.truncated);
+    }
+
+    #[test]
+    fn unsupported_formats_are_left_out() {
+        // No decoder exists for these, so offering them would only produce a
+        // failed load. See the "not supported" list in the README.
+        let dir = tempfile::tempdir().expect("temp dir");
+        touch(dir.path(), "album.dsf");
+        touch(dir.path(), "track.wv");
+        touch(dir.path(), "song.ape");
+        touch(dir.path(), "piece.mpc");
+
+        assert!(list_folder(dir.path()).expect("listing").entries.is_empty());
+    }
+
+    #[test]
+    fn sorts_case_insensitively() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        touch(dir.path(), "zebra.mp3");
+        touch(dir.path(), "Apple.mp3");
+        touch(dir.path(), "mango.mp3");
+
+        let listing = list_folder(dir.path()).expect("listing");
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Apple", "mango", "zebra"]);
+    }
+
+    #[test]
+    fn extension_matching_ignores_case() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        touch(dir.path(), "LOUD.FLAC");
+
+        let listing = list_folder(dir.path()).expect("listing");
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].extension, "flac", "extension must be normalised");
+    }
+
+    #[test]
+    fn subdirectories_are_not_descended_into() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        touch(dir.path(), "top.mp3");
+        let nested = dir.path().join("album");
+        std::fs::create_dir(&nested).expect("creating the subdirectory");
+        touch(&nested, "buried.mp3");
+
+        let listing = list_folder(dir.path()).expect("listing");
+        assert_eq!(listing.entries.len(), 1, "listing must not recurse");
+        assert_eq!(listing.entries[0].name, "top");
+    }
+
+    #[test]
+    fn a_directory_named_like_a_track_is_not_listed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join("trap.mp3")).expect("creating the directory");
+
+        assert!(list_folder(dir.path()).expect("listing").entries.is_empty());
+    }
+
+    #[test]
+    fn a_file_path_is_rejected_as_not_a_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        touch(dir.path(), "song.mp3");
+
+        let err = list_folder(&dir.path().join("song.mp3")).expect_err("should fail");
+        assert!(matches!(err, LibraryError::NotADirectory(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn a_missing_directory_is_an_error_not_an_empty_list() {
+        let err = list_folder(Path::new("no-such-directory-anywhere")).expect_err("should fail");
+        assert!(matches!(err, LibraryError::NotADirectory(_)), "got {err:?}");
+    }
+}

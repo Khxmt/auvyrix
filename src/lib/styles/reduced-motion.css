@@ -1,0 +1,34 @@
+/* Reduced motion. This file must stay the LAST import in global.css.
+
+   Collapsing the duration tokens is what makes every token-based transition
+   accessible without each component handling it. The ordering is load-bearing:
+
+   `:root` and `[data-skin="deck"]` have the same specificity, (0,1,0). If a
+   skin sheet were imported after this block, the skin's `--t-med` would win on
+   source order and its spring would survive reduced motion — accessibility
+   broken silently, with nothing in the console. Importing last and matching on
+   all three selectors means this ties on specificity and wins on order.
+
+   `[data-motion="reduced"]` is the user forcing reduced motion from Settings
+   regardless of the OS setting. It cannot turn the OS setting off; there is no
+   "force full motion", by design.
+
+   If you add a stylesheet after this one that sets a `--t-*` token, you have
+   reintroduced the bug. */
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  [data-skin],
+  [data-motion] {
+    --t-fast: 1ms;
+    --t-med: 1ms;
+    --t-slow: 1ms;
+  }
+}
+
+:root[data-motion="reduced"],
+[data-motion="reduced"] {
+  --t-fast: 1ms;
+  --t-med: 1ms;
+  --t-slow: 1ms;
+}

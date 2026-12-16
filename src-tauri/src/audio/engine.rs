@@ -1,0 +1,2079 @@
+//! Playback state machine. Owns the engine thread.
+//!
+//! The engine thread is the only place that touches a decoder, a sink, or the
+//! ring's producer. Commands arrive on a `crossbeam-channel`; state travels
+//! back as atomics that a 60 Hz sampler in `lib.rs` turns into **one** coalesced
+//! Tauri event. Per-frame IPC would saturate the bridge and jank the UI.
+//!
+//! ```text
+//!  UI ──EngineCommand──▶ ┌──────────────┐ device bytes ┌───────────┐
+//!                        │ engine thread│ ───────────▶ │ SPSC ring │
+//!  UI ◀───snapshot────── │ decode+encode│              └─────┬─────┘
+//!       (60Hz, one event)└──────────────┘                     │ memcpy
+//!                                                    ┌────────▼────────┐
+//!                                                    │ output callback │
+//!                                                    └─────────────────┘
+//! ```
+//!
+//! The ring carries bytes already encoded in the negotiated device format
+//! (see `output` module doc): every conversion happens here, on the engine
+//! thread, and the callback only copies. Integer sources at unity volume,
+//! equal channels, and a matching device rate skip the float chain entirely
+//! — that bypass is what the bit-perfect claim rests on.
+//!
+//! Why the thread owns the sink: [`AudioSink`] is deliberately not `Send`
+//! because a cpal stream binds COM state to its creating thread. The sink is
+//! therefore opened, used, and dropped here and nowhere else.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use parking_lot::Mutex;
+use serde::Serialize;
+
+use super::decoder::{DecodedBlock, Decoder, SourceSpec};
+use super::output::{
+    encode_f32_into, encode_i32_into, i32_to_f32, smallest_format_for_bits, AudioSink,
+    SampleFormat, StreamFormat,
+};
+use super::resample::LinearResampler;
+use super::ring::{self, Producer};
+
+/// How much audio the ring holds. Long enough to absorb a slow decode or a
+/// scheduling hiccup, short enough that a seek does not have to discard much.
+const RING_SECONDS: f64 = 0.5;
+
+/// Engine wake-up interval while audio is flowing. The ring is topped up on
+/// every tick, so this bounds how late a refill can be.
+const ACTIVE_TICK: Duration = Duration::from_millis(4);
+
+/// Wake-up interval when nothing is playing. Only affects command latency.
+const IDLE_TICK: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayState {
+    Stopped,
+    Playing,
+    Paused,
+    /// Decoding has not yet produced enough to start cleanly.
+    Buffering,
+}
+
+impl PlayState {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Stopped => 0,
+            Self::Playing => 1,
+            Self::Paused => 2,
+            Self::Buffering => 3,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Playing,
+            2 => Self::Paused,
+            3 => Self::Buffering,
+            _ => Self::Stopped,
+        }
+    }
+}
+
+/// What the UI shows about the loaded track.
+///
+/// Phase 1 takes the title from the file name. Real tag reading is phase 3
+/// (`library/tags`), which fills `artist` and `album` too — they are blank here
+/// rather than guessed from the path.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TrackSnapshot {
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Seconds. 0.0 when the container declares no duration.
+    pub duration: f64,
+    pub sample_rate: u32,
+    /// Significant bits, or 0 for a lossy codec.
+    pub bit_depth: u32,
+    pub codec: String,
+}
+
+/// One coalesced view of engine state, emitted to the webview at ~60 Hz.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EngineSnapshot {
+    pub state: PlayState,
+    /// Seconds into the track, corrected for audio still sitting in the ring.
+    pub position: f64,
+    pub duration: f64,
+    pub volume: f32,
+    /// Set by the engine only, never inferred by the UI. Always false in
+    /// shared mode; the exclusive backend is what can set it true.
+    pub bit_perfect: bool,
+    /// Rate the device was actually opened at, 0 when nothing is open.
+    pub device_rate: u32,
+    /// Significant bits the device was opened at, 0 when nothing is open.
+    /// Reporting an engine fact, like `device_rate` — the UI must still
+    /// never derive `bit_perfect` from it.
+    pub device_bits: u32,
+    /// Whether the stream is engaged in WASAPI exclusive mode right now.
+    /// Exclusive is not bit-perfect (the depth may have been widened, or
+    /// the DSP chain engaged); this only says the mixer was bypassed.
+    pub exclusive: bool,
+    pub track: Option<TrackSnapshot>,
+}
+
+/// Which output device/mode to open on the next stream start.
+///
+/// Mirrors the persisted `audio` section of settings. Changing it while a
+/// track is loaded reopens the stream at the current position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputConfig {
+    /// WASAPI endpoint ID, or `None` for the system default device.
+    pub device_id: Option<String>,
+    /// Engage WASAPI exclusive mode (falling back to shared for a track the
+    /// device cannot open exclusively at its native rate/depth).
+    pub exclusive: bool,
+    /// Exclusive-mode device period in milliseconds. Clamped to the range
+    /// the settings UI offers.
+    pub buffer_ms: u32,
+}
+
+impl OutputConfig {
+    /// Clamp the buffer period to the offered range (`5..=1000` ms, the
+    /// same bounds the exclusive backend enforces).
+    pub fn sanitized(mut self) -> Self {
+        self.buffer_ms = self.buffer_ms.clamp(5, 1000);
+        self
+    }
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self { device_id: None, exclusive: false, buffer_ms: 20 }
+    }
+}
+
+#[derive(Debug)]
+pub enum EngineCommand {
+    Load {
+        path: PathBuf,
+        play: bool,
+    },
+    Play,
+    Pause,
+    TogglePlay,
+    Stop,
+    Seek(f64),
+    SetVolume(f32),
+    /// Apply new output settings: reopen the stream at the heard position
+    /// if a track is loaded, otherwise take effect on the next load.
+    SetOutput(OutputConfig),
+    /// Name the track to transition into gaplessly at the end of the
+    /// current one (`None` clears the hint). The queue proper is phase 6;
+    /// this is only the frontend telling the engine what it already knows
+    /// is next, early enough to pre-open its decoder.
+    SetNext(Option<PathBuf>),
+    Shutdown,
+}
+
+/// State the engine thread publishes and the sampler reads.
+///
+/// Scalars are atomics so the sampler never blocks the engine. `track` is
+/// behind a mutex because it is a few `String`s that change once per track —
+/// and it is read on the command thread, never on the output callback, where a
+/// lock would be a defect.
+struct SharedState {
+    state: AtomicU8,
+    position_ms: AtomicU64,
+    duration_ms: AtomicU64,
+    volume_milli: AtomicU32,
+    bit_perfect: AtomicBool,
+    device_rate: AtomicU32,
+    device_bits: AtomicU32,
+    exclusive: AtomicBool,
+    track: Mutex<Option<TrackSnapshot>>,
+}
+
+impl SharedState {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(PlayState::Stopped.as_u8()),
+            position_ms: AtomicU64::new(0),
+            duration_ms: AtomicU64::new(0),
+            volume_milli: AtomicU32::new(1000),
+            bit_perfect: AtomicBool::new(false),
+            device_rate: AtomicU32::new(0),
+            device_bits: AtomicU32::new(0),
+            exclusive: AtomicBool::new(false),
+            track: Mutex::new(None),
+        }
+    }
+
+    fn snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            state: PlayState::from_u8(self.state.load(Ordering::Relaxed)),
+            position: self.position_ms.load(Ordering::Relaxed) as f64 / 1000.0,
+            duration: self.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0,
+            volume: self.volume_milli.load(Ordering::Relaxed) as f32 / 1000.0,
+            bit_perfect: self.bit_perfect.load(Ordering::Relaxed),
+            device_rate: self.device_rate.load(Ordering::Relaxed),
+            device_bits: self.device_bits.load(Ordering::Relaxed),
+            exclusive: self.exclusive.load(Ordering::Relaxed),
+            track: self.track.lock().clone(),
+        }
+    }
+}
+
+/// Handle to the engine thread. Cloneable state, single owner of the thread.
+pub struct Engine {
+    tx: Sender<EngineCommand>,
+    shared: Arc<SharedState>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    /// Start the engine thread with shared output on `device_id` (a WASAPI
+    /// endpoint ID, a legacy device name, or `None` for the system default).
+    /// The output device is opened lazily, on the first `Load`, so launching
+    /// with no audio hardware is not an error.
+    pub fn spawn(device_id: Option<String>) -> Self {
+        Self::spawn_with_output(OutputConfig { device_id, ..OutputConfig::default() })
+    }
+
+    /// Start the engine thread with an explicit output configuration.
+    pub fn spawn_with_output(config: OutputConfig) -> Self {
+        Self::spawn_inner(config.sanitized(), None)
+    }
+
+    /// Test-only: start an engine whose sink is a [`FileSink`](super::output::file::FileSink)
+    /// writing `path`, so tests can render whole tracks headlessly and
+    /// compare the samples — the null test.
+    #[cfg(test)]
+    pub(crate) fn spawn_with_file_sink(path: PathBuf) -> Self {
+        Self::spawn_inner(OutputConfig::default(), Some(path))
+    }
+
+    fn spawn_inner(config: OutputConfig, file_sink_path: Option<PathBuf>) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let shared = Arc::new(SharedState::new());
+
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("auvyrix-engine".into())
+            .spawn(move || run(rx, worker_shared, config, file_sink_path))
+            .expect("spawning the engine thread");
+
+        Self { tx, shared, thread: Some(thread) }
+    }
+
+    /// Queue a command. Returns an error only if the thread has gone away.
+    pub fn send(&self, command: EngineCommand) -> Result<(), String> {
+        self.tx.send(command).map_err(|_| "the audio engine has stopped".to_string())
+    }
+
+    pub fn snapshot(&self) -> EngineSnapshot {
+        self.shared.snapshot()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Ask the thread to close the stream itself: a cpal stream must be
+        // dropped on the thread that created it.
+        let _ = self.tx.send(EngineCommand::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run(
+    rx: Receiver<EngineCommand>,
+    shared: Arc<SharedState>,
+    config: OutputConfig,
+    file_sink_path: Option<PathBuf>,
+) {
+    let mut worker = Worker::new(shared, config, file_sink_path);
+
+    loop {
+        let tick = if worker.is_active() { ACTIVE_TICK } else { IDLE_TICK };
+
+        match rx.recv_timeout(tick) {
+            Ok(EngineCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(command) => worker.handle(command),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        worker.pump();
+    }
+
+    worker.unload();
+    tracing::debug!("engine thread exiting");
+}
+
+struct Worker {
+    shared: Arc<SharedState>,
+    config: OutputConfig,
+    /// Test-only sink override; `None` in production.
+    file_sink_path: Option<PathBuf>,
+
+    sink: Option<Box<dyn AudioSink>>,
+    producer: Option<Producer<u8>>,
+    decoder: Option<Decoder>,
+    /// Pre-opened decoder for the gapless next track, when one was named.
+    next_decoder: Option<Decoder>,
+    next_path: Option<PathBuf>,
+    current_path: PathBuf,
+    resampler: Option<LinearResampler>,
+    device_format: Option<StreamFormat>,
+    /// Spec of the track being *decoded* (may be ahead of the shown track
+    /// for the ring-tail's worth of audio after a gapless swap).
+    source_spec: Option<SourceSpec>,
+
+    /// Float scratch: channel-mapped input, resampler output, and the
+    /// i32→f32 conversion staging for integer sources on the float path.
+    mapped: Vec<f32>,
+    chain: Vec<f32>,
+    scratch_f32: Vec<f32>,
+    /// Encoded device-format bytes waiting for ring space, and how far in
+    /// we have got.
+    pending: Vec<u8>,
+    pending_at: usize,
+
+    volume: f32,
+    state: PlayState,
+    eof: bool,
+
+    /// Shown-track position at the last load/seek/transition, in seconds.
+    base_seconds: f64,
+    /// Device frames handed to the ring since the stream opened.
+    pushed: u64,
+    /// `pushed` value at which the shown track's audio starts.
+    shown_track_start_pushed: u64,
+    /// Gapless: `pushed` boundary where the next track becomes the shown
+    /// one, and the snapshot to publish when the listener reaches it.
+    boundary_pushed: Option<u64>,
+    pending_shown: Option<TrackSnapshot>,
+}
+
+impl Worker {
+    fn new(
+        shared: Arc<SharedState>,
+        config: OutputConfig,
+        file_sink_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            shared,
+            config,
+            file_sink_path,
+            sink: None,
+            producer: None,
+            decoder: None,
+            next_decoder: None,
+            next_path: None,
+            current_path: PathBuf::new(),
+            resampler: None,
+            device_format: None,
+            source_spec: None,
+            mapped: Vec::new(),
+            chain: Vec::new(),
+            scratch_f32: Vec::new(),
+            pending: Vec::new(),
+            pending_at: 0,
+            volume: 1.0,
+            state: PlayState::Stopped,
+            eof: false,
+            base_seconds: 0.0,
+            pushed: 0,
+            shown_track_start_pushed: 0,
+            boundary_pushed: None,
+            pending_shown: None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self.state, PlayState::Playing | PlayState::Buffering)
+    }
+
+    fn handle(&mut self, command: EngineCommand) {
+        match command {
+            EngineCommand::Load { path, play } => {
+                if let Err(e) = self.load(&path, play) {
+                    tracing::error!(path = %path.display(), error = %e, "load failed");
+                    self.unload();
+                    self.set_state(PlayState::Stopped);
+                }
+            }
+            EngineCommand::Play => self.resume(),
+            EngineCommand::Pause => self.pause(),
+            EngineCommand::TogglePlay => match self.state {
+                PlayState::Playing | PlayState::Buffering => self.pause(),
+                _ => self.resume(),
+            },
+            EngineCommand::Stop => {
+                self.unload();
+                self.set_state(PlayState::Stopped);
+            }
+            EngineCommand::Seek(seconds) => self.seek(seconds),
+            EngineCommand::SetOutput(config) => self.set_output(config),
+            EngineCommand::SetNext(path) => self.set_next(path),
+            EngineCommand::SetVolume(v) => {
+                self.volume = v.clamp(0.0, 1.0);
+                self.shared.volume_milli.store((self.volume * 1000.0) as u32, Ordering::Relaxed);
+                self.publish_bit_perfect();
+            }
+            EngineCommand::Shutdown => {}
+        }
+    }
+
+    fn load(&mut self, path: &std::path::Path, play: bool) -> Result<(), String> {
+        self.unload();
+
+        let decoder = Decoder::open(path).map_err(|e| e.to_string())?;
+        let spec = decoder.spec().clone();
+        if spec.sample_rate == 0 || spec.channels == 0 {
+            return Err(format!("unusable stream: {spec:?}"));
+        }
+
+        self.source_spec = Some(spec.clone());
+        let negotiated = self.reopen_stream()?;
+
+        tracing::info!(
+            file = %path.display(),
+            codec = %spec.codec,
+            source_rate = spec.sample_rate,
+            source_channels = spec.channels,
+            device_rate = negotiated.sample_rate,
+            device_channels = negotiated.channels,
+            device_bits = negotiated.format.bits(),
+            exclusive = self.config.exclusive,
+            "opened output"
+        );
+
+        self.current_path = path.to_path_buf();
+        self.decoder = Some(decoder);
+        self.eof = false;
+        self.base_seconds = 0.0;
+        self.pushed = 0;
+        self.shown_track_start_pushed = 0;
+        self.boundary_pushed = None;
+        self.pending_shown = None;
+        self.pending.clear();
+        self.pending_at = 0;
+
+        let track = track_snapshot(path, &spec);
+        self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
+        *self.shared.track.lock() = Some(track);
+
+        self.publish_bit_perfect();
+        self.set_state(PlayState::Buffering);
+
+        // Fill before starting the device, so the first callback finds audio
+        // rather than the silence `read_full` would pad with.
+        self.fill_ring();
+
+        if play {
+            self.resume();
+        } else {
+            self.set_state(PlayState::Paused);
+        }
+
+        Ok(())
+    }
+
+    /// Close the stream and release the device. Must run on this thread.
+    fn unload(&mut self) {
+        if let Some(sink) = self.sink.as_mut() {
+            sink.stop();
+        }
+        self.sink = None;
+        self.producer = None;
+        self.decoder = None;
+        self.next_decoder = None;
+        self.next_path = None;
+        self.current_path.clear();
+        self.resampler = None;
+        self.device_format = None;
+        self.source_spec = None;
+        self.pending.clear();
+        self.pending_at = 0;
+        self.eof = false;
+        self.base_seconds = 0.0;
+        self.pushed = 0;
+        self.shown_track_start_pushed = 0;
+        self.boundary_pushed = None;
+        self.pending_shown = None;
+
+        *self.shared.track.lock() = None;
+        self.shared.position_ms.store(0, Ordering::Relaxed);
+        self.shared.duration_ms.store(0, Ordering::Relaxed);
+        self.shared.device_rate.store(0, Ordering::Relaxed);
+        self.shared.device_bits.store(0, Ordering::Relaxed);
+        self.shared.exclusive.store(false, Ordering::Relaxed);
+        self.shared.bit_perfect.store(false, Ordering::Relaxed);
+    }
+
+    fn resume(&mut self) {
+        if self.decoder.is_none() {
+            return;
+        }
+        match self.sink.as_mut().map(|s| s.play()) {
+            Some(Ok(())) => self.set_state(PlayState::Playing),
+            Some(Err(e)) => {
+                tracing::error!(error = %e, "could not start the output stream");
+                self.set_state(PlayState::Paused);
+            }
+            None => {}
+        }
+    }
+
+    fn pause(&mut self) {
+        if let Some(sink) = self.sink.as_mut() {
+            if let Err(e) = sink.pause() {
+                tracing::error!(error = %e, "could not pause the output stream");
+            }
+        }
+        if self.decoder.is_some() {
+            self.set_state(PlayState::Paused);
+        }
+    }
+
+    fn seek(&mut self, seconds: f64) {
+        let Some(decoder) = self.decoder.as_mut() else { return };
+
+        let reached = match decoder.seek(seconds) {
+            Ok(reached) => reached,
+            Err(e) => {
+                tracing::warn!(error = %e, "seek failed");
+                return;
+            }
+        };
+
+        // Everything buffered is from before the jump, and the ring has no
+        // producer-side flush: the consumer half lives in the output callback,
+        // and rewinding the tail underneath a running callback is a data race.
+        //
+        // So the stream is torn down and reopened with a fresh, empty ring.
+        // That costs a device reopen — a few tens of milliseconds in shared
+        // mode — which is the right trade for a seek: the alternative is
+        // hearing up to RING_SECONDS of the old position after the jump, and a
+        // position readout frozen for just as long while it drains.
+        self.pending.clear();
+        self.pending_at = 0;
+
+        let was_playing = matches!(self.state, PlayState::Playing | PlayState::Buffering);
+
+        if let Err(e) = self.reopen_stream() {
+            tracing::error!(error = %e, "could not reopen the device after a seek");
+            self.unload();
+            self.set_state(PlayState::Stopped);
+            return;
+        }
+
+        self.eof = false;
+        self.base_seconds = reached;
+        self.pushed = 0;
+        self.shown_track_start_pushed = 0;
+        self.boundary_pushed = None;
+        self.pending_shown = None;
+        if let Some(spec) = self.source_spec.clone() {
+            let track = track_snapshot(&self.current_path.clone(), &spec);
+            *self.shared.track.lock() = Some(track);
+        }
+        self.shared.position_ms.store((reached * 1000.0) as u64, Ordering::Relaxed);
+
+        // Prime the new ring before handing the device back, so the first
+        // callback after a seek finds audio rather than padded silence.
+        self.set_state(PlayState::Buffering);
+        self.fill_ring();
+        self.publish_bit_perfect();
+
+        if was_playing {
+            self.resume();
+        } else {
+            self.set_state(PlayState::Paused);
+        }
+    }
+
+    /// One engine tick: top up the ring and republish the position.
+    fn pump(&mut self) {
+        // A render thread that died (device invalidated, file write failed)
+        // must surface as a stop, not as silence with a Playing state.
+        if self.sink.as_ref().is_some_and(|s| s.poll_fatal()) {
+            tracing::error!("output path failed fatally; stopping playback");
+            self.unload();
+            self.set_state(PlayState::Stopped);
+            return;
+        }
+
+        if !self.is_active() {
+            return;
+        }
+        self.fill_ring();
+        self.publish_shown_track();
+        self.publish_position();
+
+        // A next-track hint that arrives after the decoder already hit EOF
+        // (a late command, or a fast consumer) can still join gaplessly:
+        // the tail is in the ring, the stream is open, and swapping the
+        // decoder now appends the new track contiguously behind it. Only
+        // a clock change forces the reopen below.
+        if self.eof && self.next_decoder.is_some() && self.try_swap_to_next_same_stream() {
+            self.fill_ring();
+            self.publish_shown_track();
+            self.publish_position();
+            return;
+        }
+
+        if self.eof && self.ring_backlog_frames() == 0 {
+            if self.next_decoder.is_some() {
+                // The next track needs the device at a different clock:
+                // its decoder was pre-opened, so the switch is a reopen,
+                // not a load. That gap is inherent to a format change —
+                // WASAPI cannot change an exclusive stream's rate under a
+                // playing buffer — and pre-opening keeps it to the reopen.
+                if self.switch_to_next() {
+                    return;
+                }
+                tracing::error!("format switch to the next track failed; stopping");
+            } else {
+                tracing::debug!("track finished");
+            }
+            self.unload();
+            self.set_state(PlayState::Stopped);
+        } else if self.state == PlayState::Buffering && self.ring_backlog_frames() > 0 {
+            self.set_state(PlayState::Playing);
+        }
+    }
+
+    /// Decode, convert and write until the ring is full or the source ends.
+    fn fill_ring(&mut self) {
+        loop {
+            // Drain whatever is already staged before decoding more.
+            if self.pending_at < self.pending.len() {
+                let Some(producer) = self.producer.as_mut() else { return };
+                let written = producer.write(&self.pending[self.pending_at..]);
+                self.pending_at += written;
+
+                if let Some(fmt) = self.device_format {
+                    let frame_bytes = fmt.frame_bytes().max(1);
+                    self.pushed += (written / frame_bytes) as u64;
+                }
+
+                // Short write means the ring is full; stop until the device
+                // drains some. A busy loop here would spin a whole core.
+                if self.pending_at < self.pending.len() {
+                    return;
+                }
+            }
+
+            if self.eof {
+                return;
+            }
+
+            self.pending.clear();
+            self.pending_at = 0;
+
+            if !self.decode_into_pending() {
+                return;
+            }
+        }
+    }
+
+    /// Decode one block into `pending` (device-format bytes). Returns false
+    /// at end of stream or on a fatal error.
+    ///
+    /// At end of stream, if the next track can continue on the same device
+    /// clock, its pre-opened decoder is swapped in and decoding continues
+    /// into the same ring — that is the gapless transition: the previous
+    /// track's tail and this track's head are contiguous in the ring, and
+    /// the device never starves.
+    fn decode_into_pending(&mut self) -> bool {
+        loop {
+            let (Some(decoder), Some(fmt), Some(spec)) =
+                (self.decoder.as_mut(), self.device_format, self.source_spec.clone())
+            else {
+                return false;
+            };
+            let volume = self.volume;
+
+            let block = match decoder.next_block() {
+                Ok(Some(block)) => block,
+                Ok(None) => {
+                    if self.try_swap_to_next_same_stream() {
+                        continue;
+                    }
+                    self.eof = true;
+                    return false;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "decode failed, stopping the track");
+                    self.eof = true;
+                    return false;
+                }
+            };
+
+            // The integer pass-through: native integer samples, unity gain,
+            // no channel remap, native rate, integer device format. Every
+            // clause matters — dropping any one of them means a float (or
+            // resampling, or remapping) stage touched the samples, and
+            // `publish_bit_perfect` accounts for each the same way.
+            let integer_passthrough = block.is_integer()
+                && spec.integer_native
+                && fmt.format.is_integer()
+                && fmt.sample_rate == spec.sample_rate
+                && fmt.channels == spec.channels
+                && volume == 1.0;
+
+            match block {
+                DecodedBlock::Integer(samples) if integer_passthrough => {
+                    encode_i32_into(samples, fmt.format, &mut self.pending);
+                }
+                DecodedBlock::Integer(samples) => {
+                    // Float path for an integer source (gain, remap, or a
+                    // float device): convert on this thread, where it is
+                    // allowed to cost something. The conversion is exact
+                    // for 16/24-bit sources; at 32 bits it is lossy, which
+                    // is precisely why it is not the pass-through above.
+                    self.scratch_f32.clear();
+                    self.scratch_f32.extend(samples.iter().copied().map(i32_to_f32));
+                    let Some(resampler) = self.resampler.as_mut() else { return false };
+                    encode_float_chain(
+                        &self.scratch_f32,
+                        spec.channels,
+                        fmt,
+                        resampler,
+                        volume,
+                        &mut self.mapped,
+                        &mut self.chain,
+                        &mut self.pending,
+                    );
+                }
+                DecodedBlock::Float(samples) => {
+                    let Some(resampler) = self.resampler.as_mut() else { return false };
+                    encode_float_chain(
+                        samples,
+                        spec.channels,
+                        fmt,
+                        resampler,
+                        volume,
+                        &mut self.mapped,
+                        &mut self.chain,
+                        &mut self.pending,
+                    );
+                }
+            }
+
+            return true;
+        }
+    }
+
+    /// Output frames written but not yet consumed by the device.
+    fn ring_backlog_frames(&self) -> u64 {
+        let (Some(producer), Some(fmt)) = (self.producer.as_ref(), self.device_format) else {
+            return 0;
+        };
+        let frame_bytes = fmt.frame_bytes().max(1);
+        ((producer.capacity() - producer.free()) / frame_bytes) as u64
+    }
+
+    /// Frames heard (consumed by the device) since the stream opened.
+    fn heard_total_frames(&self) -> u64 {
+        self.pushed.saturating_sub(self.ring_backlog_frames())
+    }
+
+    /// Position within the *shown* track that the listener has reached.
+    fn heard_position_seconds(&self) -> f64 {
+        let Some(fmt) = self.device_format else { return self.base_seconds };
+        if fmt.sample_rate == 0 {
+            return self.base_seconds;
+        }
+        let within = self.heard_total_frames().saturating_sub(self.shown_track_start_pushed);
+        self.base_seconds + within as f64 / f64::from(fmt.sample_rate)
+    }
+
+    /// Report where the listener actually is, not where decoding has reached.
+    ///
+    /// Up to [`RING_SECONDS`] of audio sits between the two; reporting the
+    /// decode position would run the seek bar ahead of the sound.
+    fn publish_position(&self) {
+        if self.device_format.is_none() {
+            return;
+        }
+        let seconds = self.heard_position_seconds();
+        self.shared.position_ms.store((seconds.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+    }
+
+    /// Publish the queued next track once the listener actually reaches it.
+    ///
+    /// Decoding switches tracks at the old track's end-of-stream (while up
+    /// to a ring of its tail is still playing); the UI must switch when the
+    /// *heard* position crosses the same boundary, or the seek bar would
+    /// jump to the new track while the old one is still audible.
+    fn publish_shown_track(&mut self) {
+        let (Some(boundary), Some(track)) = (self.boundary_pushed, self.pending_shown.take())
+        else {
+            return;
+        };
+        if self.heard_total_frames() >= boundary {
+            self.shown_track_start_pushed = boundary;
+            self.base_seconds = 0.0;
+            self.boundary_pushed = None;
+            self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
+            *self.shared.track.lock() = Some(track);
+            self.publish_bit_perfect();
+        } else {
+            self.pending_shown = Some(track);
+        }
+    }
+
+    /// Recompute the bit-perfect claim from the three conditions (see
+    /// [`bit_perfect_active`]). Shared mode fails the first unconditionally.
+    fn publish_bit_perfect(&self) {
+        let capable = self.sink.as_ref().is_some_and(|s| s.can_be_bit_perfect());
+        let resampler_bypass = self.resampler.as_ref().is_some_and(|r| r.is_bypass());
+        let active = match &self.source_spec {
+            Some(spec) => {
+                bit_perfect_active(capable, spec, self.device_format, self.volume, resampler_bypass)
+            }
+            None => false,
+        };
+
+        self.shared.bit_perfect.store(active, Ordering::Relaxed);
+    }
+
+    /// Apply new output settings. With a track loaded, reopen the stream
+    /// at the heard position (a seek to here, which now opens with the new
+    /// configuration); without one, the settings apply on the next load.
+    fn set_output(&mut self, config: OutputConfig) {
+        self.config = config.sanitized();
+        if self.decoder.is_none() {
+            return;
+        }
+        let heard = self.heard_position_seconds();
+        self.seek(heard);
+    }
+
+    /// Pre-open the next track's decoder so its transition — gapless or
+    /// format-switch — starts from an opened, primed decoder rather than a
+    /// cold file probe at the boundary.
+    fn set_next(&mut self, path: Option<PathBuf>) {
+        let Some(path) = path else {
+            self.next_path = None;
+            self.next_decoder = None;
+            return;
+        };
+        if path == self.current_path {
+            // Repeating the current file gaplessly would need a rewind,
+            // not a second decoder; leave the end-of-track stop in place.
+            return;
+        }
+        if self.next_path.as_deref() == Some(path.as_path()) && self.next_decoder.is_some() {
+            return;
+        }
+        match Decoder::open(&path) {
+            Ok(decoder) => {
+                let spec = decoder.spec();
+                if spec.sample_rate == 0 || spec.channels == 0 {
+                    tracing::warn!(path = %path.display(), "next track has an unusable spec; ignoring it");
+                    self.next_path = None;
+                    self.next_decoder = None;
+                    return;
+                }
+                self.next_path = Some(path);
+                self.next_decoder = Some(decoder);
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "could not pre-open the next track");
+                self.next_path = None;
+                self.next_decoder = None;
+            }
+        }
+    }
+
+    /// Swap the pre-opened next decoder in at the current track's EOF, on
+    /// the same device stream. Returns false when there is no next track
+    /// or it needs a different device clock (the format-switch path in
+    /// `pump` handles that one once the ring has drained).
+    fn try_swap_to_next_same_stream(&mut self) -> bool {
+        let (Some(next), Some(devfmt)) = (self.next_decoder.as_ref(), self.device_format) else {
+            return false;
+        };
+        if !can_continue_same_stream(devfmt, next.spec().sample_rate) {
+            return false;
+        }
+
+        let next = self.next_decoder.take().expect("checked above");
+        let spec = next.spec().clone();
+        let path = self.next_path.take().unwrap_or_default();
+
+        // Snapshot the boundary before any frame of the new track is pushed:
+        // everything already pushed belongs to the old track.
+        self.boundary_pushed = Some(self.pushed);
+        self.pending_shown = Some(track_snapshot(&path, &spec));
+
+        self.current_path = path;
+        self.source_spec = Some(spec.clone());
+        self.decoder = Some(next);
+        // Rebuild rather than reset the resampler: the new source may be at
+        // a different rate (shared mode), and carrying the old ratio would
+        // retune the whole track.
+        self.resampler =
+            Some(LinearResampler::new(devfmt.channels, spec.sample_rate, devfmt.sample_rate));
+        self.eof = false;
+        true
+    }
+
+    /// Transition to the pre-opened next track across a device-format
+    /// change: the ring has drained, so tear the stream down and reopen it
+    /// at the new track's native format.
+    fn switch_to_next(&mut self) -> bool {
+        let Some(next) = self.next_decoder.take() else { return false };
+        let spec = next.spec().clone();
+        let path = self.next_path.take().unwrap_or_default();
+        let was_playing = matches!(self.state, PlayState::Playing | PlayState::Buffering);
+
+        self.current_path = path.clone();
+        self.source_spec = Some(spec.clone());
+        self.decoder = Some(next);
+
+        if self.reopen_stream().is_err() {
+            return false;
+        }
+
+        self.pushed = 0;
+        self.shown_track_start_pushed = 0;
+        self.base_seconds = 0.0;
+        self.boundary_pushed = None;
+        self.pending_shown = None;
+        self.eof = false;
+        self.pending.clear();
+        self.pending_at = 0;
+
+        let track = track_snapshot(&path, &spec);
+        self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
+        *self.shared.track.lock() = Some(track);
+
+        self.publish_bit_perfect();
+        self.set_state(PlayState::Buffering);
+        self.fill_ring();
+        if was_playing {
+            self.resume();
+        } else {
+            self.set_state(PlayState::Paused);
+        }
+        true
+    }
+
+    /// Tear down the current stream and open a fresh one for the current
+    /// `source_spec` under the current output configuration. Returns the
+    /// negotiated format. The old sink is stopped and dropped *before* the
+    /// new one opens — an exclusive device cannot be opened twice.
+    fn reopen_stream(&mut self) -> Result<StreamFormat, String> {
+        if let Some(mut sink) = self.sink.take() {
+            sink.stop();
+        }
+        self.producer = None;
+        self.device_format = None;
+        self.publish_output_facts();
+
+        let spec = self.source_spec.clone().ok_or("reopen without a source spec")?;
+        let requested = requested_format(&spec);
+
+        let mut last_err = String::new();
+        // Attempt 0 is the configured backend; attempt 1 (exclusive only)
+        // is the shared fallback for a device that refuses exclusive mode
+        // at this format, or is busy. Pretending otherwise would turn a
+        // busy device into a silent player; falling back at least plays,
+        // and the snapshot reports exclusive=false, bit_perfect=false.
+        for attempt in 0..2 {
+            let exclusive = self.config.exclusive && attempt == 0 && self.file_sink_path.is_none();
+            let mut sink: Box<dyn AudioSink> = if self.file_sink_path.is_some() {
+                Box::new(super::output::file::FileSink::new(
+                    self.file_sink_path.as_deref().expect("checked above"),
+                ))
+            } else if exclusive {
+                #[cfg(windows)]
+                {
+                    Box::new(super::output::exclusive::ExclusiveSink::new(
+                        self.config.device_id.clone(),
+                        self.config.buffer_ms,
+                    ))
+                }
+                #[cfg(not(windows))]
+                {
+                    Box::new(
+                        super::output::shared::SharedSink::open(self.config.device_id.as_deref())
+                            .map_err(|e| e.to_string())?,
+                    )
+                }
+            } else {
+                Box::new(
+                    super::output::shared::SharedSink::open(self.config.device_id.as_deref())
+                        .map_err(|e| e.to_string())?,
+                )
+            };
+
+            // Sized from the requested format because the negotiated one is
+            // not known until `start` returns; the two are close enough
+            // that the buffer still holds roughly RING_SECONDS either way.
+            let frames = (f64::from(spec.sample_rate) * RING_SECONDS) as usize;
+            let (producer, consumer) = ring::ring::<u8>(frames * requested.frame_bytes().max(1));
+
+            match sink.start(requested, consumer) {
+                Ok(negotiated) => {
+                    self.sink = Some(sink);
+                    self.producer = Some(producer);
+                    self.device_format = Some(negotiated);
+                    self.resampler = Some(LinearResampler::new(
+                        negotiated.channels,
+                        spec.sample_rate,
+                        negotiated.sample_rate,
+                    ));
+                    self.publish_output_facts();
+                    return Ok(negotiated);
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if exclusive {
+                        tracing::warn!(
+                            error = %e,
+                            "could not open exclusive output; falling back to shared mode"
+                        );
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Publish the negotiated device facts (rate/bits/exclusive) the UI is
+    /// allowed to display. Never computes bit-perfect — that is
+    /// `publish_bit_perfect`'s job, from the full condition set.
+    fn publish_output_facts(&self) {
+        match self.device_format {
+            Some(f) => {
+                self.shared.device_rate.store(f.sample_rate, Ordering::Relaxed);
+                self.shared.device_bits.store(f.format.bits(), Ordering::Relaxed);
+            }
+            None => {
+                self.shared.device_rate.store(0, Ordering::Relaxed);
+                self.shared.device_bits.store(0, Ordering::Relaxed);
+            }
+        }
+        let exclusive = self.sink.as_ref().is_some_and(|s| s.is_exclusive());
+        self.shared.exclusive.store(exclusive, Ordering::Relaxed);
+    }
+
+    fn set_state(&mut self, state: PlayState) {
+        self.state = state;
+        self.shared.state.store(state.as_u8(), Ordering::Relaxed);
+    }
+}
+
+/// The format to *ask* for when opening `spec`.
+///
+/// An integer-native source asks for its exact depth (the exclusive backend
+/// may widen it if the device refuses, and the engine will then not call
+/// it bit-perfect). A float source asks for I32, which exclusive tries
+/// first and shared ignores (its stream is always float).
+fn requested_format(spec: &SourceSpec) -> StreamFormat {
+    let format = if spec.integer_native && spec.bit_depth > 0 {
+        smallest_format_for_bits(spec.bit_depth)
+    } else {
+        SampleFormat::I32
+    };
+    StreamFormat::new(spec.sample_rate, spec.channels, format)
+}
+
+/// Whether the next track can continue on the already-open device stream.
+///
+/// The device clock is the hard constraint: an exclusive stream cannot
+/// change rate mid-buffer. A float (shared) device has no such constraint
+/// because the resampler bridges rates — and it is rebuilt for the new
+/// source at the swap.
+fn can_continue_same_stream(device_format: StreamFormat, next_rate: u32) -> bool {
+    device_format.format == SampleFormat::F32 || next_rate == device_format.sample_rate
+}
+
+/// The bit-perfect claim, as a pure function of the engine's facts.
+///
+/// Active only when **all** of these hold:
+///
+/// 1. The backend can be bit-perfect and exclusive is engaged (shared mode
+///    traverses the Windows mixer and fails here unconditionally).
+/// 2. The DSP chain is fully bypassed: the source decoded natively as
+///    integer, unity gain, no resampling, no channel remap.
+/// 3. The device accepted the source's exact rate, channel count, and
+///    bit depth.
+///
+/// Exclusive mode alone satisfies only the first clause's mode half. A
+/// widened depth (16-bit source on a 24-bit-only device) plays perfectly
+/// and is *not* claimed: the samples are preserved, but condition 3 is
+/// about the exact format, and the badge must not light on a technicality.
+fn bit_perfect_active(
+    capable: bool,
+    spec: &SourceSpec,
+    negotiated: Option<StreamFormat>,
+    volume: f32,
+    resampler_bypass: bool,
+) -> bool {
+    capable
+        && spec.integer_native
+        && volume == 1.0
+        && resampler_bypass
+        && negotiated.is_some_and(|f| {
+            f.format.is_integer()
+                && f.format.bits() == spec.bit_depth
+                && f.sample_rate == spec.sample_rate
+                && f.channels == spec.channels
+        })
+}
+
+/// The float chain: channel-map, resample, apply gain, encode to device
+/// bytes. Any block that goes through here is, by construction, not a
+/// bit-perfect candidate — which is why `publish_bit_perfect` mirrors
+/// every clause of the integer pass-through test in
+/// `decode_into_pending`.
+#[allow(clippy::too_many_arguments)]
+fn encode_float_chain(
+    src: &[f32],
+    src_channels: u16,
+    device_format: StreamFormat,
+    resampler: &mut LinearResampler,
+    volume: f32,
+    mapped: &mut Vec<f32>,
+    chain: &mut Vec<f32>,
+    out: &mut Vec<u8>,
+) {
+    map_channels(src, src_channels, device_format.channels, mapped);
+    resampler.process(mapped, chain);
+
+    // Gain last, so it applies to exactly what reaches the device.
+    if volume != 1.0 {
+        for sample in chain.iter_mut() {
+            *sample *= volume;
+        }
+    }
+
+    encode_f32_into(chain, device_format.format, out);
+}
+
+/// Snapshot for a path/spec pair (phase 3 fills artist/album from tags).
+fn track_snapshot(path: &std::path::Path, spec: &SourceSpec) -> TrackSnapshot {
+    TrackSnapshot {
+        path: path.display().to_string(),
+        title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown").to_string(),
+        // Phase 3 fills these from real tags; inventing them from the path
+        // would show wrong data rather than no data.
+        artist: String::new(),
+        album: String::new(),
+        duration: spec.duration,
+        sample_rate: spec.sample_rate,
+        bit_depth: spec.bit_depth,
+        codec: spec.codec.to_uppercase(),
+    }
+}
+
+/// Rearrange interleaved frames from `src_ch` channels to `dst_ch`.
+///
+/// Deliberately simple: duplicate a mono source, average a multi-channel source
+/// down to mono, otherwise copy the channels that exist and leave the rest
+/// silent. Proper downmix coefficients are a phase 5 concern.
+fn map_channels(input: &[f32], src_ch: u16, dst_ch: u16, out: &mut Vec<f32>) {
+    let src = usize::from(src_ch).max(1);
+    let dst = usize::from(dst_ch).max(1);
+
+    out.clear();
+    if input.is_empty() {
+        return;
+    }
+
+    if src == dst {
+        out.extend_from_slice(input);
+        return;
+    }
+
+    let frames = input.len() / src;
+    out.reserve(frames * dst);
+
+    for f in 0..frames {
+        let frame = &input[f * src..(f + 1) * src];
+        if src == 1 {
+            for _ in 0..dst {
+                out.push(frame[0]);
+            }
+        } else if dst == 1 {
+            let sum: f32 = frame.iter().sum();
+            out.push(sum / src as f32);
+        } else {
+            for c in 0..dst {
+                out.push(frame.get(c).copied().unwrap_or(0.0));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_state_survives_the_atomic_round_trip() {
+        for state in
+            [PlayState::Stopped, PlayState::Playing, PlayState::Paused, PlayState::Buffering]
+        {
+            assert_eq!(PlayState::from_u8(state.as_u8()), state);
+        }
+    }
+
+    #[test]
+    fn an_unknown_state_byte_reads_as_stopped() {
+        // Defensive: a torn or future value must not panic the sampler.
+        assert_eq!(PlayState::from_u8(200), PlayState::Stopped);
+    }
+
+    #[test]
+    fn identical_channel_counts_are_copied_verbatim() {
+        let mut out = Vec::new();
+        let input = [1.0, 2.0, 3.0, 4.0];
+        map_channels(&input, 2, 2, &mut out);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn mono_is_duplicated_across_the_device_channels() {
+        let mut out = Vec::new();
+        map_channels(&[0.5, -0.5], 1, 2, &mut out);
+        assert_eq!(out, [0.5, 0.5, -0.5, -0.5]);
+    }
+
+    #[test]
+    fn a_stereo_source_averages_down_to_mono() {
+        let mut out = Vec::new();
+        map_channels(&[1.0, 0.0, 0.5, 0.5], 2, 1, &mut out);
+        assert_eq!(out, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn extra_device_channels_are_silent_not_garbage() {
+        let mut out = Vec::new();
+        map_channels(&[1.0, -1.0], 2, 4, &mut out);
+        assert_eq!(out, [1.0, -1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn surround_is_truncated_to_the_channels_the_device_has() {
+        let mut out = Vec::new();
+        map_channels(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 6, 2, &mut out);
+        assert_eq!(out, [1.0, 2.0]);
+    }
+
+    #[test]
+    fn empty_input_clears_the_output() {
+        let mut out = vec![9.0];
+        map_channels(&[], 2, 2, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_fresh_engine_reports_stopped_and_nothing_loaded() {
+        // Spawning must not require an audio device: the sink opens lazily on
+        // the first Load, so this is safe on a CI runner with no endpoint.
+        let engine = Engine::spawn(None);
+        let snap = engine.snapshot();
+        assert_eq!(snap.state, PlayState::Stopped);
+        assert!(snap.track.is_none());
+        assert_eq!(snap.position, 0.0);
+        assert!(!snap.bit_perfect, "nothing is loaded, so nothing can be bit-perfect");
+    }
+
+    #[test]
+    fn shared_mode_never_reports_bit_perfect() {
+        // The claim is load-bearing, so assert it at the engine boundary and
+        // not only in the sink.
+        let engine = Engine::spawn(None);
+        engine.send(EngineCommand::SetVolume(1.0)).expect("sending");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!engine.snapshot().bit_perfect);
+    }
+
+    #[test]
+    fn volume_is_clamped_and_reported_back() {
+        let engine = Engine::spawn(None);
+        engine.send(EngineCommand::SetVolume(5.0)).expect("sending");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(engine.snapshot().volume, 1.0, "volume above unity must clamp");
+
+        engine.send(EngineCommand::SetVolume(-1.0)).expect("sending");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(engine.snapshot().volume, 0.0);
+    }
+
+    #[test]
+    fn loading_a_missing_file_stops_rather_than_panicking() {
+        let engine = Engine::spawn(None);
+        engine
+            .send(EngineCommand::Load { path: PathBuf::from("nope.flac"), play: true })
+            .expect("sending");
+        std::thread::sleep(Duration::from_millis(100));
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.state, PlayState::Stopped);
+        assert!(snap.track.is_none(), "a failed load must not leave a phantom track");
+    }
+
+    #[test]
+    fn dropping_the_engine_joins_its_thread() {
+        // Drop sends Shutdown and joins; if that deadlocked this test would
+        // hang rather than fail, which is the signal we want.
+        let engine = Engine::spawn(None);
+        engine.send(EngineCommand::Stop).expect("sending");
+        drop(engine);
+    }
+}
+
+/// Null test and gapless transition, rendered through the file sink.
+///
+/// These run the whole engine pipeline (decode → encode → ring → sink) with
+/// no audio hardware, exactly as exclusive playback would — the only
+/// substitute is the destination. With DSP bypassed the written samples
+/// must be the decoded source samples, bit for bit.
+#[cfg(test)]
+mod null_and_gapless {
+    use super::*;
+    use crate::audio::decoder::{pattern_value, write_pattern_wav};
+
+    fn wait_for(
+        engine: &Engine,
+        timeout: Duration,
+        predicate: impl Fn(&EngineSnapshot) -> bool,
+    ) -> Option<EngineSnapshot> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let snapshot = engine.snapshot();
+            if predicate(&snapshot) {
+                return Some(snapshot);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Parse the file sink's fixed 44-byte-header WAV into (rate, channels,
+    /// stored bits, data bytes).
+    fn read_output_wav(path: &std::path::Path) -> (u32, u16, u16, Vec<u8>) {
+        let bytes = std::fs::read(path).expect("reading the rendered output");
+        assert!(bytes.len() >= 44, "output too short for a WAV header");
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let channels = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
+        let rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let bits = u16::from_le_bytes(bytes[34..36].try_into().unwrap());
+        let declared = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+        assert_eq!(declared, bytes.len() - 44, "data size must be patched by stop");
+        (rate, channels, bits, bytes[44..].to_vec())
+    }
+
+    /// Source samples at their significant depth, as i64.
+    fn expected_samples(bits: u32, count: usize) -> Vec<i64> {
+        (0..count).map(|i| pattern_value(i, bits)).collect()
+    }
+
+    /// Output-container words narrowed back to the source depth.
+    fn output_samples(data: &[u8], bits: u32) -> Vec<i64> {
+        match bits {
+            16 => data
+                .chunks_exact(2)
+                .map(|c| i64::from(i16::from_le_bytes(c.try_into().unwrap())))
+                .collect(),
+            24 => data
+                .chunks_exact(4)
+                .map(|c| i64::from(i32::from_le_bytes(c.try_into().unwrap())) >> 8)
+                .collect(),
+            32 => data
+                .chunks_exact(4)
+                .map(|c| i64::from(i32::from_le_bytes(c.try_into().unwrap())))
+                .collect(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn null_test_integer_sources_round_trip_exactly() {
+        for bits in [16u32, 24, 32] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let src = dir.path().join("source.wav");
+            let out_path = dir.path().join("rendered.wav");
+            let frames = 44_100 * 2;
+            write_pattern_wav(&src, 44_100, 2, bits, frames);
+
+            let engine = Engine::spawn_with_file_sink(out_path.clone());
+            engine
+                .send(EngineCommand::Load { path: src.clone(), play: false })
+                .expect("sending Load");
+
+            // Paused right after load: deterministic point to assert the
+            // claim, before playback races to the end of the file.
+            let loaded = wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+                .unwrap_or_else(|| {
+                    panic!("{bits}-bit fixture never loaded: {:?}", engine.snapshot())
+                });
+            assert!(loaded.bit_perfect, "{bits}-bit integer source at unity must be bit-perfect");
+            assert_eq!(loaded.device_bits, bits);
+            assert_eq!(loaded.device_rate, 44_100);
+            assert!(!loaded.exclusive, "the file sink is not an exclusive device");
+
+            engine.send(EngineCommand::Play).expect("sending Play");
+            wait_for(&engine, Duration::from_secs(15), |s| {
+                s.state == PlayState::Stopped && s.track.is_none()
+            })
+            .unwrap_or_else(|| panic!("{bits}-bit render never finished: {:?}", engine.snapshot()));
+
+            let (rate, channels, stored_bits, data) = read_output_wav(&out_path);
+            assert_eq!((rate, channels), (44_100, 2));
+            let expected_count = frames as usize * 2;
+            let rendered = output_samples(&data, bits);
+            let expected = expected_samples(bits, expected_count);
+            let first_mismatch =
+                rendered.iter().zip(&expected).position(|(a, b)| a != b).unwrap_or(
+                    if rendered.len() == expected.len() {
+                        usize::MAX
+                    } else {
+                        rendered.len().min(expected.len())
+                    },
+                );
+            assert_eq!(
+                rendered.len(),
+                expected.len(),
+                "{bits}-bit render length: first mismatch at {first_mismatch}"
+            );
+            assert!(
+                first_mismatch == usize::MAX,
+                "{bits}-bit samples must round-trip exactly; first mismatch at sample \
+                 {first_mismatch}: got {:?}, want {:?}",
+                rendered.get(first_mismatch),
+                expected.get(first_mismatch)
+            );
+
+            // For 16/32 the container *is* the source layout, so the raw
+            // bytes must match too. For 24 the device container is
+            // 24-in-32 where the file layout is packed 3-byte; the values
+            // above are the identity and every low byte must be zero.
+            if bits == 24 {
+                assert!(
+                    data.chunks_exact(4).all(|c| c[0] == 0),
+                    "24-in-32 container words must be left-justified"
+                );
+            } else {
+                let mut expected_bytes = Vec::new();
+                for v in expected_samples(bits, expected_count) {
+                    expected_bytes.extend_from_slice(&v.to_le_bytes()[..(bits / 8) as usize]);
+                }
+                assert_eq!(data, expected_bytes, "{bits}-bit data bytes must be identical");
+            }
+            assert_eq!(stored_bits, if bits == 24 { 32 } else { bits as u16 });
+        }
+    }
+
+    #[test]
+    fn gapless_next_track_continues_without_a_stop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a_path = dir.path().join("a.wav");
+        let b_path = dir.path().join("b.wav");
+        let out_path = dir.path().join("rendered.wav");
+        let a_frames = 44_100 * 2;
+        let b_frames = 44_100;
+        write_pattern_wav(&a_path, 44_100, 2, 16, a_frames);
+        write_pattern_wav(&b_path, 44_100, 2, 16, b_frames);
+
+        let engine = Engine::spawn_with_file_sink(out_path.clone());
+        let a_shown = a_path.display().to_string();
+        let b_shown = b_path.display().to_string();
+
+        // Record every shown-track transition from a polling thread. The
+        // file render is unpaced (decode-bound), so a casual poll in the
+        // test body could miss a short B entirely; the recorder cannot
+        // miss a transition that lasts longer than its poll interval.
+        let transitions = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let recorder = {
+            let shared = Arc::clone(&engine.shared);
+            let transitions = Arc::clone(&transitions);
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                let mut last: Option<Option<String>> = None;
+                let mut seen_track = false;
+                while std::time::Instant::now() < deadline {
+                    let snap = shared.snapshot();
+                    let shown = snap.track.as_ref().map(|t| t.path.clone());
+                    if shown.is_some() {
+                        seen_track = true;
+                    }
+                    // Record from the first real track onward, so the
+                    // pre-load None does not masquerade as a mid-playback stop.
+                    if seen_track && last.as_ref() != Some(&shown) {
+                        transitions.lock().expect("transitions lock").push(shown.clone());
+                        last = Some(shown);
+                    }
+                    if seen_track && snap.state == PlayState::Stopped && snap.track.is_none() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            })
+        };
+
+        // Load paused, name the next track, then play. Paused, the engine
+        // cannot race to EOF before the hint is processed (the unpaced
+        // file render would otherwise occasionally win that race, which
+        // is a test-harness artifact, not a playback behaviour).
+        engine.send(EngineCommand::Load { path: a_path, play: false }).expect("sending Load");
+        wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .unwrap_or_else(|| panic!("track A never loaded: {:?}", engine.snapshot()));
+        engine.send(EngineCommand::SetNext(Some(b_path.clone()))).expect("sending SetNext");
+        engine.send(EngineCommand::Play).expect("sending Play");
+
+        let _ = recorder.join();
+        let transitions = transitions.lock().expect("transitions lock").clone();
+        assert_eq!(
+            transitions.first().map(|t| t.as_deref()),
+            Some(Some(a_shown.as_str())),
+            "first shown track must be A, transitions: {transitions:?}"
+        );
+        assert!(
+            transitions.iter().any(|t| t.as_deref() == Some(b_shown.as_str())),
+            "engine never showed track B: {transitions:?}"
+        );
+        // No None between A and B: going through Stopped/None there would
+        // be exactly the audible gap this test exists to rule out.
+        let pos_b =
+            transitions.iter().position(|t| t.as_deref() == Some(b_shown.as_str())).unwrap();
+        assert!(
+            !transitions[..pos_b].iter().any(|t| t.is_none()),
+            "engine went through no-track before B — that is a gap: {transitions:?}"
+        );
+
+        let (_, _, _, data) = read_output_wav(&out_path);
+        let mut expected = expected_samples(16, a_frames as usize * 2);
+        expected.extend(expected_samples(16, b_frames as usize * 2));
+        let rendered = output_samples(&data, 16);
+        let first_mismatch = rendered.iter().zip(&expected).position(|(a, b)| a != b).unwrap_or(
+            if rendered.len() == expected.len() {
+                usize::MAX
+            } else {
+                rendered.len().min(expected.len())
+            },
+        );
+        assert_eq!(
+            rendered.len(),
+            expected.len(),
+            "gapless render length (junction at {}, first mismatch at {})",
+            a_frames as usize * 2,
+            first_mismatch
+        );
+        assert!(
+            first_mismatch == usize::MAX,
+            "rendered audio must be A immediately followed by B; first mismatch at sample \
+             {first_mismatch} (junction at {}): got {:?} want {:?}",
+            a_frames as usize * 2,
+            rendered.get(first_mismatch.saturating_sub(2)..first_mismatch + 3),
+            expected.get(first_mismatch.saturating_sub(2)..first_mismatch + 3)
+        );
+    }
+
+    /// A next track at a rate the open stream cannot carry: the engine must
+    /// reopen the device at the new rate and keep playing.
+    ///
+    /// The reopen itself is audible as a brief gap on real hardware — an
+    /// exclusive device cannot change its clock mid-stream, so there is no
+    /// gapless path across a rate change. What must not happen is playback
+    /// ending, or the new track being resampled to the old rate.
+    #[test]
+    fn a_rate_change_reopens_the_stream_rather_than_stopping() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a_path = dir.path().join("a44.wav");
+        let b_path = dir.path().join("b48.wav");
+        let out_path = dir.path().join("rendered.wav");
+        let b_frames = 48_000;
+        write_pattern_wav(&a_path, 44_100, 2, 16, 44_100);
+        write_pattern_wav(&b_path, 48_000, 2, 16, b_frames);
+
+        let engine = Engine::spawn_with_file_sink(out_path.clone());
+        let a_shown = a_path.display().to_string();
+        let b_shown = b_path.display().to_string();
+
+        // Same recorder as the gapless test: the file render is unpaced, so a
+        // poll from the test body could miss the whole of B.
+        let transitions = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let recorder = {
+            let shared = Arc::clone(&engine.shared);
+            let transitions = Arc::clone(&transitions);
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                let mut last: Option<Option<String>> = None;
+                let mut seen_track = false;
+                while std::time::Instant::now() < deadline {
+                    let snap = shared.snapshot();
+                    let shown = snap.track.as_ref().map(|t| t.path.clone());
+                    if shown.is_some() {
+                        seen_track = true;
+                    }
+                    if seen_track && last.as_ref() != Some(&shown) {
+                        transitions.lock().expect("transitions lock").push(shown.clone());
+                        last = Some(shown);
+                    }
+                    if seen_track && snap.state == PlayState::Stopped && snap.track.is_none() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            })
+        };
+
+        engine.send(EngineCommand::Load { path: a_path, play: false }).expect("sending Load");
+        wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .unwrap_or_else(|| panic!("track A never loaded: {:?}", engine.snapshot()));
+        engine.send(EngineCommand::SetNext(Some(b_path.clone()))).expect("sending SetNext");
+        engine.send(EngineCommand::Play).expect("sending Play");
+
+        let _ = recorder.join();
+        let transitions = transitions.lock().expect("transitions lock").clone();
+        assert_eq!(
+            transitions.first().map(|t| t.as_deref()),
+            Some(Some(a_shown.as_str())),
+            "first shown track must be A, transitions: {transitions:?}"
+        );
+        let pos_b = transitions
+            .iter()
+            .position(|t| t.as_deref() == Some(b_shown.as_str()))
+            .unwrap_or_else(|| panic!("engine never reached track B: {transitions:?}"));
+        // Reaching B without passing through no-track means the engine
+        // reopened the stream instead of treating the rate change as an end.
+        assert!(
+            !transitions[..pos_b].iter().any(|t| t.is_none()),
+            "engine stopped before B instead of reopening: {transitions:?}"
+        );
+
+        // The file sink truncates on restart, so the rendered file holds B
+        // alone — which is the point: its header carries the rate the stream
+        // was reopened at, and its samples are B's, unresampled.
+        let (rate, channels, bits, data) = read_output_wav(&out_path);
+        assert_eq!(rate, 48_000, "stream must have reopened at the new track's rate");
+        assert_eq!((channels, bits), (2, 16));
+        let expected = expected_samples(16, b_frames as usize * 2);
+        let rendered = output_samples(&data, 16);
+        assert_eq!(rendered.len(), expected.len(), "B must render in full after the reopen");
+        let first_mismatch = rendered.iter().zip(&expected).position(|(a, b)| a != b);
+        assert!(
+            first_mismatch.is_none(),
+            "B must be sample-exact after the reopen; first mismatch at {:?}",
+            first_mismatch
+        );
+    }
+
+    #[test]
+    fn bit_perfect_requires_all_three_conditions() {
+        let spec = |bit_depth: u32, integer_native: bool| SourceSpec {
+            sample_rate: 44_100,
+            channels: 2,
+            bit_depth,
+            codec: "flac".into(),
+            duration: 1.0,
+            integer_native,
+        };
+        let exact = Some(StreamFormat::new(44_100, 2, SampleFormat::I16));
+
+        assert!(bit_perfect_active(true, &spec(16, true), exact, 1.0, true), "all conditions met");
+
+        // Condition 1: backend capability (shared mode is false here).
+        assert!(!bit_perfect_active(false, &spec(16, true), exact, 1.0, true));
+        // Condition 2: DSP bypass — float source, gain, resampler.
+        assert!(!bit_perfect_active(true, &spec(16, false), exact, 1.0, true));
+        assert!(!bit_perfect_active(true, &spec(16, true), exact, 0.5, true));
+        assert!(!bit_perfect_active(true, &spec(16, true), exact, 1.0, false));
+        // Condition 3: exact rate, channels, depth; integer format.
+        assert!(!bit_perfect_active(
+            true,
+            &spec(16, true),
+            Some(StreamFormat::new(48_000, 2, SampleFormat::I16)),
+            1.0,
+            true
+        ));
+        assert!(!bit_perfect_active(
+            true,
+            &spec(16, true),
+            Some(StreamFormat::new(44_100, 1, SampleFormat::I16)),
+            1.0,
+            true
+        ));
+        assert!(
+            !bit_perfect_active(
+                true,
+                &spec(16, true),
+                Some(StreamFormat::new(44_100, 2, SampleFormat::I24)),
+                1.0,
+                true
+            ),
+            "a widened depth is exact playback, but not bit-perfect"
+        );
+        assert!(!bit_perfect_active(
+            true,
+            &spec(16, true),
+            Some(StreamFormat::new(44_100, 2, SampleFormat::F32)),
+            1.0,
+            true
+        ));
+        assert!(!bit_perfect_active(true, &spec(16, true), None, 1.0, true));
+    }
+
+    #[test]
+    fn same_stream_continuation_depends_only_on_the_clock() {
+        let exclusive = StreamFormat::new(44_100, 2, SampleFormat::I16);
+        assert!(can_continue_same_stream(exclusive, 44_100));
+        assert!(
+            !can_continue_same_stream(exclusive, 48_000),
+            "exclusive cannot change clock mid-stream"
+        );
+
+        // Shared mode is float at the mixer rate; the resampler bridges any
+        // source rate, so the stream can always continue.
+        let shared = StreamFormat::new(48_000, 2, SampleFormat::F32);
+        assert!(can_continue_same_stream(shared, 44_100));
+        assert!(can_continue_same_stream(shared, 96_000));
+    }
+}
+
+/// Exclusive-mode badge verification on a real endpoint, without making a
+/// sound: the track is loaded paused, so the exclusive stream is opened
+/// and negotiated but never started. The snapshot must then report the
+/// engine's own verdict — exclusive engaged, the negotiated depth, and
+/// bit-perfect only when device depth equals source depth.
+///
+/// **Hardware-dependent.** Skipped unless `AUVYRIX_EXCLUSIVE_TEST=1`.
+/// On the machine this was verified on (2026-12-16), the default endpoint
+/// accepts 48 kHz/16-bit stereo exclusively (and rejected 44.1/96/192 kHz
+/// and 24/32-bit at 48 kHz), so a 48/16 source lights the badge and a
+/// 44.1/16 source honestly falls back to shared.
+#[cfg(test)]
+mod exclusive_hardware {
+    use super::*;
+    use crate::audio::decoder::write_pattern_wav;
+
+    fn exclusive_engine() -> Engine {
+        Engine::spawn_with_output(OutputConfig { device_id: None, exclusive: true, buffer_ms: 50 })
+    }
+
+    fn load_paused(engine: &Engine, path: &std::path::Path) -> EngineSnapshot {
+        engine
+            .send(EngineCommand::Load { path: path.to_path_buf(), play: false })
+            .expect("sending Load");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = engine.snapshot();
+            if snap.track.is_some() {
+                return snap;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "paused exclusive load never reported a track: {snap:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn badge_lights_only_for_an_exact_native_format() {
+        if std::env::var_os("AUVYRIX_EXCLUSIVE_TEST").is_none() {
+            eprintln!("AUVYRIX_EXCLUSIVE_TEST not set; skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        // The format this machine's endpoint accepts exclusively: the
+        // badge must light, from the engine's snapshot alone.
+        let native_path = dir.path().join("native48.wav");
+        write_pattern_wav(&native_path, 48_000, 2, 16, 48_000);
+        let engine = exclusive_engine();
+        let snap = load_paused(&engine, &native_path);
+        eprintln!("48k/16 exclusive load: {snap:?}");
+        assert!(
+            snap.exclusive,
+            "endpoint accepted 48k/16 in the probe; engine must engage exclusive"
+        );
+        assert_eq!(snap.device_rate, 48_000);
+        assert_eq!(snap.device_bits, 16);
+        assert!(
+            snap.bit_perfect,
+            "exact rate + depth, integer source, unity gain: badge must light"
+        );
+        drop(engine);
+
+        // A format the probe rejected at every depth: no badge, and the
+        // fallback is shared playback facts, not silence or a false claim.
+        let rejected_path = dir.path().join("rejected44.wav");
+        write_pattern_wav(&rejected_path, 44_100, 2, 16, 44_100);
+        let engine = exclusive_engine();
+        let snap = load_paused(&engine, &rejected_path);
+        eprintln!("44.1k/16 exclusive load: {snap:?}");
+        assert!(!snap.bit_perfect, "a rejected format must never light the badge");
+        drop(engine);
+    }
+
+    /// Audible path: a quiet sine through the exclusive engine must play,
+    /// advance position, and pause cleanly. Gated like the badge test.
+    #[test]
+    fn exclusive_playback_advances_position() {
+        if std::env::var_os("AUVYRIX_EXCLUSIVE_TEST").is_none() {
+            eprintln!("AUVYRIX_EXCLUSIVE_TEST not set; skipping");
+            return;
+        }
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("sine48.wav");
+        {
+            let mut f = std::fs::File::create(&path).expect("creating the sine fixture");
+            let frames: u32 = 48_000 * 3;
+            let data_len: u32 = frames * 2 * 2;
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_len).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&48_000u32.to_le_bytes()).unwrap();
+            f.write_all(&192_000u32.to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_len.to_le_bytes()).unwrap();
+            for i in 0..frames {
+                let t = i as f64 / 48_000.0;
+                let v = ((t * 440.0 * std::f64::consts::TAU).sin() * 0.05 * 32_767.0) as i16;
+                f.write_all(&v.to_le_bytes()).unwrap();
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+
+        let engine = exclusive_engine();
+        engine.send(EngineCommand::Load { path, play: true }).expect("sending Load");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut playing = None;
+        while std::time::Instant::now() < deadline {
+            let snap = engine.snapshot();
+            if snap.state == PlayState::Playing && snap.position > 0.05 {
+                playing = Some(snap);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let snap = playing
+            .unwrap_or_else(|| panic!("exclusive playback never started: {:?}", engine.snapshot()));
+        eprintln!("exclusive playing: {snap:?}");
+        assert!(
+            snap.exclusive && snap.bit_perfect,
+            "playing snapshot must carry the badge: {snap:?}"
+        );
+
+        let before = engine.snapshot().position;
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(engine.snapshot().position > before, "position stalled during exclusive playback");
+
+        engine.send(EngineCommand::Pause).expect("sending Pause");
+        std::thread::sleep(Duration::from_millis(300));
+        let paused_at = engine.snapshot().position;
+        std::thread::sleep(Duration::from_millis(300));
+        let still = engine.snapshot().position;
+        assert!(
+            (still - paused_at).abs() < 0.2,
+            "position moved while paused: {paused_at} -> {still}"
+        );
+        engine.send(EngineCommand::Stop).expect("sending Stop");
+    }
+}
+
+/// End-to-end playback against a real music folder and a real output device.
+///
+/// **Hardware-dependent.** These open the default WASAPI endpoint and push
+/// audio to it, so they are skipped unless `AUVYRIX_SAMPLE_DIR` points at a
+/// directory. CI has neither music nor an audio device and must never run
+/// them; a green CI says nothing about whether these pass.
+///
+/// ```sh
+/// AUVYRIX_SAMPLE_DIR="C:/Users/me/Music/Sample" \
+///   cargo test --manifest-path src-tauri/Cargo.toml sample_playback -- --nocapture
+/// ```
+#[cfg(test)]
+mod sample_playback {
+    use super::*;
+
+    /// Give the engine time to open a device, decode and start the stream.
+    const START_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn sample_dir() -> Option<std::path::PathBuf> {
+        let dir = std::env::var_os("AUVYRIX_SAMPLE_DIR")?;
+        let path = std::path::PathBuf::from(dir);
+        path.is_dir().then_some(path)
+    }
+
+    /// First file with the given extension, so each codec can be exercised.
+    fn first_with_extension(dir: &std::path::Path, want: &str) -> Option<std::path::PathBuf> {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(want))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().next()
+    }
+
+    /// Poll until `predicate` holds or the timeout expires.
+    fn wait_for(
+        engine: &Engine,
+        timeout: Duration,
+        predicate: impl Fn(&EngineSnapshot) -> bool,
+    ) -> Option<EngineSnapshot> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let snapshot = engine.snapshot();
+            if predicate(&snapshot) {
+                return Some(snapshot);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn play_one(path: &std::path::Path) {
+        let engine = Engine::spawn(None);
+        engine
+            .send(EngineCommand::Load { path: path.to_path_buf(), play: true })
+            .expect("sending Load");
+
+        let started = wait_for(&engine, START_TIMEOUT, |s| {
+            s.state == PlayState::Playing && s.position > 0.05
+        });
+
+        let Some(snapshot) = started else {
+            panic!("{} never started playing: {:?}", path.display(), engine.snapshot());
+        };
+
+        let track = snapshot.track.as_ref().expect("a playing engine must report a track");
+        eprintln!(
+            "  {} -> {} {}Hz {}bit, device {}Hz",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            track.codec,
+            track.sample_rate,
+            track.bit_depth,
+            snapshot.device_rate
+        );
+
+        assert!(track.duration > 0.0, "duration should be known for a file on disk");
+        assert!(snapshot.device_rate > 0, "a playing engine must have an open device");
+        assert!(!snapshot.bit_perfect, "shared mode is never bit-perfect");
+
+        // Position must keep advancing: a stalled ring would leave it frozen
+        // while the state still reads Playing.
+        let before = engine.snapshot().position;
+        std::thread::sleep(Duration::from_millis(400));
+        let after = engine.snapshot().position;
+        assert!(after > before, "position stalled at {before} — audio is not flowing");
+
+        // Pause must actually stop the clock.
+        engine.send(EngineCommand::Pause).expect("sending Pause");
+        wait_for(&engine, Duration::from_secs(2), |s| s.state == PlayState::Paused)
+            .unwrap_or_else(|| panic!("never paused: {:?}", engine.snapshot()));
+
+        let paused_at = engine.snapshot().position;
+        std::thread::sleep(Duration::from_millis(300));
+        let still = engine.snapshot().position;
+        assert!(
+            (still - paused_at).abs() < 0.2,
+            "position moved from {paused_at} to {still} while paused"
+        );
+    }
+
+    #[test]
+    fn plays_an_mp3_from_the_sample_folder() {
+        let Some(dir) = sample_dir() else {
+            eprintln!("AUVYRIX_SAMPLE_DIR not set; skipping");
+            return;
+        };
+        let Some(path) = first_with_extension(&dir, "mp3") else {
+            eprintln!("no mp3 in the sample folder; skipping");
+            return;
+        };
+        play_one(&path);
+    }
+
+    #[test]
+    fn plays_a_flac_from_the_sample_folder() {
+        let Some(dir) = sample_dir() else {
+            eprintln!("AUVYRIX_SAMPLE_DIR not set; skipping");
+            return;
+        };
+        let Some(path) = first_with_extension(&dir, "flac") else {
+            eprintln!("no flac in the sample folder; skipping");
+            return;
+        };
+        play_one(&path);
+    }
+
+    #[test]
+    fn plays_an_m4a_from_the_sample_folder() {
+        let Some(dir) = sample_dir() else {
+            eprintln!("AUVYRIX_SAMPLE_DIR not set; skipping");
+            return;
+        };
+        let Some(path) = first_with_extension(&dir, "m4a") else {
+            eprintln!("no m4a in the sample folder; skipping");
+            return;
+        };
+        play_one(&path);
+    }
+
+    #[test]
+    fn seeking_moves_playback_and_it_keeps_running() {
+        let Some(dir) = sample_dir() else {
+            eprintln!("AUVYRIX_SAMPLE_DIR not set; skipping");
+            return;
+        };
+        let Some(path) = first_with_extension(&dir, "mp3") else { return };
+
+        let engine = Engine::spawn(None);
+        engine.send(EngineCommand::Load { path, play: true }).expect("sending Load");
+
+        let snapshot = wait_for(&engine, START_TIMEOUT, |s| {
+            s.state == PlayState::Playing && s.position > 0.05
+        })
+        .unwrap_or_else(|| panic!("never started: {:?}", engine.snapshot()));
+
+        let target = (snapshot.duration * 0.5).max(5.0);
+        engine.send(EngineCommand::Seek(target)).expect("sending Seek");
+
+        let landed =
+            wait_for(&engine, Duration::from_secs(3), |s| (s.position - target).abs() < 1.5)
+                .unwrap_or_else(|| {
+                    panic!("seek to {target}s never landed: {:?}", engine.snapshot())
+                });
+
+        // And it must keep playing from there, not stall at the seek point.
+        let before = landed.position;
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(engine.snapshot().position > before, "playback stalled after seeking to {target}s");
+    }
+}

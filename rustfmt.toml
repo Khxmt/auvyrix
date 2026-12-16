@@ -1,0 +1,6 @@
+edition = "2021"
+max_width = 100
+# Default heuristics cap call/struct widths well below max_width, which wraps
+# short, readable expressions across five lines. Scale them with max_width.
+use_small_heuristics = "Max"
+use_field_init_shorthand = true

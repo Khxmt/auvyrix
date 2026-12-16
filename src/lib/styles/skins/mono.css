@@ -1,0 +1,61 @@
+/* Skin: mono — dense and quiet.
+
+   For large libraries in small windows. Square corners, elevation reduced to
+   hairlines, tight rows, motion close to instant. Nothing moves that does not
+   have to.
+
+   Contract: form and motion only. See docs/ui-skins.md. */
+
+[data-skin="mono"] {
+  --r-xs: 0px;
+  --r-sm: 2px;
+  --r-md: 3px;
+  --r-lg: 4px;
+  --r-xl: 6px;
+
+  /* Hairlines instead of depth. Still composed from the theme colour so the
+     light variant does not need its own rule. */
+  --shadow-1: 0 0 0 1px rgb(var(--shadow-color) / calc(0.3 * var(--shadow-strength)));
+  --shadow-2: 0 1px 3px rgb(var(--shadow-color) / calc(0.3 * var(--shadow-strength)));
+  --shadow-3: 0 4px 12px rgb(var(--shadow-color) / calc(0.36 * var(--shadow-strength)));
+
+  /* Linear and short: a list this dense should feel like it redraws, not like
+     it animates. No spring — overshoot in a tight layout reads as a glitch. */
+  --ease-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring: cubic-bezier(0.4, 0, 0.2, 1);
+  --t-fast: 70ms;
+  --t-med: 110ms;
+  --t-slow: 160ms;
+
+  --titlebar-h: 30px;
+  --nowplaying-h: 66px;
+
+  --ctl-size: 28px;
+  --ctl-size-sm: 24px;
+  --ctl-size-primary: 30px;
+  --ctl-radius: var(--r-sm);
+  --press-scale: 0.95;
+
+  --skin-ctl-bg: transparent;
+  --skin-ctl-bg-active: var(--bg-press);
+
+  --row-h: 28px;
+  --art-size-bar: 42px;
+  --art-radius: var(--r-xs);
+  --art-tile-min: 132px;
+
+  --slider-h: 3px;
+  --slider-thumb: 10px;
+}
+
+/* Compact density: the densest the interface goes. Below this, hit targets stop
+   being reliable with a mouse. */
+[data-skin="mono"][data-density="compact"] {
+  --ctl-size: 24px;
+  --ctl-size-sm: 22px;
+  --ctl-size-primary: 26px;
+  --row-h: 24px;
+  --nowplaying-h: 56px;
+  --art-size-bar: 36px;
+  --art-tile-min: 112px;
+}

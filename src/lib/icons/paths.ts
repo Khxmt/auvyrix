@@ -1,0 +1,130 @@
+/* Original Auvyrix icon set. 24x24 grid, 1.75px stroke unless `fill` is set.
+   Transport glyphs are filled for optical weight against stroked UI icons. */
+
+export interface IconDef {
+  /** One or more SVG path `d` strings. */
+  d: string[];
+  /** Filled rather than stroked. */
+  fill?: boolean;
+  /** Extra primitive elements that are awkward as paths. */
+  circles?: { cx: number; cy: number; r: number; fill?: boolean }[];
+}
+
+export const icons = {
+  // --- transport ---
+  play: { d: ['M8 5.2 19.2 12 8 18.8Z'], fill: true },
+  pause: { d: ['M8.5 5h2.6v14H8.5Z', 'M12.9 5h2.6v14h-2.6Z'], fill: true },
+  stop: { d: ['M6.5 6.5h11v11h-11Z'], fill: true },
+  prev: { d: ['M6.5 5.4h2.3v13.2H6.5Z', 'M19 5.4v13.2L9.8 12Z'], fill: true },
+  next: { d: ['M15.2 5.4h2.3v13.2h-2.3Z', 'M5 5.4 14.2 12 5 18.6Z'], fill: true },
+  shuffle: {
+    d: [
+      'M3 7h2.8c1 0 1.9.45 2.5 1.23l5.4 7.04A3.2 3.2 0 0 0 16.2 17H21',
+      'M3 17h2.8c1 0 1.9-.45 2.5-1.23l5.4-7.04A3.2 3.2 0 0 1 16.2 7H21',
+      'M18.3 4.2 21 7l-2.7 2.8',
+      'M18.3 14.2 21 17l-2.7 2.8'
+    ]
+  },
+  repeat: {
+    d: [
+      'M4 10.5V9a3 3 0 0 1 3-3h10.5',
+      'M15 3.2 18.3 6 15 8.8',
+      'M20 13.5V15a3 3 0 0 1-3 3H6.5',
+      'M9 15.2 5.7 18 9 20.8'
+    ]
+  },
+  repeatOne: {
+    d: [
+      'M4 10.5V9a3 3 0 0 1 3-3h10.5',
+      'M15 3.2 18.3 6 15 8.8',
+      'M20 13.5V15a3 3 0 0 1-3 3H6.5',
+      'M9 15.2 5.7 18 9 20.8',
+      'M11.4 10.6 12.8 9.7v4.6'
+    ]
+  },
+
+  // --- audio ---
+  volume: {
+    d: [
+      'M4 9.4h3.1L11.4 5.8v12.4L7.1 14.6H4Z',
+      'M15 9.6a3.6 3.6 0 0 1 0 4.8',
+      'M17.7 7a7.3 7.3 0 0 1 0 10'
+    ]
+  },
+  volumeMute: {
+    d: ['M4 9.4h3.1L11.4 5.8v12.4L7.1 14.6H4Z', 'M15.4 9.8 20.4 14.2', 'M20.4 9.8 15.4 14.2']
+  },
+  equalizer: {
+    d: ['M7 4v5.2', 'M7 14.8V20', 'M12 4v2.2', 'M12 11.8V20', 'M17 4v8.2', 'M17 17.8V20'],
+    circles: [
+      { cx: 7, cy: 12, r: 2.6 },
+      { cx: 12, cy: 9, r: 2.6 },
+      { cx: 17, cy: 15, r: 2.6 }
+    ]
+  },
+  settings: {
+    d: ['M4 7h4.2', 'M13.8 7H20', 'M4 17h8.2', 'M17.8 17H20', 'M4 12h2.2', 'M11.8 12H20'],
+    circles: [
+      { cx: 11, cy: 7, r: 2.6 },
+      { cx: 15, cy: 17, r: 2.6 },
+      { cx: 9, cy: 12, r: 2.6 }
+    ]
+  },
+  waveform: {
+    d: ['M3 12h2', 'M7.5 8v8', 'M12 4.5v15', 'M16.5 8v8', 'M21 12h-2']
+  },
+
+  // --- library ---
+  search: { d: ['M20 20l-3.6-3.6'], circles: [{ cx: 11, cy: 11, r: 6.4 }] },
+  folder: { d: ['M3.5 7.2a1.7 1.7 0 0 1 1.7-1.7h3.3l2 2.4h8.3a1.7 1.7 0 0 1 1.7 1.7v7.9a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7Z'] },
+  album: { d: [], circles: [{ cx: 12, cy: 12, r: 8.2 }, { cx: 12, cy: 12, r: 2.4 }] },
+  artist: {
+    d: ['M12 3.8a3 3 0 0 1 3 3v4.4a3 3 0 1 1-6 0V6.8a3 3 0 0 1 3-3Z', 'M6 11a6 6 0 0 0 12 0', 'M12 17.2V20.5', 'M8.8 20.5h6.4']
+  },
+  genre: { d: ['M4 5.5h7.6l8 8-6.1 6.1-8-8Z'], circles: [{ cx: 8.4, cy: 9.9, r: 1.5 }] },
+  playlist: { d: ['M4 7h11', 'M4 12h11', 'M4 17h6'], circles: [{ cx: 17.8, cy: 16.4, r: 2.6 }] },
+  queue: { d: ['M4 7h16', 'M4 12h16', 'M4 17h10', 'M17.5 14.5v5', 'M15 17h5'] },
+  track: { d: ['M9 18V5.6l9-1.8v12.4'], circles: [{ cx: 6.6, cy: 18, r: 2.6 }, { cx: 15.6, cy: 16.2, r: 2.6 }] },
+
+  // --- streaming ---
+  radio: {
+    d: ['M6.3 8.6a7 7 0 0 0 0 9.6', 'M17.7 8.6a7 7 0 0 1 0 9.6', 'M9 11.2a3.3 3.3 0 0 0 0 4.4', 'M15 11.2a3.3 3.3 0 0 1 0 4.4', 'M16.5 3.4 9.5 7'],
+    circles: [{ cx: 12, cy: 13.4, r: 1.6, fill: true }]
+  },
+  podcast: {
+    d: ['M4.5 19.5a4 4 0 0 1 3.4-6.1', 'M19.5 19.5a4 4 0 0 0-3.4-6.1', 'M3 11a9 9 0 0 1 18 0'],
+    circles: [{ cx: 12, cy: 17.5, r: 2.6 }]
+  },
+  server: {
+    d: ['M4 5.5h16v5H4Z', 'M4 13.5h16v5H4Z', 'M7 8h.01', 'M7 16h.01']
+  },
+  network: {
+    d: ['M12 14.5V9.5', 'M4.2 18.5h4.6v2.6H4.2Z', 'M15.2 18.5h4.6v2.6h-4.6Z', 'M6.5 18.5v-2.2h11v2.2'],
+    circles: [{ cx: 12, cy: 6, r: 3.2 }]
+  },
+
+  // --- actions ---
+  heart: { d: ['M12 19.6 4.9 12.7a4.3 4.3 0 0 1 6.1-6.1l1 1 1-1a4.3 4.3 0 1 1 6.1 6.1Z'] },
+  plus: { d: ['M12 5v14', 'M5 12h14'] },
+  close: { d: ['M6 6 18 18', 'M18 6 6 18'] },
+  check: { d: ['M4.5 12.5 9.5 17.5 19.5 7'] },
+  chevronLeft: { d: ['M14.5 5.5 8 12l6.5 6.5'] },
+  chevronRight: { d: ['M9.5 5.5 16 12l-6.5 6.5'] },
+  chevronDown: { d: ['M5.5 9.5 12 16l6.5-6.5'] },
+  more: {
+    d: [],
+    circles: [
+      { cx: 12, cy: 5.5, r: 1.7, fill: true },
+      { cx: 12, cy: 12, r: 1.7, fill: true },
+      { cx: 12, cy: 18.5, r: 1.7, fill: true }
+    ]
+  },
+
+  // --- window chrome (10px optical grid, drawn on 24 for consistency) ---
+  winMinimize: { d: ['M5 12h14'] },
+  winMaximize: { d: ['M5.5 5.5h13v13h-13Z'] },
+  winRestore: { d: ['M8 8V5.5h10.5V16H16', 'M5.5 8H16v10.5H5.5Z'] },
+  winClose: { d: ['M6.5 6.5 17.5 17.5', 'M17.5 6.5 6.5 17.5'] }
+} satisfies Record<string, IconDef>;
+
+export type IconName = keyof typeof icons;

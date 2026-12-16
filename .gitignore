@@ -1,0 +1,20 @@
+# Build output
+dist/
+node_modules/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Decompiled third-party APK source — NOT part of this project, never commit.
+Poweramp-build-1039-uni-src/
+*.apk
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+
+# Local config
+.env
+.env.local
