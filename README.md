@@ -26,7 +26,7 @@ Early development. See [`docs/roadmap.md`](docs/roadmap.md) for the phase plan, 
 |---|---|---|
 | 0 | Project scaffold, brand system, settings and skins | done |
 | 1 | Audio engine core (decode, shared output) | done |
-| 2 | WASAPI exclusive + bit-perfect path | built; unverified on hardware |
+| 2 | WASAPI exclusive + bit-perfect path | done |
 | 3 | Library: scan, tags, artwork, search | done |
 | 4 | Player and library UI | built; browse queries measured, frame rate not |
 | 5 | DSP: equalizer, tone, ReplayGain | planned |

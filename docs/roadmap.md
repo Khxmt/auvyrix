@@ -31,7 +31,7 @@ artist/album are blank, not guessed), artwork (phase 3), a real queue with shuff
 (phase 6 — next/previous walk the listed folder and nothing more), and gapless (phase 2). The
 resampler is linear and audibly imperfect on large ratios; phase 5 replaces it.
 
-## Phase 2 — Exclusive output and bit-perfect
+## Phase 2 — Exclusive output and bit-perfect ✅
 
 - Event-driven WASAPI exclusive backend
 - Device format negotiation via `IsFormatSupported`
@@ -41,21 +41,26 @@ resampler is linear and audibly imperfect on large ratios; phase 5 replaces it.
 - Settings screen — the Audio section is added to the screen built in phase 0: device picker,
   exclusive toggle, buffer size
 
-*Done when:* the null test passes and the bit-perfect badge lights on real hardware.
+*Done when:* the null test passes and the bit-perfect badge lights on real hardware. **Met.**
 
-**Half met.** All of the above is built, and the headless half is green: the null test renders
-i16/i24/i32 sources through the full engine path and hashes identically to the source, gapless
-crosses a track boundary with no sample gap, a rate change reopens the stream rather than
-stopping, and `bit_perfect_active` is asserted against each of its three conditions
-independently. The Audio section drives real settings — device, exclusive toggle, buffer size —
-and the status line reports the rate the engine actually opened.
+Headless: the null test renders i16/i24/i32 sources through the full engine path and hashes
+identically to the source, gapless crosses a track boundary with no sample gap, a rate change
+reopens the stream rather than stopping, and `bit_perfect_active` is asserted against each of
+its three conditions independently. The Audio section drives real settings — device, exclusive
+toggle, buffer size — and the status line reports what the engine actually opened.
 
-The other half is a hardware claim and is **not** verified: nothing here has opened a real
-exclusive stream, so whether `IsFormatSupported` accepts a given DAC's native rate and depth,
-whether the badge lights, and how the rate switch sounds on a real device are all open. The
-phase stays unticked until someone runs it on hardware. A device that refuses exclusive mode
-falls back to shared and reports `exclusive = false`, `bit_perfect = false` rather than playing
-silence.
+Hardware (2026-12-16, this machine's default endpoint, Headphones (ERAZER X5)): an
+`IsFormatSupported` probe accepted only 48 kHz/16-bit stereo of the rates and depths tried
+(44.1/96/192 kHz at every depth, and 48 kHz at 24/32-bit, were all rejected). The env-gated
+tests then verified the rest on that endpoint: a 48/16 source loaded paused reports
+`exclusive = true`, `bit_perfect = true` at 48 kHz/16-bit; a 44.1/16 source — rejected at every
+depth — falls back to shared playback facts (`exclusive = false`, `bit_perfect = false`) rather
+than playing silence; and a quiet sine actually plays, advances position, and pauses through
+the exclusive path. Run them with `AUVYRIX_EXCLUSIVE_PROBE=1` / `AUVYRIX_EXCLUSIVE_TEST=1`.
+
+The caveat is scope, not status: one endpoint, one accepted format. Other DACs, rates, and
+depths go through the same negotiation and rendering code, but they are not individually
+verified, and a given machine's answer is whatever its driver tells `IsFormatSupported`.
 
 ## Phase 3 — Library ✅
 
@@ -93,7 +98,7 @@ to a path.
 *Done when:* a 50k-track library scrolls at 60 fps.
 
 **Half met, and the half that is met was measured rather than asserted.** Every bullet exists
-and the gates are green — `npm run check` is clean and the Rust suite passes 149 tests. The
+and the gates are green — `npm run check` is clean and the Rust suite passes 152 tests. The
 "done when" is a frame-rate claim, and the frame rate is still **not** measured: that needs a
 window, and no frame graph has been watched. The phase stays unticked until one is.
 
