@@ -34,14 +34,23 @@ export function letterOf(key: string): string {
  */
 export function letterStops(keys: string[]): LetterStop[] {
   const stops: LetterStop[] = [];
+  const seen = new Set<string>();
   let previous: string | null = null;
 
   for (let index = 0; index < keys.length; index += 1) {
     const letter = letterOf(keys[index] ?? '');
-    if (letter !== previous) {
-      stops.push({ letter, index });
-      previous = letter;
-    }
+    if (letter === previous) continue;
+    previous = letter;
+    // One stop per letter, enforced rather than assumed. `#` in particular
+    // occurs twice in a NOCASE-sorted list: digits and punctuation sort
+    // before `A`, non-Latin scripts after `Z`, and both file under `#`.
+    // A second `#` stop duplicates the FastScroller's each-key and crashes
+    // it (`each_key_duplicate`). The first run wins, so `#` jumps to the
+    // digit-titled rows at the top; the tail run simply has no stop of its
+    // own, which is the same simplification `#` already declares.
+    if (seen.has(letter)) continue;
+    seen.add(letter);
+    stops.push({ letter, index });
   }
 
   return stops;

@@ -25,13 +25,41 @@ export type DensityId = 'comfortable' | 'compact';
 /** Motion preference. `reduced` forces the token collapse on; it can never turn
  *  the OS setting off. */
 export type MotionId = 'full' | 'reduced';
+/** How much the interface leans on gradients. Geometry, not colour: every level
+ *  composes from the accent, so this and a custom accent are independent. */
+export type GradientId = 'off' | 'soft' | 'vivid';
+/** Window transparency. A request — see `WindowEffectStatus` for what Windows
+ *  actually granted. */
+export type TransparencyId = 'off' | 'subtle' | 'strong';
+/** How album art backs the full-screen player. `default` is the plain cover on
+ *  the app surface; `blend` bleeds it into the background. */
+export type ArtBackdropId = 'blend' | 'default';
 
-/** The appearance axes, as the Rust side stores them. */
+/** The appearance axes, as the Rust side stores them.
+ *
+ *  `accent` is `#rrggbb` or null for the theme's own accent. The Rust side
+ *  validates it: anything else comes back as null rather than reaching the DOM
+ *  as an inline custom property. */
 export interface UiSettings {
   skin: SkinId;
   theme: ThemeId;
   density: DensityId;
   motion: MotionId;
+  gradient: GradientId;
+  transparency: TransparencyId;
+  art_backdrop: ArtBackdropId;
+  accent: string | null;
+}
+
+/** What `set_ui_settings` managed to apply outside the document.
+ *
+ *  Mica needs Windows 11 and Acrylic needs 1809, so the request can be refused.
+ *  `applied` is null both when transparency is off and when every candidate was
+ *  refused; `requested` tells the two apart. The settings screen reports this,
+ *  never the request — the UI does not claim a capability it only asked for. */
+export interface WindowEffectStatus {
+  requested: TransparencyId;
+  applied: 'mica' | 'acrylic' | 'blur' | null;
 }
 
 /** Audio output settings, as the Rust side stores them.
@@ -89,7 +117,9 @@ export interface LibraryTrack {
   genre: string;
   year: number | null;
   track_no: number | null;
+  track_total: number | null;
   disc_no: number | null;
+  disc_total: number | null;
   duration: number;
   sample_rate: number;
   bit_depth: number;
@@ -127,8 +157,10 @@ export interface Settings {
 /** Playback state as reported by the engine. Never inferred in the UI. */
 export type PlayState = 'stopped' | 'playing' | 'paused' | 'buffering';
 
-/** The loaded track. `artist` and `album` are blank until phase 3 reads tags;
- *  they are empty rather than guessed from the file path. */
+/** The loaded track, as the engine reports it. The engine reads the container,
+ *  not the library, so `artist` and `album` are whatever the file declares and
+ *  are empty rather than guessed from its path. Library metadata for the same
+ *  file — artwork above all — comes from `library_track`. */
 export interface TrackSnapshot {
   path: string;
   title: string;
@@ -166,16 +198,27 @@ export interface EngineSnapshot {
 
 export interface FolderEntry {
   path: string;
-  /** File name without its extension — the phase 1 stand-in for a title. */
+  /** File name without its extension — the stand-in for a title until the
+   *  library has a row for this file. */
   name: string;
   extension: string;
   size_bytes: number;
 }
 
+/** A subdirectory, for descending into. */
+export interface FolderDir {
+  path: string;
+  name: string;
+}
+
 export interface FolderListing {
   path: string;
+  /** The directory above this one, or null at a drive root. */
+  parent: string | null;
+  dirs: FolderDir[];
   entries: FolderEntry[];
-  /** True when the directory held more playable files than the listing cap. */
+  /** True when the directory held more playable files or subdirectories than
+   *  the listing cap. */
   truncated: boolean;
 }
 
@@ -190,7 +233,8 @@ export interface DeviceInfo {
 interface Commands {
   app_info: { args: void; returns: AppInfo };
   get_settings: { args: void; returns: Settings };
-  set_ui_settings: { args: { ui: UiSettings }; returns: void };
+  set_ui_settings: { args: { ui: UiSettings }; returns: WindowEffectStatus };
+  window_effect_status: { args: void; returns: WindowEffectStatus };
   set_audio_settings: { args: { audio: AudioSettings }; returns: void };
   set_last_folder: { args: { path: string }; returns: void };
   player_load: { args: { path: string; play?: boolean }; returns: void };
@@ -214,13 +258,27 @@ interface Commands {
   library_albums: { args: { limit?: number; offset?: number }; returns: Album[] };
   library_artists: { args: { limit?: number; offset?: number }; returns: NamedGroup[] };
   library_genres: { args: { limit?: number; offset?: number }; returns: NamedGroup[] };
-  library_album_tracks: { args: { album: string; artist: string }; returns: LibraryTrack[] };
-  library_artist_albums: { args: { artist: string }; returns: Album[] };
+  /** Every track, paged. `sort` is one of the names `db::TrackSort::parse`
+   *  accepts; an unknown one is an error rather than a silent default. */
+  library_tracks: {
+    args: { sort: string; desc?: boolean; limit?: number; offset?: number };
+    returns: LibraryTrack[];
+  };
+  /** A random run of tracks from the whole library, for "shuffle category".
+   *  No offset: a random order has no page two to resume. */
+  library_random_tracks: { args: { limit?: number }; returns: LibraryTrack[] };
+  library_album_tracks: {
+    args: { album: string; artist: string; limit?: number };
+    returns: LibraryTrack[];
+  };
+  library_artist_albums: { args: { artist: string; limit?: number }; returns: Album[] };
   library_artist_tracks: { args: { artist: string; limit?: number }; returns: LibraryTrack[] };
   library_genre_tracks: { args: { genre: string; limit?: number }; returns: LibraryTrack[] };
   library_track: { args: { path: string }; returns: LibraryTrack | null };
+  library_folder_tracks: { args: { folder: string; limit?: number }; returns: LibraryTrack[] };
+  library_folder_indexed: { args: { folder: string }; returns: boolean };
   library_search: { args: { query: string; limit?: number }; returns: LibraryTrack[] };
-  library_artwork_path: { args: { key: string }; returns: string | null };
+  library_artwork_path: { args: { key: string; large?: boolean }; returns: string | null };
 
   // Debug builds only. The Rust handlers are behind `cfg(debug_assertions)`,
   // so in a release build these names resolve to nothing and the calls reject.
@@ -261,6 +319,7 @@ export const ipc = {
   appInfo: () => call('app_info'),
   getSettings: () => call('get_settings'),
   setUiSettings: (ui: UiSettings) => call('set_ui_settings', { ui }),
+  windowEffectStatus: () => call('window_effect_status'),
   setAudioSettings: (audio: AudioSettings) => call('set_audio_settings', { audio }),
   setLastFolder: (path: string) => call('set_last_folder', { path }),
 
@@ -286,15 +345,22 @@ export const ipc = {
   albums: (limit?: number, offset?: number) => call('library_albums', { limit, offset }),
   artists: (limit?: number, offset?: number) => call('library_artists', { limit, offset }),
   genres: (limit?: number, offset?: number) => call('library_genres', { limit, offset }),
-  albumTracks: (album: string, artist: string) =>
-    call('library_album_tracks', { album, artist }),
-  artistAlbums: (artist: string) => call('library_artist_albums', { artist }),
+  tracksPage: (sort: string, desc?: boolean, limit?: number, offset?: number) =>
+    call('library_tracks', { sort, desc, limit, offset }),
+  randomTracks: (limit?: number) => call('library_random_tracks', { limit }),
+  albumTracks: (album: string, artist: string, limit?: number) =>
+    call('library_album_tracks', { album, artist, limit }),
+  artistAlbums: (artist: string, limit?: number) =>
+    call('library_artist_albums', { artist, limit }),
   artistTracks: (artist: string, limit?: number) =>
     call('library_artist_tracks', { artist, limit }),
   genreTracks: (genre: string, limit?: number) => call('library_genre_tracks', { genre, limit }),
   libraryTrack: (path: string) => call('library_track', { path }),
+  folderTracks: (folder: string, limit?: number) =>
+    call('library_folder_tracks', { folder, limit }),
+  folderIndexed: (folder: string) => call('library_folder_indexed', { folder }),
   searchLibrary: (query: string, limit?: number) => call('library_search', { query, limit }),
-  artworkPath: (key: string) => call('library_artwork_path', { key }),
+  artworkPath: (key: string, large?: boolean) => call('library_artwork_path', { key, large }),
 
 };
 

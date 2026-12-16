@@ -202,6 +202,22 @@ fn scan_inner(
         state.tracks_removed.store(removed as u64, Ordering::Relaxed);
     }
 
+    // Housekeeping, after the last write of the scan and before the thread
+    // ends: a re-tagged file changes its thumbnail key and a deleted one takes
+    // its cover with it, so this is the moment the cache has orphans in it.
+    // Neither of these is allowed to fail the scan — the library is correct
+    // either way, and the next scan tries again.
+    match artwork::sweep_orphans(cache_dir, conn) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(removed = n, "swept orphaned thumbnails"),
+        Err(e) => tracing::warn!(error = %e, "thumbnail sweep failed"),
+    }
+    // The write-ahead log only auto-checkpoints on a write commit, so without
+    // this the log a scan produced sits there until the *next* scan writes.
+    if let Err(e) = db::checkpoint_truncate(conn) {
+        tracing::warn!(error = %e, "wal checkpoint failed");
+    }
+
     Ok(summary)
 }
 
@@ -244,6 +260,12 @@ fn walk_roots(roots: &[PathBuf], state: &ScanState) -> (Vec<String>, bool) {
 /// tag editor rewrites a file keeping its size, and a copy preserves mtime
 /// while changing nothing else. Together they catch every edit a listener will
 /// make without reading a byte of the file.
+///
+/// And [`tags::TAG_REV`], because the file is only half the question. The other
+/// half is whether *this build* already read it as well as it can: a fixed tag
+/// reader has to be allowed to claim a file the filesystem says is untouched,
+/// or fixing the reader does nothing for anybody who has already scanned. Rows
+/// written before the stamp existed carry 0 and are therefore all re-read once.
 fn changed_paths(conn: &Connection, found: &[String]) -> Result<Vec<String>, ScanError> {
     let mut changed = Vec::new();
     for path in found {
@@ -252,7 +274,8 @@ fn changed_paths(conn: &Connection, found: &[String]) -> Result<Vec<String>, Sca
         let mtime = stat.as_ref().and_then(modified_unix).unwrap_or(0);
 
         match db::stat_of(conn, path)? {
-            Some((known_size, known_mtime)) if known_size == size && known_mtime == mtime => {}
+            Some((known_size, known_mtime, known_rev))
+                if known_size == size && known_mtime == mtime && known_rev >= tags::TAG_REV => {}
             _ => changed.push(path.clone()),
         }
     }
@@ -288,7 +311,9 @@ fn record_for(path: &str, cache_dir: &Path) -> TrackRecord {
         genre: tags.genre.unwrap_or_default(),
         year: tags.year,
         track_no: tags.track_no,
+        track_total: tags.track_total,
         disc_no: tags.disc_no,
+        disc_total: tags.disc_total,
         duration: tags.duration,
         sample_rate: tags.sample_rate,
         bit_depth: tags.bit_depth,
@@ -297,6 +322,7 @@ fn record_for(path: &str, cache_dir: &Path) -> TrackRecord {
         size_bytes: meta.as_ref().map(|m| m.len() as i64).unwrap_or(0),
         mtime: meta.as_ref().and_then(modified_unix).unwrap_or(0),
         artwork_id,
+        tag_rev: tags::TAG_REV,
     }
 }
 
@@ -495,5 +521,88 @@ mod tests {
         assert!(!progress.running, "a finished scan must not report running");
         assert_eq!(progress.files_total, 3);
         assert_eq!(progress.tracks_written, 3);
+    }
+
+    /// Scan a real directory of real music and report what came out of it.
+    ///
+    /// Synthetic fixtures prove the pipeline runs; they cannot prove it reads
+    /// the tags that software written over twenty-five years actually wrote —
+    /// ID3v2.2 through v2.4, Vorbis comments in mixed case, MP4 atoms, dates
+    /// written six different ways, covers as JPEG and PNG. This points the
+    /// whole pipeline at a directory and prints the coverage, so a regression
+    /// in tag reading shows up as a number rather than as a blank screen.
+    ///
+    /// Needs a path, so it is ignored by default:
+    ///
+    /// ```sh
+    /// AUVYRIX_SCAN_DIR="C:\Users\you\Music" cargo test     ///   --manifest-path src-tauri/Cargo.toml --lib     ///   a_real_directory_of_music -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs AUVYRIX_SCAN_DIR pointing at a real directory of music"]
+    fn a_real_directory_of_music_reads_its_tags_and_its_artwork() {
+        let Ok(root) = std::env::var("AUVYRIX_SCAN_DIR") else {
+            eprintln!("set AUVYRIX_SCAN_DIR to a directory of music");
+            return;
+        };
+        let root = PathBuf::from(root);
+        assert!(root.is_dir(), "{} is not a directory", root.display());
+
+        let cache = tempfile::tempdir().expect("temp dir");
+        let mut conn = db::open_in_memory().expect("database");
+        let state = ScanState::default();
+
+        let started = std::time::Instant::now();
+        let summary = scan(&mut conn, std::slice::from_ref(&root), cache.path(), &state)
+            .expect("scanning the directory");
+        let elapsed = started.elapsed();
+
+        let tracks = db::folder_tracks(&conn, &root.display().to_string(), 10_000)
+            .expect("the directory's rows");
+
+        let with = |count: usize| (count as f64) * 100.0 / (tracks.len().max(1) as f64);
+        let titled = tracks.iter().filter(|t| !t.title.is_empty()).count();
+        let artists = tracks.iter().filter(|t| !t.artist.is_empty()).count();
+        let albums = tracks.iter().filter(|t| !t.album.is_empty()).count();
+        let album_artists = tracks.iter().filter(|t| !t.album_artist.is_empty()).count();
+        let genres = tracks.iter().filter(|t| !t.genre.is_empty()).count();
+        let years = tracks.iter().filter(|t| t.year.is_some()).count();
+        let totals = tracks.iter().filter(|t| t.track_total.is_some()).count();
+        let art = tracks.iter().filter(|t| t.artwork_id.is_some()).count();
+        let durations = tracks.iter().filter(|t| t.duration > 0.0).count();
+
+        println!(
+            "
+{} — {} files in {elapsed:?}",
+            root.display(),
+            summary.files_seen
+        );
+        println!("  rows in this directory: {}", tracks.len());
+        println!("  title        {titled:>5} ({:.1}%)", with(titled));
+        println!("  artist       {artists:>5} ({:.1}%)", with(artists));
+        println!("  album        {albums:>5} ({:.1}%)", with(albums));
+        println!("  album artist {album_artists:>5} ({:.1}%)", with(album_artists));
+        println!("  genre        {genres:>5} ({:.1}%)", with(genres));
+        println!("  year         {years:>5} ({:.1}%)", with(years));
+        println!("  track total  {totals:>5} ({:.1}%)", with(totals));
+        println!("  artwork      {art:>5} ({:.1}%)", with(art));
+        println!("  duration     {durations:>5} ({:.1}%)", with(durations));
+
+        let cached = std::fs::read_dir(cache.path()).map(|d| d.count()).unwrap_or(0);
+        println!("  distinct covers cached: {cached}");
+
+        for track in tracks.iter().take(8) {
+            println!(
+                "  {:>5} | {:<34.34} | {:<22.22} | {:<22.22} | {} | {}",
+                track.track_no.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+                track.title,
+                track.artist,
+                track.album,
+                track.codec,
+                if track.artwork_id.is_some() { "art" } else { "no art" }
+            );
+        }
+
+        assert!(!tracks.is_empty(), "a directory of music must produce rows");
+        assert_eq!(titled, tracks.len(), "every row has a title, even if it is a file name");
     }
 }

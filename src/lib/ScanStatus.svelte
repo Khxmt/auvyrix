@@ -1,0 +1,59 @@
+<script module lang="ts">
+  import type { ScanProgress } from './ipc';
+
+  /**
+   * The one sentence every screen says about a running scan.
+   *
+   * This lives in the component's module script, exported, because one
+   * caller needs the text without the box: Settings puts it in a
+   * `SettingRow` description, which is a plain string. The component below
+   * is the same words in a note of its own. One formatter, both surfaces,
+   * so the counts cannot drift apart between screens.
+   *
+   * `files_seen` is clamped to `files_total`: the two counters are sampled
+   * from a scan in flight, and a total found by the walk can momentarily
+   * lag the reads behind it. "312 of 300 files" is a bug report nobody
+   * needs. Null when no scan is running.
+   */
+  export function scanStatusText(scan: ScanProgress | null): string | null {
+    if (!scan?.running) return null;
+    const total = scan.files_total;
+    if (total <= 0) return 'Scanning…';
+    const seen = Math.min(scan.files_seen, total);
+    return `Scanning — ${seen} of ${total} files`;
+  }
+</script>
+
+<script lang="ts">
+  /** A running scan, as a note line. Renders nothing when no scan is running,
+   *  so a screen can place it unconditionally. */
+
+  import { library } from './stores/library.svelte';
+
+  interface Props {
+    /** A sentence after the counters, for a screen where what happens to the
+     *  rows on screen matters — Folders, whose rows fill in as tags land. */
+    detail?: string;
+  }
+
+  let { detail }: Props = $props();
+
+  const text = $derived(scanStatusText(library.scan));
+</script>
+
+{#if text}
+  <p class="status">{detail ? `${text}. ${detail}` : text}</p>
+{/if}
+
+<style>
+  .status {
+    flex: none;
+    margin: 0;
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 12.5px;
+  }
+</style>

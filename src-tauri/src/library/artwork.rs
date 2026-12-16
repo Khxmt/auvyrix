@@ -3,8 +3,11 @@
 //! The cache is keyed by a hash of the **picture bytes**, not by track or
 //! album. Two consequences, both wanted: every track of an album that embeds
 //! the same cover shares one thumbnail file, and re-tagging a file with the
-//! same art is free on rescan. A key is a 16-character hex string and the file
-//! beside it is `<key>.jpg`.
+//! same art is free on rescan. A key is a 16-character hex string, and two
+//! renditions sit beside it: `<key>.jpg` at 320px for browse screens, and
+//! `<key>_720.jpg` at 720px for the player, whose hero cover renders far
+//! larger than any grid tile — at 125% display scaling it needs ~525 device
+//! pixels, so the 320px thumb upscaled read as blur there.
 //!
 //! Decoding cover art means handing a parser bytes written by someone else, so
 //! the order here is deliberate: reject on size **before** decode, cap the
@@ -23,9 +26,19 @@ use super::tags::MAX_ART_BYTES;
 /// grid tile; small enough that 10k of them is tens of megabytes.
 const THUMB_EDGE: u32 = 320;
 
+/// Edge length of the large rendition, for the player screen. The hero cover
+/// renders at up to 420 CSS px (`PlayerView`), so 720px keeps it sharp to
+/// ~170% display scaling, and the flanking covers (rendered at 88% of that)
+/// to ~195%. Past that the player edge cap, not the source, is the limit.
+const LARGE_EDGE: u32 = 720;
+
 /// JPEG quality for cached thumbnails. Visually clean at this size, and about
 /// a third the bytes of quality 95.
 const THUMB_QUALITY: u8 = 82;
+
+/// JPEG quality for the large rendition. Same reasoning as the thumbnail;
+/// at 720px a photographic cover is still only ~100–200 KB.
+const LARGE_QUALITY: u8 = 82;
 
 /// Hard ceiling on the dimensions of a picture the decoder will unpack, and on
 /// what it may allocate doing so. Cover art is square and small; anything past
@@ -109,46 +122,80 @@ pub fn folder_art(track_path: &Path) -> Option<Vec<u8>> {
 
 /// Write a thumbnail of `bytes` into the cache and return its key.
 ///
-/// Returns `None` when the bytes are not a picture this build can decode, or
-/// are past the size and dimension limits — a track with unusable art is a
-/// track with no art, not a failed scan.
+/// Both renditions (320px and 720px) are written from one decode. Returns
+/// `None` when the bytes are not a picture this build can decode, or are past
+/// the size and dimension limits — a track with unusable art is a track with
+/// no art, not a failed scan. A failed *large* rendition never fails the
+/// key: the 320px thumb is the primary rendition, and the sized path falls
+/// back to it.
 ///
-/// A key already present in the cache is returned without decoding anything,
-/// which is what makes a rescan of an unchanged library nearly free.
+/// A key with both renditions already present is returned without decoding
+/// anything, which is what makes a rescan of an unchanged library nearly
+/// free. (A pre-720 cache holds only the thumb, so the first rescan after
+/// the rendition landed decodes once per distinct cover and writes the
+/// missing large files — that rescan is forced by the `TAG_REV` bump that
+/// accompanied it.)
 pub fn cache_thumbnail(cache_dir: &Path, bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || bytes.len() > MAX_ART_BYTES {
         return None;
     }
 
     let key = art_key(bytes);
-    let target = cache_dir.join(format!("{key}.jpg"));
-    if target.is_file() {
+    let thumb_target = cache_dir.join(format!("{key}.jpg"));
+    let large_target = cache_dir.join(format!("{key}_{LARGE_EDGE}.jpg"));
+    let have_thumb = thumb_target.is_file();
+    let have_large = large_target.is_file();
+    if have_thumb && have_large {
         return Some(key);
     }
 
-    let thumbnail = render_thumbnail(bytes)?;
+    let Some(image) = decode_picture(bytes) else {
+        // Undecodable bytes, but a valid thumb is already cached under this
+        // key (it got there by decoding successfully once) — serve that.
+        return have_thumb.then_some(key);
+    };
 
     std::fs::create_dir_all(cache_dir).ok()?;
-    // Write beside the target and rename: a thumbnail half-written when the
-    // app is killed must not be served as a valid cache entry on next launch.
-    let temp = cache_dir.join(format!("{key}.jpg.tmp"));
-    std::fs::write(&temp, &thumbnail).ok()?;
-    match std::fs::rename(&temp, &target) {
-        Ok(()) => Some(key),
+
+    if !have_thumb {
+        let rendered = encode_rendition(&image, THUMB_EDGE, THUMB_QUALITY)?;
+        if !write_cache_file(&thumb_target, &rendered) && !thumb_target.is_file() {
+            return None;
+        }
+    }
+    if !have_large {
+        // Best effort: see the doc comment. `thumbnail_path_sized` falls
+        // back to the thumb, so a missing large file degrades to the old
+        // behaviour rather than to no art.
+        if let Some(rendered) = encode_rendition(&image, LARGE_EDGE, LARGE_QUALITY) {
+            let _ = write_cache_file(&large_target, &rendered);
+        }
+    }
+
+    thumb_target.is_file().then_some(key)
+}
+
+/// Write `bytes` beside `target` and rename over it: a file half-written
+/// when the app is killed must not be served as a valid cache entry on next
+/// launch. Returns false when the write or rename failed; a rename that
+/// loses a race with an identical write from another scan thread still
+/// counts as success if the target is there.
+fn write_cache_file(target: &Path, bytes: &[u8]) -> bool {
+    let temp = target.with_extension("jpg.tmp");
+    if std::fs::write(&temp, bytes).is_err() {
+        return false;
+    }
+    match std::fs::rename(&temp, target) {
+        Ok(()) => true,
         Err(_) => {
-            // Another scan thread won the race with identical content; its
-            // file is as good as ours.
             let _ = std::fs::remove_file(&temp);
-            target.is_file().then_some(key)
+            target.is_file()
         }
     }
 }
 
-/// Decode, square-crop-free resize, and re-encode as JPEG.
-///
-/// The aspect ratio is preserved — a non-square cover stays non-square rather
-/// than being stretched; the UI decides how to fit the tile.
-fn render_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Decode a picture under the size and dimension limits.
+fn decode_picture(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut reader = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
 
     // The limits are what stand between a decompression bomb and the heap:
@@ -160,23 +207,28 @@ fn render_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     limits.max_alloc = Some(MAX_ART_ALLOC);
     reader.limits(limits);
 
-    let image = reader.decode().ok()?;
+    reader.decode().ok()
+}
+
+/// Resize to fit `edge` and re-encode as JPEG at `quality`.
+///
+/// The aspect ratio is preserved — a non-square cover stays non-square rather
+/// than being stretched; the UI decides how to fit the tile.
+fn encode_rendition(image: &image::DynamicImage, edge: u32, quality: u8) -> Option<Vec<u8>> {
     // `thumbnail` is a cheap pre-scale; Lanczos3 on the result keeps the text
     // on an album cover readable at tile size.
-    let scaled = if image.width() > THUMB_EDGE * 2 || image.height() > THUMB_EDGE * 2 {
-        image.thumbnail(THUMB_EDGE, THUMB_EDGE)
+    let scaled = if image.width() > edge * 2 || image.height() > edge * 2 {
+        image.thumbnail(edge, edge)
     } else {
-        image.resize(THUMB_EDGE, THUMB_EDGE, FilterType::Lanczos3)
+        image.resize(edge, edge, FilterType::Lanczos3)
     };
 
     // Alpha is dropped: the output is JPEG, and a transparent cover on a dark
     // UI would otherwise come out with black fringing from premultiplication.
     let rgb = scaled.to_rgb8();
     let mut out: Vec<u8> = Vec::new();
-    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-        std::io::Cursor::new(&mut out),
-        THUMB_QUALITY,
-    );
+    let encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut out), quality);
     image::DynamicImage::ImageRgb8(rgb).write_with_encoder(encoder).ok()?;
     Some(out)
 }
@@ -185,11 +237,85 @@ fn render_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
 /// protocol. `None` for a key that is not a plain hex key — the key reaches
 /// this function from the webview, and `..\\..\\` must never become a path.
 pub fn thumbnail_path(cache_dir: &Path, key: &str) -> Option<PathBuf> {
+    thumbnail_path_sized(cache_dir, key, false)
+}
+
+/// The sized variant: `large` asks for the 720px rendition the player uses,
+/// falling back to the 320px thumb when no large file exists yet (a library
+/// whose covers predate the rendition, scanned before its backfill rescan).
+/// The webview chooses between two server-owned files with a boolean; the
+/// file name itself is never built from anything the webview sends beyond
+/// the validated hex key.
+pub fn thumbnail_path_sized(cache_dir: &Path, key: &str, large: bool) -> Option<PathBuf> {
     if key.len() != 16 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
+    if large {
+        let path = cache_dir.join(format!("{key}_{LARGE_EDGE}.jpg"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
     let path = cache_dir.join(format!("{key}.jpg"));
     path.is_file().then_some(path)
+}
+
+/// Whether a file name is one this cache wrote: `<16 hex digits>.jpg`, or
+/// the large rendition `<16 hex digits>_720.jpg`.
+///
+/// The sweep below deletes files, so it decides what it owns by the name it
+/// writes rather than by extension. Anything else in the directory — a user's
+/// stray file, a `.tmp` from a crashed write, a future cache's format — is
+/// somebody else's and is left alone.
+fn is_thumbnail_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jpg") else {
+        return false;
+    };
+    let key = stem.strip_suffix(&format!("_{LARGE_EDGE}")).unwrap_or(stem);
+    key.len() == 16 && key.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Delete cached thumbnails no track refers to any more, and report how many.
+///
+/// The cache is content-addressed, so nothing ever overwrites an entry: a
+/// re-tagged file writes a **new** key and abandons the old one, and a removed
+/// folder abandons every key only it used. Left alone the directory only grows
+/// — 1167 files for the 181 covers in use, here, after one bench run.
+///
+/// Run at the end of a scan, on the scan thread's connection. Failing to delete
+/// one file is not an error: it stays, the next sweep tries again, and a scan
+/// must not fail over housekeeping.
+pub fn sweep_orphans(cache_dir: &Path, conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    let mut live = std::collections::HashSet::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT artwork_id FROM tracks WHERE artwork_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for key in rows.flatten() {
+            live.insert(key);
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Ok(0);
+    };
+
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_thumbnail_name(name) {
+            continue;
+        }
+        // The name is `<key>.jpg`, and the check above proved the stem's shape.
+        if live.contains(&name[..16]) {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -297,6 +423,59 @@ mod tests {
 
         let found = folder_art(&track).expect("art beside the track");
         assert_eq!(found, png(6, 6), "cover must win over folder");
+    }
+
+    #[test]
+    fn a_large_rendition_is_cached_beside_the_thumbnail() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = cache_dir(dir.path());
+
+        let key = cache_thumbnail(&cache, &png(1400, 700)).expect("cache write");
+
+        let large = thumbnail_path_sized(&cache, &key, true).expect("large path");
+        assert_eq!(large.file_name().unwrap().to_str().unwrap(), format!("{key}_{LARGE_EDGE}.jpg"));
+        let decoded = image::open(&large).expect("decoding the large rendition");
+        assert_eq!((decoded.width(), decoded.height()), (LARGE_EDGE, LARGE_EDGE / 2));
+
+        // And the thumb is still the 320px file the browse screens ask for.
+        let thumb = thumbnail_path(&cache, &key).expect("thumbnail path");
+        assert_eq!(thumb.file_name().unwrap().to_str().unwrap(), format!("{key}.jpg"));
+        let decoded = image::open(&thumb).expect("decoding the thumbnail");
+        assert_eq!((decoded.width(), decoded.height()), (THUMB_EDGE, THUMB_EDGE / 2));
+    }
+
+    #[test]
+    fn the_sized_path_falls_back_to_the_thumbnail_without_a_large_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = cache_dir(dir.path());
+        let key = cache_thumbnail(&cache, &png(600, 600)).expect("cache write");
+
+        // A pre-rendition cache: thumb only. Asking for large must still
+        // serve art, not none.
+        std::fs::remove_file(cache.join(format!("{key}_{LARGE_EDGE}.jpg"))).expect("remove large");
+        let fallback = thumbnail_path_sized(&cache, &key, true).expect("fallback path");
+        assert_eq!(fallback.file_name().unwrap().to_str().unwrap(), format!("{key}.jpg"));
+
+        // The key validation does not relax for the sized variant.
+        for key in ["..\\..\\secret", "ZZZZZZZZZZZZZZZZ", ""] {
+            assert!(thumbnail_path_sized(&cache, key, true).is_none(), "key {key:?} refused");
+        }
+    }
+
+    #[test]
+    fn the_sweep_recognises_both_renditions_and_only_ours() {
+        let key = "0123456789abcdef";
+        assert!(is_thumbnail_name(&format!("{key}.jpg")));
+        assert!(is_thumbnail_name(&format!("{key}_{LARGE_EDGE}.jpg")));
+        // The sweep keeps a file by its first 16 bytes being a live key;
+        // both renditions must slice to that key.
+        assert_eq!(&format!("{key}_{LARGE_EDGE}.jpg")[..16], key);
+
+        assert!(!is_thumbnail_name("secret.jpg"));
+        assert!(!is_thumbnail_name(&format!("{key}_800.jpg")));
+        assert!(!is_thumbnail_name(&format!("{key}_{LARGE_EDGE}.jpg.tmp")));
+        assert!(!is_thumbnail_name(&format!("{key}_{LARGE_EDGE}.png")));
+        assert!(!is_thumbnail_name("0123456789abcdeg.jpg"));
     }
 
     #[test]

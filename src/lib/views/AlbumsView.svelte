@@ -23,6 +23,14 @@
     void library.ensureAlbums();
   });
 
+  // A reloaded list is a different list under the same scroll offset: the grid
+  // keeps its own copy of `scrollTop`, and a shorter list leaves it pointing
+  // past the end, which paints nothing until the user scrolls.
+  $effect(() => {
+    void library.generation;
+    grid?.reset();
+  });
+
   /** Tile size is the skin's to set — Deck exists to show large artwork and
    *  Mono to fit as much on screen as possible — but the grid needs a number
    *  before layout, so the token is read rather than applied. Re-read when the
@@ -46,7 +54,7 @@
   }
 </script>
 
-<LibraryShell title="Albums" count={library.albums.length} noun="albums">
+<LibraryShell title="Albums" list="albums" count={library.albums.length} noun="albums">
   {#snippet browse()}
     <div class="body">
       <VirtualGrid

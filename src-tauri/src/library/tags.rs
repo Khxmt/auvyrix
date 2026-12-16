@@ -18,9 +18,33 @@ use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::FileType;
+use lofty::mp4::{Mp4Codec, Mp4File};
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
+
+/// Revision of this reader, stored on every row it writes.
+///
+/// The scanner decides a file needs re-reading from its size and mtime, which
+/// is right for a file nobody edited and wrong for a file *this code* now reads
+/// better. Without a stamp, fixing the reader fixes nothing anybody already
+/// scanned: the three bugs below were all fixed with no effect on an existing
+/// library, which is how they were still on screen after the fix landed.
+///
+/// **Bump this whenever the output for an unchanged file could differ.** A bump
+/// costs every user one full re-read of their library, so it is for a genuine
+/// change in what is read, not for a refactor.
+///
+/// - **1** — fields fall back tag by tag instead of reading the primary tag
+///   only (115 of 294 files here kept their year in an ID3v1 trailer alone);
+///   a sniff that says AAC is reconsidered when the extension says MP3;
+///   track and disc *totals* are read; repeated values are joined rather than
+///   truncated to the first; ALAC in MP4 is no longer labelled `aac`.
+/// - **2** — a large (720px) rendition of each cover is cached beside the
+///   320px thumbnail, for the player screen. Tag output does not change; the
+///   bump exists because the scanner only touches a file's art when it
+///   re-reads the file, and existing libraries hold only 320px files.
+pub const TAG_REV: i64 = 2;
 
 /// Longest tag string kept. Well past any real title; short enough that a
 /// hostile file cannot grow the database or the UI with one field.
@@ -46,7 +70,10 @@ pub struct TrackTags {
     pub genre: Option<String>,
     pub year: Option<i64>,
     pub track_no: Option<i64>,
+    /// How many tracks the release declares. `None` when the file never said.
+    pub track_total: Option<i64>,
     pub disc_no: Option<i64>,
+    pub disc_total: Option<i64>,
     /// Seconds. 0 when the container declares no duration.
     pub duration: f64,
     pub sample_rate: i64,
@@ -64,14 +91,22 @@ pub struct TrackTags {
 /// Never fails: an unparseable file comes back as [`TrackTags::default`] with
 /// the codec guessed from the extension, which is exactly what the scanner
 /// should store for it.
+///
+/// The failure is logged rather than only swallowed. A file that reads as
+/// untagged looks identical on screen whether it is genuinely untagged or
+/// merely unparsed, and the difference matters: the second is a bug in here.
+/// This runs on scan worker threads, where logging is free.
 pub fn read(path: &Path) -> TrackTags {
     match read_inner(path) {
-        Some(tags) => tags,
-        None => TrackTags { codec: codec_from_extension(path), ..TrackTags::default() },
+        Ok(tags) => tags,
+        Err(e) => {
+            tracing::debug!(path = %path.display(), error = %e, "tags could not be read");
+            TrackTags { codec: codec_from_extension(path), ..TrackTags::default() }
+        }
     }
 }
 
-fn read_inner(path: &Path) -> Option<TrackTags> {
+fn read_inner(path: &Path) -> Result<TrackTags, lofty::error::LoftyError> {
     // Relaxed parsing: a frame with a bad length or an unknown version should
     // yield the fields that did parse, not discard the file. `max_junk_bytes`
     // bounds how far lofty will hunt for a frame header in a file that is not
@@ -81,7 +116,7 @@ fn read_inner(path: &Path) -> Option<TrackTags> {
         .parsing_mode(ParsingMode::Relaxed)
         .max_junk_bytes(1024);
 
-    let file = Probe::open(path).ok()?.options(options).guess_file_type().ok()?.read().ok()?;
+    let file = probe_file(path, options)?;
 
     let properties = file.properties();
     let mut out = TrackTags {
@@ -93,32 +128,138 @@ fn read_inner(path: &Path) -> Option<TrackTags> {
         ..TrackTags::default()
     };
 
-    // `primary_tag` is the container's native tag (Vorbis comments in FLAC,
-    // ID3v2 in MP3); `first_tag` picks up a file that only carries a foreign
-    // one, such as ID3v2 glued onto a FLAC.
-    let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) else { return Some(out) };
+    let sources = tag_sources(&file);
+    if sources.is_empty() {
+        return Ok(out);
+    }
 
-    out.title = clean(tag.title().as_deref());
-    out.artist = clean(tag.artist().as_deref());
-    out.album = clean(tag.album().as_deref());
-    out.genre = clean(tag.genre().as_deref());
-    out.album_artist = clean(tag.get_string(ItemKey::AlbumArtist));
-    out.track_no = tag.track().map(i64::from);
-    out.disc_no = tag.disk().map(i64::from);
-    out.year = tag
-        .get_string(ItemKey::Year)
-        .and_then(year_from_text)
-        .or_else(|| tag.get_string(ItemKey::RecordingDate).and_then(year_from_text));
+    out.title = first(&sources, |tag| clean(tag.title().as_deref()));
+    out.artist = first(&sources, |tag| joined(tag, ItemKey::TrackArtist));
+    out.album = first(&sources, |tag| clean(tag.album().as_deref()));
+    out.genre = first(&sources, |tag| joined(tag, ItemKey::Genre));
+    out.album_artist = first(&sources, |tag| joined(tag, ItemKey::AlbumArtist));
+    out.track_no = first(&sources, |tag| tag.track().map(i64::from));
+    out.track_total = first(&sources, |tag| tag.track_total().map(i64::from));
+    out.disc_no = first(&sources, |tag| tag.disk().map(i64::from));
+    out.disc_total = first(&sources, |tag| tag.disk_total().map(i64::from));
+    out.year = first(&sources, |tag| {
+        tag.get_string(ItemKey::Year)
+            .and_then(year_from_text)
+            .or_else(|| tag.get_string(ItemKey::RecordingDate).and_then(year_from_text))
+    });
 
     // First picture only, and only if it is a plausible size. A file may carry
     // a dozen (front, back, every booklet page); the library shows one.
-    out.art = tag
-        .pictures()
-        .iter()
-        .find(|p| !p.data().is_empty() && p.data().len() <= MAX_ART_BYTES)
-        .map(|p| p.data().to_vec());
+    out.art = first(&sources, |tag| {
+        tag.pictures()
+            .iter()
+            .find(|p| !p.data().is_empty() && p.data().len() <= MAX_ART_BYTES)
+            .map(|p| p.data().to_vec())
+    });
 
-    Some(out)
+    Ok(out)
+}
+
+/// Every tag the file carries, best first.
+///
+/// A file routinely carries more than one, and they do not agree about what
+/// they contain. The primary tag is the container's native one — Vorbis
+/// comments in FLAC, ID3v2 in MP3 — and leads, because it is the richer format
+/// and the one current software writes. The others follow rather than being
+/// discarded: plenty of MP3s in a real library carry a release year in their
+/// ID3v1 tag and *only* there, because the tagger wrote a date frame ID3v2.3
+/// does not define, or lofty's v2.3 date handling dropped it. Reading one tag
+/// and stopping threw those years away — 115 of 294 files in one ordinary
+/// folder — while the answer sat in the next tag along.
+fn tag_sources(file: &lofty::file::TaggedFile) -> Vec<&lofty::tag::Tag> {
+    let primary = file.primary_tag().map(|tag| tag.tag_type());
+    let mut sources: Vec<&lofty::tag::Tag> = Vec::with_capacity(file.tags().len());
+    sources.extend(file.primary_tag());
+    // A file cannot carry two tags of one type, so the type identifies the
+    // primary well enough to avoid reading it twice.
+    sources.extend(file.tags().iter().filter(|tag| Some(tag.tag_type()) != primary));
+    sources
+}
+
+/// The first answer any tag gives for one field.
+///
+/// Field by field rather than tag by tag: a file whose ID3v2 tag has a title
+/// and no year, next to an ID3v1 tag with both, should yield the ID3v2 title
+/// *and* the ID3v1 year. Picking one tag for everything would mean choosing
+/// which half of the metadata to lose.
+fn first<T>(
+    sources: &[&lofty::tag::Tag],
+    read: impl Fn(&lofty::tag::Tag) -> Option<T>,
+) -> Option<T> {
+    sources.iter().find_map(|tag| read(tag))
+}
+
+/// Parse the container, sniffing it first and falling back to its extension.
+///
+/// The sniff usually wins, and has to come first: an extension lies more often
+/// than a magic number does. But a sniff can lose outright. Two MP3s in a real
+/// library carry an ID3 tag followed by a stretch of junk whose first
+/// sync-looking bytes are `FF F9` — a valid ADTS AAC sync, and an invalid MPEG
+/// layer. Lofty reads the file as AAC on the strength of it, then fails on the
+/// sample-rate index, and both files came back with no tags, no artwork and no
+/// duration at all, which on screen is indistinguishable from an untagged file.
+///
+/// So when the sniffed parse fails and the extension names a *different*
+/// container, the extension gets its turn. The original error is what surfaces
+/// if that fails too: the sniff is still the better-informed guess, and
+/// reporting the fallback's error would describe the wrong attempt.
+fn probe_file(
+    path: &Path,
+    options: ParseOptions,
+) -> Result<lofty::file::TaggedFile, lofty::error::LoftyError> {
+    let sniffed = Probe::open(path)?.options(options).guess_file_type()?;
+    let guessed = sniffed.file_type();
+
+    let error = match sniffed.read() {
+        Ok(file) => return Ok(file),
+        Err(e) => e,
+    };
+
+    match FileType::from_path(path) {
+        Some(from_ext) if Some(from_ext) != guessed => {
+            Probe::open(path)?.options(options).set_file_type(from_ext).read().map_err(|_| error)
+        }
+        _ => Err(error),
+    }
+}
+
+/// Separator between the values of a field a file tagged more than once.
+const MULTI_VALUE_JOIN: &str = "; ";
+
+/// Read every value of one field and join them, rather than keeping the first.
+///
+/// Two things make a field multi-valued, and both used to lose data here:
+/// a container may store the key more than once (Vorbis comments, MP4 atoms),
+/// and ID3v2.4 packs several values into *one* frame separated by NUL. The
+/// second is the damaging one — `clean` drops control characters, so a frame
+/// reading `Artist A\0Artist B` arrived as `Artist AArtist B`, a name belonging
+/// to nobody that then grouped as its own artist.
+///
+/// Each value is cleaned and bounded individually, so one field cannot exceed
+/// [`MAX_TAG_LEN`] per value; a dozen credited artists are a long string by
+/// intent, not by attack.
+///
+/// What this deliberately does **not** do is split a multi-artist tag into
+/// separate artists. The library groups on this string, so splitting changes
+/// what an artist *is* — a decision with its own schema and its own screens,
+/// not a side effect of reading a tag.
+fn joined(tag: &lofty::tag::Tag, key: ItemKey) -> Option<String> {
+    let values: Vec<String> = tag
+        .get_strings(key)
+        .flat_map(|value| value.split('\0'))
+        .filter_map(|value| clean(Some(value)))
+        .collect();
+
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(MULTI_VALUE_JOIN))
+    }
 }
 
 /// Trim, bound, and drop control characters from a tag string.
@@ -154,7 +295,7 @@ fn codec_name(file_type: FileType, path: &Path) -> String {
     match file_type {
         FileType::Flac => "flac".into(),
         FileType::Mpeg => "mp3".into(),
-        FileType::Mp4 => "aac".into(),
+        FileType::Mp4 => mp4_codec_name(path),
         FileType::Wav => "wav".into(),
         FileType::Aiff => "aiff".into(),
         FileType::Vorbis => "vorbis".into(),
@@ -169,6 +310,33 @@ fn codec_name(file_type: FileType, path: &Path) -> String {
 
 fn codec_from_extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+/// Which codec is actually inside an MP4 container.
+///
+/// `.m4a` is a container, not a codec: it carries AAC most of the time and
+/// ALAC when the file is lossless. This used to answer `aac` for all of them,
+/// so a lossless rip read as lossy in the library while the decoder reported
+/// `alac` at playback — the row and the now-playing strip disagreed about the
+/// same file.
+///
+/// `TaggedFile` does not carry the codec, so this reads the container a second
+/// time as a concrete [`Mp4File`], parsing properties only. That cost falls on
+/// MP4s alone, and only on a file the scan already decided to read. If the
+/// parse fails or lofty does not recognise the codec, the honest answer is the
+/// container: `m4a` is never wrong, where `aac` sometimes is.
+fn mp4_codec_name(path: &Path) -> String {
+    let probe = std::fs::File::open(path).ok().and_then(|mut file| {
+        Mp4File::read_from(&mut file, ParseOptions::new().read_properties(true)).ok()
+    });
+
+    match probe.as_ref().map(|file| file.properties().codec()) {
+        Some(Mp4Codec::AAC) => "aac".into(),
+        Some(Mp4Codec::ALAC) => "alac".into(),
+        Some(Mp4Codec::MP3) => "mp3".into(),
+        Some(Mp4Codec::FLAC) => "flac".into(),
+        _ => "m4a".into(),
+    }
 }
 
 /// Title to store when the file has none: the file stem, never the path.
@@ -235,5 +403,145 @@ mod tests {
     fn a_title_falls_back_to_the_file_stem_without_its_directory() {
         let path = Path::new("C:\\Music\\Album\\03 Temptation.flac");
         assert_eq!(title_from_path(path), "03 Temptation");
+    }
+
+    fn tag_with(key: ItemKey, values: &[&str]) -> lofty::tag::Tag {
+        let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::Id3v2);
+        for value in values {
+            tag.push(lofty::tag::TagItem::new(
+                key,
+                lofty::tag::ItemValue::Text((*value).to_string()),
+            ));
+        }
+        tag
+    }
+
+    /// The damaging case. ID3v2.4 separates several values inside one frame
+    /// with NUL, and `clean` strips control characters — so the two artists
+    /// used to arrive welded together as a name belonging to nobody.
+    #[test]
+    fn a_nul_separated_frame_becomes_separated_values_rather_than_one_welded_name() {
+        let tag = tag_with(ItemKey::TrackArtist, &["Artist A\u{0}Artist B"]);
+        assert_eq!(joined(&tag, ItemKey::TrackArtist).as_deref(), Some("Artist A; Artist B"));
+    }
+
+    #[test]
+    fn a_field_stored_more_than_once_keeps_every_value() {
+        let tag = tag_with(ItemKey::TrackArtist, &["Artist A", "Artist B"]);
+        assert_eq!(joined(&tag, ItemKey::TrackArtist).as_deref(), Some("Artist A; Artist B"));
+    }
+
+    #[test]
+    fn a_single_valued_field_is_unchanged_by_the_join() {
+        let tag = tag_with(ItemKey::TrackArtist, &["New Order"]);
+        assert_eq!(joined(&tag, ItemKey::TrackArtist).as_deref(), Some("New Order"));
+    }
+
+    #[test]
+    fn empty_values_around_a_separator_do_not_become_empty_entries() {
+        let tag = tag_with(ItemKey::TrackArtist, &["\u{0}Artist A\u{0}\u{0}", "   "]);
+        assert_eq!(joined(&tag, ItemKey::TrackArtist).as_deref(), Some("Artist A"));
+
+        let nothing = tag_with(ItemKey::TrackArtist, &["\u{0}", "  "]);
+        assert_eq!(joined(&nothing, ItemKey::TrackArtist), None);
+    }
+
+    #[test]
+    fn an_absent_field_reads_as_absent() {
+        let tag = tag_with(ItemKey::TrackArtist, &["New Order"]);
+        assert_eq!(joined(&tag, ItemKey::Genre), None);
+    }
+
+    /// A minimal but real MP3: an ID3v2.3 tag, one MPEG-1 Layer III frame, and
+    /// an ID3v1 trailer — the shape of a great many files in a real library.
+    ///
+    /// Built byte by byte rather than checked in as a binary, so what it
+    /// contains is readable in the test that depends on it.
+    fn mp3_with_two_tags(dir: &Path, v2_artist: &str, v1_year: &str) -> std::path::PathBuf {
+        let mut bytes: Vec<u8> = Vec::new();
+
+        // --- ID3v2.3: one TPE1 (artist) frame and deliberately no date ---
+        let mut payload = vec![0x00]; // ISO-8859-1
+        payload.extend_from_slice(v2_artist.as_bytes());
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(b"TPE1");
+        body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(&[0, 0]); // frame flags
+        body.extend_from_slice(&payload);
+
+        bytes.extend_from_slice(b"ID3");
+        bytes.extend_from_slice(&[3, 0, 0]); // v2.3, no flags
+        let size = body.len() as u32;
+        // Syncsafe: seven bits per byte.
+        bytes.extend_from_slice(&[
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]);
+        bytes.extend_from_slice(&body);
+
+        // --- audio: MPEG-1 Layer III, 44.1 kHz, 128 kbps, stereo ---
+        // 144 * 128000 / 44100 = 417 bytes per frame including its four-byte
+        // header. Several of them, because a parser confirms a sync word by
+        // finding the next frame exactly where this one says it will be.
+        for _ in 0..4 {
+            bytes.extend_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+            bytes.extend_from_slice(&[0u8; 413]);
+        }
+
+        // --- ID3v1: fixed 128-byte trailer, carrying the year v2 lacks ---
+        let mut v1 = vec![0u8; 128];
+        v1[..3].copy_from_slice(b"TAG");
+        v1[3..3 + 5].copy_from_slice(b"Title");
+        v1[93..93 + 4].copy_from_slice(v1_year.as_bytes());
+        v1[127] = 0xff; // genre: none
+        bytes.extend_from_slice(&v1);
+
+        let path = dir.join("two-tags.mp3");
+        std::fs::write(&path, &bytes).expect("writing the fixture");
+        path
+    }
+
+    /// The regression that cost 115 of 294 files in one ordinary folder their
+    /// release year: reading only the primary tag. The year was in the ID3v1
+    /// tag the whole time, one tag along.
+    #[test]
+    fn a_field_missing_from_the_primary_tag_is_read_from_the_next_tag_along() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+
+        let tags = read(&path);
+        assert_eq!(tags.year, Some(1989), "the year is only in the ID3v1 tag");
+        assert_eq!(
+            tags.artist.as_deref(),
+            Some("Unit"),
+            "and the primary tag still wins where it has the field"
+        );
+    }
+
+    /// Falling back must not mean overriding: where both tags have a field,
+    /// the container's own tag is the better-informed one.
+    #[test]
+    fn the_primary_tag_wins_over_a_secondary_one_for_the_same_field() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "The Real Artist", "1989");
+
+        // The ID3v1 trailer written above carries the title "Title"; ID3v2
+        // carries none, so this also pins that the fallback is per field.
+        let tags = read(&path);
+        assert_eq!(tags.artist.as_deref(), Some("The Real Artist"));
+        assert_eq!(tags.title.as_deref(), Some("Title"));
+    }
+
+    /// An MP4 container holds AAC or ALAC, and labelling both `aac` made a
+    /// lossless rip read as lossy. A file that is not really an MP4 falls back
+    /// to the container, which is never wrong.
+    #[test]
+    fn an_unreadable_mp4_is_labelled_by_its_container_not_guessed_as_aac() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lying.m4a");
+        std::fs::write(&path, b"not really an MP4").expect("writing");
+        assert_eq!(mp4_codec_name(&path), "m4a");
     }
 }

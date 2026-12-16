@@ -63,14 +63,25 @@ export function playSharedArt(target: HTMLElement | undefined, origin: ArtOrigin
 
   target.animate(
     [
-      { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, opacity: 0.85 },
-      { transform: 'none', opacity: 1 }
+      {
+        // Pinned here, per animation, rather than in CSS on each target:
+        // the math above assumes a top-left origin, and a stylesheet rule
+        // is one forgotten class away from silently breaking it (an earlier
+        // version documented the pin and never applied it — the default
+        // centre origin displaced every FLIP by half the size difference).
+        transformOrigin: '0 0',
+        transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
+        opacity: 0.85
+      },
+      { transformOrigin: '0 0', transform: 'none', opacity: 1 }
     ],
     {
       duration,
-      // Matches `--ease-out`; the Web Animations API takes no CSS variable,
-      // so the curve is restated here. Keep the two in step.
-      easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      // Symmetric ease-in-out, not `--ease-out`: ease-out starts at maximum
+      // velocity, so a growing cover lurched away from the tile it came
+      // from and then crawled into place. Restated here because the Web
+      // Animations API takes no CSS variable.
+      easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
       composite: 'replace'
     }
   );

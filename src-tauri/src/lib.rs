@@ -6,6 +6,7 @@
 pub mod audio;
 mod commands;
 pub mod library;
+pub mod os;
 pub mod settings;
 
 use std::path::PathBuf;
@@ -54,7 +55,24 @@ pub fn run() {
                 exclusive: loaded.audio.exclusive,
                 buffer_ms: loaded.audio.buffer_ms,
             };
+            // Read before the move: the window effect is not a stylesheet, so
+            // nothing in the webview can restore it. Without this a chosen
+            // backdrop would be lost on every restart until the user opened
+            // Settings and touched the control again.
+            let (transparency, theme) = (loaded.ui.transparency, loaded.ui.theme);
             app.manage(Mutex::new(loaded));
+
+            // The status is managed state rather than a local, so the settings
+            // screen can report what the compositor granted at startup instead
+            // of having nothing to say until the control is touched.
+            let status = match app.get_webview_window("main") {
+                Some(window) => os::effects::apply(&window, transparency, theme),
+                None => {
+                    tracing::warn!("no main window at setup; window effects not applied");
+                    os::effects::WindowEffectStatus::default()
+                }
+            };
+            app.manage(Mutex::new(status));
 
             // The engine opens no device until the first load, so this is safe
             // on a machine with no audio endpoint at all.
@@ -92,6 +110,7 @@ pub fn run() {
             commands::app_info,
             commands::get_settings,
             commands::set_ui_settings,
+            commands::window_effect_status,
             commands::set_audio_settings,
             commands::set_last_folder,
             commands::player_load,
@@ -114,11 +133,15 @@ pub fn run() {
             commands::library_albums,
             commands::library_artists,
             commands::library_genres,
+            commands::library_tracks,
+            commands::library_random_tracks,
             commands::library_album_tracks,
             commands::library_artist_albums,
             commands::library_artist_tracks,
             commands::library_genre_tracks,
             commands::library_track,
+            commands::library_folder_tracks,
+            commands::library_folder_indexed,
             commands::library_search,
             commands::library_artwork_path,
             // Debug only; see `commands::dev_seed_library`. `generate_handler!`
@@ -130,8 +153,20 @@ pub fn run() {
             #[cfg(debug_assertions)]
             commands::dev_clear_seeded_library
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to start the Auvyrix window");
+        .build(tauri::generate_context!())
+        .expect("failed to start the Auvyrix window")
+        .run(|app, event| {
+            // The write-ahead log only auto-checkpoints on a write commit, so
+            // the log left by the last write of a session — a folder added, a
+            // scan cancelled — would otherwise stay on disk until something
+            // writes again, which may be never. Exit is the one moment nothing
+            // more is coming.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(library) = app.try_state::<Arc<Library>>() {
+                    library.checkpoint();
+                }
+            }
+        });
 }
 
 /// Open the library under the app's own data and cache directories.

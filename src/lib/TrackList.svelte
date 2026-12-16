@@ -12,6 +12,8 @@
   import type { LibraryTrack } from './ipc';
   import { player, formatTime } from './stores/player.svelte';
   import { playlist, itemOfTrack } from './stores/playlist.svelte';
+  import { settings } from './stores/settings.svelte';
+  import { tokenPx } from './tokens';
 
   interface Props {
     tracks: LibraryTrack[];
@@ -25,7 +27,8 @@
      *  down the whole list. */
     showArtist?: boolean;
     label?: string;
-    padBottom?: number;
+    /** Index of the first visible row, for an alphabet strip to follow. */
+    firstVisible?: number;
   }
 
   let {
@@ -34,10 +37,40 @@
     showArtwork = false,
     showArtist = true,
     label = 'Tracks',
-    padBottom = 0
+    firstVisible = $bindable(0)
   }: Props = $props();
 
-  const rowHeight = $derived(showArtwork ? 52 : 44);
+  let list = $state<VirtualList<LibraryTrack> | undefined>();
+
+  /** Row height from the skin's own row token, not a constant.
+   *
+   *  `--row-h` is halved by the Mono skin and again by compact density, and
+   *  the lists were the one place that never heard about it: a hard-coded 52
+   *  left compact mode tightening every control on screen except the rows that
+   *  take up most of it. Read rather than applied because the virtual list
+   *  needs the number before layout. Re-read when the skin or the density
+   *  changes, which is when the value changes. */
+  const baseRow = $derived.by(() => {
+    void settings.skin;
+    void settings.density;
+    return tokenPx('--row-h', 36);
+  });
+
+  // The extra is the row's own padding; a row with a cover needs a little more
+  // than one without.
+  const rowHeight = $derived(showArtwork ? baseRow + 14 : baseRow + 8);
+  /** Cover edge, capped so a dense row cannot be shorter than its artwork. */
+  const artSize = $derived(Math.min(38, rowHeight - 8));
+
+  /** Put a row at the top of the viewport, for the alphabet strip. */
+  export function scrollToIndex(index: number) {
+    list?.scrollToIndex(index);
+  }
+
+  /** Back to the top, for when the list itself is replaced. */
+  export function reset() {
+    list?.reset();
+  }
 
   function play(index: number) {
     playlist.playList(
@@ -48,17 +81,30 @@
   }
 
   /** Disc and track number as one label, or a dash when the file carries
-   *  neither. Blank would leave the column looking broken. */
+   *  neither. Blank would leave the column looking broken.
+   *
+   *  The total is appended as `2/15` where the file declares one, which is what
+   *  says whether a record is complete. A total that is absent, or smaller than
+   *  the track number it supposedly counts, is not shown rather than shown
+   *  wrong. */
   function trackLabel(track: LibraryTrack): string {
     if (track.track_no === null) return '–';
-    return track.disc_no !== null && track.disc_no > 1
-      ? `${track.disc_no}.${track.track_no}`
-      : String(track.track_no);
+    const number =
+      track.disc_no !== null && track.disc_no > 1
+        ? `${track.disc_no}.${track.track_no}`
+        : String(track.track_no);
+    return track.track_total !== null && track.track_total >= track.track_no
+      ? `${number}/${track.track_total}`
+      : number;
   }
 
   /** Lossless depth where the file has one; lossy codecs report 0 bits and get
-   *  their rate instead. */
+   *  their rate instead.
+   *
+   *  A row the library has no record of yet knows its container and nothing
+   *  else, so it gets the codec alone rather than a rate of zero. */
   function formatLabel(track: LibraryTrack): string {
+    if (track.sample_rate <= 0) return track.codec;
     const khz =
       track.sample_rate % 1000 === 0
         ? track.sample_rate / 1000
@@ -70,9 +116,10 @@
 </script>
 
 <VirtualList
+  bind:this={list}
+  bind:firstVisible
   items={tracks}
   {rowHeight}
-  {padBottom}
   {label}
   key={(track) => String(track.id)}
 >
@@ -88,7 +135,7 @@
       </span>
 
       {#if showArtwork}
-        <Artwork artworkId={track.artwork_id} size={38} />
+        <Artwork artworkId={track.artwork_id} size={artSize} />
       {/if}
 
       <span class="main">
@@ -134,7 +181,9 @@
     flex: none;
     display: grid;
     place-items: center;
-    width: 24px;
+    /* Wide enough for "12/15"; the column is fixed so rows stay aligned
+       whether or not a file declared a total. */
+    width: 38px;
     font-size: 11.5px;
     font-variant-numeric: tabular-nums;
     color: var(--text-faint);

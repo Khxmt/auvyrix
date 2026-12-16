@@ -29,7 +29,8 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 |---|---|---|---|
 | `app_info` | – | `AppInfo` | `commands/mod.rs` |
 | `get_settings` | – | `Settings` | `settings.rs` |
-| `set_ui_settings` | `ui: UiSettings` | `Result<(), String>` | `settings.rs` |
+| `set_ui_settings` | `ui: UiSettings` | `Result<WindowEffectStatus, String>` | `settings.rs` |
+| `window_effect_status` | – | `WindowEffectStatus` | `os/effects.rs` |
 | `set_audio_settings` | `audio: AudioSettings` | `Result<(), String>` | `settings.rs` + engine |
 | `set_last_folder` | `path: String` | `Result<(), String>` | `settings.rs` |
 | `player_load` | `path: String`, `play: Option<bool>` | `Result<(), String>` | `audio/engine.rs` |
@@ -52,18 +53,44 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `library_albums` | `limit`, `offset` | `Result<Vec<Album>, String>` | `library/db.rs` |
 | `library_artists` | `limit`, `offset` | `Result<Vec<NamedGroup>, String>` | `library/db.rs` |
 | `library_genres` | `limit`, `offset` | `Result<Vec<NamedGroup>, String>` | `library/db.rs` |
-| `library_album_tracks` | `album`, `artist` | `Result<Vec<Track>, String>` | `library/db.rs` |
-| `library_artist_albums` | `artist: String` | `Result<Vec<Album>, String>` | `library/db.rs` |
+| `library_tracks` | `sort`, `desc`, `limit`, `offset` | `Result<Vec<Track>, String>` | `library/db.rs` (`TrackSort`) |
+| `library_random_tracks` | `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
+| `library_album_tracks` | `album`, `artist`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
+| `library_artist_albums` | `artist: String`, `limit` | `Result<Vec<Album>, String>` | `library/db.rs` |
 | `library_artist_tracks` | `artist`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_genre_tracks` | `genre`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_track` | `path: String` | `Result<Option<Track>, String>` | `library/db.rs` |
+| `library_folder_tracks` | `folder`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
+| `library_folder_indexed` | `folder: String` | `Result<bool, String>` | `library/db.rs` |
 | `library_search` | `query`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
-| `library_artwork_path` | `key: String` | `Option<String>` | `library/artwork.rs` |
+| `library_artwork_path` | `key: String`, `large` | `Option<String>` | `library/artwork.rs` |
 
-Library reads are paged: `limit` is clamped to 2000 rows, because nothing in the UI needs a
-50k-row payload and serialising one would jank the bridge. `player_set_next` is a hint for the
+Library reads are paged: `limit` is clamped to 2000 rows (`MAX_ROWS`), because nothing in the UI
+needs a 50k-row payload and serialising one would jank the bridge — with two exceptions that
+exist because of how the queries resume. The aggregate browse lists (`library_albums`,
+`library_artists`, `library_genres`) clamp to 20,000 (`MAX_GROUP_ROWS`), because `GROUP BY`
+cannot resume at an offset, so they are fetched whole in one request. And `library_tracks` —
+the Songs screen, every track in the library — really does page by `limit`/`offset`, because it
+is not an aggregate and an offset resumes it exactly; `sort` names one of `db::TrackSort`'s five
+orders (`title`, `artist`, `album`, `added`, `duration`) and an unknown sort is an error rather
+than a silent fall back to the default.
+
+`library_random_tracks` takes no `offset` at all, which is the third way a read can relate to
+paging. It is what "shuffle category" plays: a run drawn at random from the whole library. A
+random order has no page two — an offset would re-roll the order and hand back rows the first
+page already showed — so it is one bounded request clamped to the same `MAX_ROWS`. Two thousand
+tracks is several days of music, which is longer than a sitting.
+
+`player_set_next` is a hint for the
 gapless transition, not a queue — the engine pre-opens that file's decoder and forgets it at
 the boundary. The real queue is phase 6.
+
+Two further commands exist only in debug builds and are deliberately absent from the table:
+`dev_seed_library` and `dev_clear_seeded_library` fill the library with synthetic bench rows
+and remove them again (see `library/bench.rs`). Both handlers are `cfg(debug_assertions)`, and
+on the frontend they sit on the separate `devIpc` export in `ipc.ts`, which only
+`src/lib/bench/` imports — so no release bundle carries them, and a release binary would reject
+the calls outright.
 
 `library_scan` starts a scan on a worker thread and returns; the UI follows it by polling
 `library_scan_progress` while `running` is true. A second scan is refused rather than queued,

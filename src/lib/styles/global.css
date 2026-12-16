@@ -2,6 +2,8 @@
 @import "./skins/aurora.css";
 @import "./skins/deck.css";
 @import "./skins/mono.css";
+@import "./gradient.css";
+@import "./transparency.css";
 /* Must stay last: it wins on source order, not specificity. See the file. */
 @import "./reduced-motion.css";
 
@@ -19,7 +21,9 @@ body {
 }
 
 body {
-  background: var(--bg-base);
+  /* The window backing, not the inset surface: the transparency axis
+     clears this so the compositor backdrop shows through. */
+  background: var(--bg-window);
   color: var(--text);
   font-family: var(--font);
   font-size: 14px;

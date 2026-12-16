@@ -61,7 +61,7 @@
       // The browse lists are cached in the store and have no idea the database
       // changed under them; this is the same path a finished scan takes.
       library.invalidate();
-      note = 'Seeded. Open Albums or Artists, then measure.';
+      note = 'Seeded. Open Albums, Artists or Songs, then measure.';
     } catch (e) {
       note = describe(e);
     } finally {
@@ -88,7 +88,7 @@
   async function measure() {
     const target = findScrollable(document);
     if (!target) {
-      note = 'No scrollable list on screen. Open Albums, Artists or Genres first.';
+      note = 'No scrollable list on screen. Open Songs, Albums, Artists or Genres first.';
       return;
     }
 

@@ -6,6 +6,7 @@
   import Placeholder from './lib/Placeholder.svelte';
   import SettingsView from './lib/views/SettingsView.svelte';
   import FolderView from './lib/views/FolderView.svelte';
+  import SongsView from './lib/views/SongsView.svelte';
   import AlbumsView from './lib/views/AlbumsView.svelte';
   import GroupsView from './lib/views/GroupsView.svelte';
   import PlayerView from './lib/views/PlayerView.svelte';
@@ -15,6 +16,7 @@
   import { library } from './lib/stores/library.svelte';
   import { settings } from './lib/stores/settings.svelte';
   import { ui } from './lib/stores/ui.svelte';
+  import { tokenMs } from './lib/tokens';
 
   let info = $state<AppInfo | null>(null);
 
@@ -104,6 +106,17 @@
       unlisten?.();
     };
   });
+
+  // The player's exit animation lifetime. `closePlayer` only *starts* the
+  // exit; the player stays mounted (fading/dropping via its `closing`
+  // class) for one `--t-med`, then unmounts. Reading the token here means
+  // reduced motion — which collapses `--t-med` to 1ms — finishes at once,
+  // and reopening mid-exit clears the timer through the effect cleanup.
+  $effect(() => {
+    if (!ui.playerExiting) return;
+    const timer = setTimeout(() => ui.finishClose(), tokenMs('--t-med', 220));
+    return () => clearTimeout(timer);
+  });
 </script>
 
 <div class="shell" class:ready={settings.loaded}>
@@ -111,25 +124,33 @@
   <div class="body">
     <NavRail />
     <main>
-      {#if ui.view === 'settings'}
-        <SettingsView />
-      {:else if ui.view === 'folders'}
-        <FolderView />
-      {:else if ui.view === 'albums'}
-        <AlbumsView />
-      {:else if ui.view === 'artists'}
-        <GroupsView kind="artist" />
-      {:else if ui.view === 'genres'}
-        <GroupsView kind="genre" />
-      {:else}
-        <Placeholder />
-      {/if}
+      <!-- `inert` while the player covers the content: the overlay is a modal
+           dialog, and the browse screen behind it must not stay reachable by
+           tab or by a screen reader. The wrapper exists for that attribute —
+           it cannot go on `<main>`, which contains the player itself. -->
+      <div class="view" inert={ui.playerOpen}>
+        {#if ui.view === 'settings'}
+          <SettingsView />
+        {:else if ui.view === 'songs'}
+          <SongsView />
+        {:else if ui.view === 'folders'}
+          <FolderView />
+        {:else if ui.view === 'albums'}
+          <AlbumsView />
+        {:else if ui.view === 'artists'}
+          <GroupsView kind="artist" />
+        {:else if ui.view === 'genres'}
+          <GroupsView kind="genre" />
+        {:else}
+          <Placeholder />
+        {/if}
+      </div>
 
       <!-- The player covers the content area but not the rail or the bar, so
            the transport stays where it was and the shared-element transition
            has somewhere to start from. -->
       {#if ui.playerOpen}
-        <PlayerView />
+        <PlayerView closing={ui.playerExiting} />
       {/if}
     </main>
   </div>
@@ -145,7 +166,7 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    background: var(--bg-base);
+    background: var(--bg-window);
 
     /* Settings arrive one IPC round-trip after mount, so a non-default skin
        would otherwise paint one frame as Aurora. The CSP forbids an inline
@@ -168,11 +189,27 @@
 
   main {
     /* Positioned so the full-screen player can cover the content area and
-       nothing else: the nav rail and the transport stay put behind it. */
+       nothing else: the nav rail and the transport stay put behind it.
+       Not a scroll container: an absolutely positioned child of a scroller
+       is placed from the scroll origin, so the player would shift by
+       whatever Settings had been scrolled when it opened. It is a frame. */
     position: relative;
     flex: 1;
     min-width: 0;
-    overflow: hidden auto;
+    overflow: hidden;
     background: var(--bg-sunken);
+  }
+
+  /* Full height, so a screen inside it can be a flex column that constrains
+     its own list. A list whose parent does not bound its height stops being
+     virtualized without looking any different.
+     This wrapper is the scroll container for the one flowing screen
+     (Settings); bounded screens fill it exactly and scroll internally, so
+     they never produce a scrollbar here. The player is a sibling in
+     `<main>`, outside this scroller, so its position cannot be displaced
+     by a scroll position in the view underneath it. */
+  .view {
+    height: 100%;
+    overflow-y: auto;
   }
 </style>

@@ -2,11 +2,13 @@
   import Icon from './icons/Icon.svelte';
   import Slider from './Slider.svelte';
   import Artwork from './Artwork.svelte';
+  import TransportModes from './TransportModes.svelte';
   import { player, formatTime } from './stores/player.svelte';
   import { playlist } from './stores/playlist.svelte';
   import { library } from './stores/library.svelte';
   import { ui } from './stores/ui.svelte';
   import { captureOrigin } from './shared-art';
+  import { preloadArtwork } from './artwork';
 
   const hasTrack = $derived(player.hasTrack);
   /** Seeking needs a known length; a stream with no duration cannot be scrubbed. */
@@ -22,6 +24,12 @@
   /** Artwork element, measured when the player opens so its hero can grow out
    *  of this cover rather than fading in from nowhere. */
   let artEl = $state<HTMLDivElement | undefined>();
+
+  // Warm the large rendition of whatever is playing, so opening the player
+  // finds it decoded instead of swapping up from the thumbnail mid-open.
+  $effect(() => {
+    preloadArtwork(artworkId, true);
+  });
 </script>
 
 <footer class="bar">
@@ -55,8 +63,10 @@
   <!-- Transport + seek -->
   <div class="center">
     <div class="transport">
-      <!-- Shuffle and repeat belong to the real queue in phase 6. They are
-           absent rather than present-but-inert, which would look broken. -->
+      <!-- Shuffle and repeat act on the stand-in list, not a real queue: an
+           explicit, user-edited queue is still phase 6. See
+           `stores/playlist.svelte.ts`. -->
+      <TransportModes variant="bar" size={16} />
       <button
         class="tbtn"
         disabled={!hasTrack}

@@ -11,6 +11,8 @@
   import LibraryShell from './LibraryShell.svelte';
   import type { NamedGroup } from '../ipc';
   import { library } from '../stores/library.svelte';
+  import { settings } from '../stores/settings.svelte';
+  import { tokenPx } from '../tokens';
   import { letterAtIndex, letterOf, letterStops } from '../letters';
 
   interface Props {
@@ -22,6 +24,15 @@
   let list = $state<VirtualList<NamedGroup> | undefined>();
   let firstVisible = $state(0);
 
+  /** Same reasoning as `TrackList`: the row height comes from the skin's own
+   *  token, so Mono and compact density tighten these rows too. The avatar
+   *  disc sets the floor — a row shorter than the circle in it clips. */
+  const rowHeight = $derived.by(() => {
+    void settings.skin;
+    void settings.density;
+    return Math.max(tokenPx('--row-h', 36) + 18, 44);
+  });
+
   const groups = $derived(kind === 'artist' ? library.artists : library.genres);
   const title = $derived(kind === 'artist' ? 'Artists' : 'Genres');
   const noun = $derived(kind === 'artist' ? 'artists' : 'genres');
@@ -32,9 +43,11 @@
   });
 
   // Switching between Artists and Genres replaces the list under a scroll
-  // position that belonged to the other one.
+  // position that belonged to the other one. A reload does the same thing
+  // without the kind changing, so `generation` is read here too.
   $effect(() => {
     void kind;
+    void library.generation;
     list?.reset();
   });
 
@@ -52,14 +65,14 @@
   }
 </script>
 
-<LibraryShell {title} count={groups.length} {noun}>
+<LibraryShell {title} list={kind === 'artist' ? 'artists' : 'genres'} count={groups.length} {noun}>
   {#snippet browse()}
     <div class="body">
       <VirtualList
         bind:this={list}
         bind:firstVisible
         items={groups}
-        rowHeight={56}
+        rowHeight={rowHeight}
         key={(group) => group.name}
         label={title}
       >
@@ -116,8 +129,8 @@
     flex: none;
     display: grid;
     place-items: center;
-    width: 38px;
-    height: 38px;
+    width: 36px;
+    height: 36px;
     border-radius: var(--r-full);
     background: var(--bg-elevated);
     font-family: var(--font-display);

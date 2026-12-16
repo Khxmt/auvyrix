@@ -124,6 +124,56 @@ const MIGRATIONS: &[&str] = &[
 
     CREATE INDEX tracks_genre_group ON tracks(genre COLLATE NOCASE);
     "#,
+    // v3 — the Folders view reads from the library, so a folder needs the same
+    // treatment the browse screens got in v2, and a path needs to match the way
+    // Windows compares one.
+    //
+    // `tracks_folder` from v1 is binary-collated and cannot serve
+    // `WHERE folder = ? COLLATE NOCASE`; without a matching index SQLite
+    // rebuilds the v2 temp B-tree this schema spent a version removing. The
+    // trailing columns are the full `ORDER BY`, down to the `title` tiebreaker
+    // — leaving the last term out still cost a temp B-tree, just a smaller one.
+    //
+    // `tracks_path_nocase` is what lets [`track_by_path`] match case-insensitively.
+    // The `UNIQUE(path)` constraint stays binary — changing a constraint needs
+    // a table rebuild, and the duplicate it would guard against is prevented at
+    // the source instead, in `library_add_folder`.
+    //
+    // Totals arrive as nullable columns: a file that never declared "of 15"
+    // should read as unknown, not as zero.
+    r#"
+    CREATE INDEX tracks_folder_group ON tracks(
+        folder COLLATE NOCASE,
+        disc_no, track_no, title COLLATE NOCASE);
+
+    CREATE INDEX tracks_path_nocase ON tracks(path COLLATE NOCASE);
+
+    ALTER TABLE tracks ADD COLUMN track_total INTEGER;
+    ALTER TABLE tracks ADD COLUMN disc_total  INTEGER;
+    "#,
+    // v4 — the tag-reader revision, and the indexes the Songs screen sorts by.
+    //
+    // `tag_rev` is what lets a fixed tag reader reach a library that is already
+    // indexed. The scanner skips any file whose size and mtime match what the
+    // database holds, which is correct for a file nobody edited — and wrong for
+    // a file the *reader* now reads better. Three tag bugs were fixed with no
+    // effect on an existing library because of it: 40% of this developer's
+    // files kept a NULL year that the fixed reader finds. Rows written before
+    // this column existed default to 0, so the first scan after a bump re-reads
+    // every file once and then goes quiet again. See [`super::tags::TAG_REV`].
+    //
+    // The three sort indexes carry a trailing `id` so each order is total: two
+    // tracks with the same title, the same `added_at` or the same duration
+    // would otherwise come back in whatever order the scan happened to produce,
+    // and a virtualized list that renumbers its rows between pages looks like
+    // it is losing them.
+    r#"
+    ALTER TABLE tracks ADD COLUMN tag_rev INTEGER NOT NULL DEFAULT 0;
+
+    CREATE INDEX tracks_title_sort ON tracks(title COLLATE NOCASE, id);
+    CREATE INDEX tracks_added      ON tracks(added_at, id);
+    CREATE INDEX tracks_duration   ON tracks(duration, id);
+    "#,
 ];
 
 /// Columns every track query selects, in the order [`track_from_row`] reads.
@@ -133,8 +183,9 @@ const MIGRATIONS: &[&str] = &[
 /// than a silent pick of either side.
 const TRACK_COLUMNS: &str = "tracks.id, tracks.path, tracks.title, tracks.artist, \
      tracks.album_artist, tracks.album, tracks.genre, tracks.year, tracks.track_no, \
-     tracks.disc_no, tracks.duration, tracks.sample_rate, tracks.bit_depth, \
-     tracks.channels, tracks.codec, tracks.artwork_id";
+     tracks.track_total, tracks.disc_no, tracks.disc_total, tracks.duration, \
+     tracks.sample_rate, tracks.bit_depth, tracks.channels, tracks.codec, \
+     tracks.artwork_id";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -161,7 +212,11 @@ pub struct Track {
     pub genre: String,
     pub year: Option<i64>,
     pub track_no: Option<i64>,
+    /// How many tracks the release declares, for "3 of 12". `None` when the
+    /// file never said — which is not the same as a release of one track.
+    pub track_total: Option<i64>,
     pub disc_no: Option<i64>,
+    pub disc_total: Option<i64>,
     /// Seconds; 0 when the file declares no duration.
     pub duration: f64,
     pub sample_rate: i64,
@@ -242,6 +297,54 @@ fn configure(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Fold the write-ahead log back into the database and truncate it to nothing.
+///
+/// WAL auto-checkpointing only runs **on a write commit**, so a library that
+/// has been written once and then only read keeps whatever log that write left
+/// behind — on this developer's machine, 48 MB of it beside a 294-track
+/// database, re-validated on every start. Called when a scan finishes and once
+/// on exit, which are the two moments after which no further write is coming.
+pub fn checkpoint_truncate(conn: &Connection) -> Result<(), DbError> {
+    // The pragma answers with a row (busy, log frames, checkpointed frames);
+    // it has to be consumed or the statement never runs. A database with no
+    // WAL answers with nothing, which is not an error here.
+    let _: Option<(i64, i64, i64)> = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    Ok(())
+}
+
+/// A freelist of this many pages is worth a `VACUUM` on its own.
+///
+/// 4096 pages is 16 MB at the default page size: enough to be worth a second
+/// of rewriting, and far above anything a few hundred deleted tracks leave.
+const MIN_FREE_PAGES: i64 = 4_096;
+
+/// `VACUUM` when the database is mostly holes, and report whether it ran.
+///
+/// Deleting rows returns their pages to a freelist rather than to the
+/// filesystem, so a library that held 50k tracks and now holds 294 keeps the
+/// 50k-track file — 49 MB of which 97% was free, here. Both conditions have to
+/// hold: a proportion alone would rewrite a tiny database for nothing, and a
+/// page count alone would rewrite a large healthy one.
+///
+/// Called at open, before the connection is shared, because `VACUUM` cannot run
+/// inside a transaction and needs no other statement live on the connection.
+pub fn reclaim_if_bloated(conn: &Connection) -> Result<bool, DbError> {
+    let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let free: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    if free < MIN_FREE_PAGES || pages <= 0 || free * 4 < pages {
+        return Ok(false);
+    }
+    // Without this the vacuum copies pages the log is about to supersede.
+    checkpoint_truncate(conn)?;
+    conn.execute_batch("VACUUM")?;
+    checkpoint_truncate(conn)?;
+    Ok(true)
+}
+
 /// Apply every migration the database has not seen yet.
 ///
 /// A database written by a *newer* build is left untouched and reported: the
@@ -278,7 +381,9 @@ pub struct TrackRecord {
     pub genre: String,
     pub year: Option<i64>,
     pub track_no: Option<i64>,
+    pub track_total: Option<i64>,
     pub disc_no: Option<i64>,
+    pub disc_total: Option<i64>,
     pub duration: f64,
     pub sample_rate: i64,
     pub bit_depth: i64,
@@ -287,6 +392,9 @@ pub struct TrackRecord {
     pub size_bytes: i64,
     pub mtime: i64,
     pub artwork_id: Option<String>,
+    /// Revision of the tag reader that produced this row. See
+    /// [`super::tags::TAG_REV`].
+    pub tag_rev: i64,
 }
 
 /// Insert or update one batch of tracks in a single transaction.
@@ -302,11 +410,12 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
         let mut stmt = tx.prepare_cached(
             "INSERT INTO tracks (
                  path, folder, title, artist, album_artist, album, genre, year,
-                 track_no, disc_no, duration, sample_rate, bit_depth, channels,
-                 codec, size_bytes, mtime, artwork_id, added_at
+                 track_no, track_total, disc_no, disc_total, duration,
+                 sample_rate, bit_depth, channels, codec, size_bytes, mtime,
+                 artwork_id, tag_rev, added_at
              ) VALUES (
                  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, unixepoch()
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, unixepoch()
              )
              ON CONFLICT(path) DO UPDATE SET
                  folder = excluded.folder,
@@ -317,7 +426,9 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                  genre = excluded.genre,
                  year = excluded.year,
                  track_no = excluded.track_no,
+                 track_total = excluded.track_total,
                  disc_no = excluded.disc_no,
+                 disc_total = excluded.disc_total,
                  duration = excluded.duration,
                  sample_rate = excluded.sample_rate,
                  bit_depth = excluded.bit_depth,
@@ -325,7 +436,8 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                  codec = excluded.codec,
                  size_bytes = excluded.size_bytes,
                  mtime = excluded.mtime,
-                 artwork_id = excluded.artwork_id",
+                 artwork_id = excluded.artwork_id,
+                 tag_rev = excluded.tag_rev",
         )?;
         for r in records {
             written += stmt.execute(params![
@@ -338,7 +450,9 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                 r.genre,
                 r.year,
                 r.track_no,
+                r.track_total,
                 r.disc_no,
+                r.disc_total,
                 r.duration,
                 r.sample_rate,
                 r.bit_depth,
@@ -347,6 +461,7 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                 r.size_bytes,
                 r.mtime,
                 r.artwork_id,
+                r.tag_rev,
             ])?;
         }
     }
@@ -354,13 +469,20 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
     Ok(written)
 }
 
-/// Filesystem facts for one path, for deciding whether a rescan must re-read
-/// its tags. `None` when the path is new to the library.
-pub fn stat_of(conn: &Connection, path: &str) -> Result<Option<(i64, i64)>, DbError> {
+/// What one path's row already says, for deciding whether a rescan must re-read
+/// its tags: `(size_bytes, mtime, tag_rev)`. `None` when the path is new to the
+/// library.
+///
+/// The first two are filesystem facts; the third is which revision of the tag
+/// reader produced the row, so a fixed reader can claim a file the filesystem
+/// says is untouched.
+pub fn stat_of(conn: &Connection, path: &str) -> Result<Option<(i64, i64, i64)>, DbError> {
     Ok(conn
-        .query_row("SELECT size_bytes, mtime FROM tracks WHERE path = ?1", params![path], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT size_bytes, mtime, tag_rev FROM tracks WHERE path = ?1",
+            params![path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
         .optional()?)
 }
 
@@ -396,24 +518,35 @@ pub fn delete_under(conn: &Connection, root: &str) -> Result<usize, DbError> {
     Ok(conn.execute("DELETE FROM tracks WHERE path LIKE ?1 ESCAPE '\\'", params![pattern])?)
 }
 
+/// Counts for the library header.
+///
+/// `albums` counts what the album grid *shows* — one row per (album,
+/// album-artist) pair, [`albums`]'s own grouping — rather than distinct album
+/// names. The two disagree whenever one name is credited to more than one album
+/// artist, which on a compilation-heavy library is often: 169 names against the
+/// 177 tiles on screen here. A header that contradicts the list under it reads
+/// as a bug in whichever of the two the user trusts less.
+///
+/// Untagged tracks are counted the same way the grid counts them: they group
+/// into one "no album" tile, and that tile is one album.
 pub fn stats(conn: &Connection) -> Result<LibraryStats, DbError> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*),
-                COUNT(DISTINCT NULLIF(album, '') COLLATE NOCASE),
-                COUNT(DISTINCT NULLIF(COALESCE(NULLIF(album_artist, ''), artist), '')
-                      COLLATE NOCASE),
-                COALESCE(SUM(duration), 0)
-         FROM tracks",
-        [],
-        |row| {
-            Ok(LibraryStats {
-                tracks: row.get(0)?,
-                albums: row.get(1)?,
-                artists: row.get(2)?,
-                duration: row.get(3)?,
-            })
-        },
-    )?)
+    let sql = format!(
+        "SELECT (SELECT COUNT(*) FROM tracks),
+                (SELECT COUNT(*) FROM (
+                     SELECT 1 FROM tracks
+                     GROUP BY album COLLATE NOCASE, {ALBUM_ARTIST} COLLATE NOCASE)),
+                (SELECT COUNT(DISTINCT NULLIF({ALBUM_ARTIST}, '') COLLATE NOCASE)
+                   FROM tracks),
+                (SELECT COALESCE(SUM(duration), 0) FROM tracks)"
+    );
+    Ok(conn.query_row(&sql, [], |row| {
+        Ok(LibraryStats {
+            tracks: row.get(0)?,
+            albums: row.get(1)?,
+            artists: row.get(2)?,
+            duration: row.get(3)?,
+        })
+    })?)
 }
 
 fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
@@ -427,27 +560,134 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
         genre: row.get(6)?,
         year: row.get(7)?,
         track_no: row.get(8)?,
-        disc_no: row.get(9)?,
-        duration: row.get(10)?,
-        sample_rate: row.get(11)?,
-        bit_depth: row.get(12)?,
-        channels: row.get(13)?,
-        codec: row.get(14)?,
-        artwork_id: row.get(15)?,
+        track_total: row.get(9)?,
+        disc_no: row.get(10)?,
+        disc_total: row.get(11)?,
+        duration: row.get(12)?,
+        sample_rate: row.get(13)?,
+        bit_depth: row.get(14)?,
+        channels: row.get(15)?,
+        codec: row.get(16)?,
+        artwork_id: row.get(17)?,
     })
 }
 
 /// Tracks of one album, in disc and track order — the order a listener
 /// expects, not the order the files were scanned in.
-pub fn album_tracks(conn: &Connection, album: &str, artist: &str) -> Result<Vec<Track>, DbError> {
+pub fn album_tracks(
+    conn: &Connection,
+    album: &str,
+    artist: &str,
+    limit: i64,
+) -> Result<Vec<Track>, DbError> {
     let sql = format!(
         "SELECT {TRACK_COLUMNS} FROM tracks
          WHERE album = ?1 COLLATE NOCASE
            AND {ALBUM_ARTIST} = ?2 COLLATE NOCASE
-         ORDER BY disc_no, track_no, title"
+         ORDER BY disc_no, track_no, title
+         LIMIT ?3"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![album, artist], track_from_row)?;
+    let rows = stmt.query_map(params![album, artist, limit], track_from_row)?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+/// How a Songs list is ordered.
+///
+/// A sort is an enum rather than a string reaching the SQL because the `ORDER
+/// BY` is interpolated: the variant chooses between clauses written here, and
+/// nothing a caller sends is ever formatted into the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackSort {
+    Title,
+    Artist,
+    Album,
+    Added,
+    Duration,
+}
+
+impl TrackSort {
+    /// Parse the wire form. `None` for anything else — an unknown sort is a
+    /// caller bug, and silently falling back to `Title` would hide it behind a
+    /// list that looks almost right.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "title" => Some(Self::Title),
+            "artist" => Some(Self::Artist),
+            "album" => Some(Self::Album),
+            "added" => Some(Self::Added),
+            "duration" => Some(Self::Duration),
+            _ => None,
+        }
+    }
+
+    /// The `ORDER BY` for this sort, with `desc` applied to the leading key.
+    ///
+    /// Only the leading key reverses. Reversing the whole clause would play an
+    /// album backwards inside a descending artist list, which is not what
+    /// "Z–A by artist" asks for.
+    ///
+    /// Every clause ends at a unique column, so the order is total and a row
+    /// cannot move between pages as the list is fetched. `Title`, `Added` and
+    /// `Duration` are each served whole by a v4 index; `Artist` and `Album`
+    /// sort, as the artist and genre browse lists already do.
+    fn order_by(self, desc: bool) -> String {
+        let d = if desc { " DESC" } else { "" };
+        match self {
+            Self::Title => format!("tracks.title COLLATE NOCASE{d}, tracks.id"),
+            Self::Added => format!("tracks.added_at{d}, tracks.id"),
+            Self::Duration => format!("tracks.duration{d}, tracks.id"),
+            Self::Artist => format!(
+                "{ALBUM_ARTIST} COLLATE NOCASE{d}, tracks.album COLLATE NOCASE, \
+                 tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE, tracks.id"
+            ),
+            Self::Album => format!(
+                "tracks.album COLLATE NOCASE{d}, {ALBUM_ARTIST} COLLATE NOCASE, \
+                 tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE, tracks.id"
+            ),
+        }
+    }
+}
+
+/// Every track in the library, one page at a time.
+///
+/// The Songs screen's query. Unlike the album, artist and genre lists this one
+/// genuinely pages: it is not an aggregate, so an offset can be resumed, and a
+/// 50k-track library would be 10 MB of JSON in one answer.
+pub fn tracks(
+    conn: &Connection,
+    sort: TrackSort,
+    desc: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Track>, DbError> {
+    let order = sort.order_by(desc);
+    let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks ORDER BY {order} LIMIT ?1 OFFSET ?2");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit, offset], track_from_row)?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+/// `limit` tracks drawn at random from the whole library.
+///
+/// What "shuffle category" plays: a run pulled from everything indexed rather
+/// than from whatever list happens to be on screen.
+///
+/// Deliberately **not** a sixth [`TrackSort`] variant. Every variant there is
+/// index-served and resumable at an offset, which is the property the Songs
+/// screen's paging rests on; a random order has neither — page two would
+/// re-roll the order and repeat rows page one already showed. The same lesson
+/// the `GROUP BY` browse lists learned, applied before it can bite. So this is
+/// one bounded request and there is no offset to pass.
+///
+/// Cost: `ORDER BY RANDOM()` cannot use an index, so SQLite scans the table
+/// and keeps a heap of `limit` rows. That is one full pass — the same order of
+/// cost as the aggregate browse queries, which also scan, and it runs once per
+/// press rather than once per frame.
+pub fn random_tracks(conn: &Connection, limit: i64) -> Result<Vec<Track>, DbError> {
+    let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks ORDER BY RANDOM() LIMIT ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit], track_from_row)?;
     Ok(rows.filter_map(Result::ok).collect())
 }
 
@@ -525,15 +765,16 @@ pub fn albums(conn: &Connection, limit: i64, offset: i64) -> Result<Vec<Album>, 
 /// `artist` in the `WHERE` would resolve to the column rather than to the
 /// aliased album-artist expression, so a compilation would be matched by its
 /// featured performers instead of its album artist.
-pub fn artist_albums(conn: &Connection, artist: &str) -> Result<Vec<Album>, DbError> {
+pub fn artist_albums(conn: &Connection, artist: &str, limit: i64) -> Result<Vec<Album>, DbError> {
     let sql = format!(
         "{ALBUM_SELECT}
          WHERE {ALBUM_ARTIST} = ?1 COLLATE NOCASE
          GROUP BY album COLLATE NOCASE, {ALBUM_ARTIST} COLLATE NOCASE
-         ORDER BY MIN(year) IS NULL, MIN(year), album COLLATE NOCASE"
+         ORDER BY MIN(year) IS NULL, MIN(year), album COLLATE NOCASE
+         LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![artist], album_from_row)?;
+    let rows = stmt.query_map(params![artist, limit], album_from_row)?;
     Ok(rows.filter_map(Result::ok).collect())
 }
 
@@ -570,17 +811,63 @@ pub fn genre_tracks(conn: &Connection, genre: &str, limit: i64) -> Result<Vec<Tr
     Ok(rows.filter_map(Result::ok).collect())
 }
 
-/// One track by its exact path.
+/// One track by path, compared the way the filesystem underneath compares one.
 ///
 /// This is how library metadata — artwork above all — is attached to whatever
 /// the engine reports playing, since the engine knows a path and nothing else.
-/// The match is exact because `path` is `UNIQUE` under the default binary
-/// collation: a file reached through the Folders view with different casing
-/// than the scanner recorded misses, and the player falls back to no art
-/// rather than showing the wrong cover.
+///
+/// The match is `COLLATE NOCASE`, served by `tracks_path_nocase`, because
+/// Windows paths are case-insensitive and the two sides of this lookup are
+/// spelled by different people: the scanner stores whatever casing the walk
+/// produced from a configured root, while the Folders view hands over whatever
+/// the user typed. A binary match dropped the artwork of every file whose
+/// spelling disagreed, which looked exactly like a file with no cover.
+///
+/// `UNIQUE(path)` itself is still binary, so two rows differing only in case
+/// could in principle exist and `LIMIT 1` would pick one. Nothing creates that
+/// pair any more — `library_add_folder` refuses a root that only differs in
+/// case or nests inside another — and removing the constraint would mean
+/// rebuilding the table.
 pub fn track_by_path(conn: &Connection, path: &str) -> Result<Option<Track>, DbError> {
-    let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE tracks.path = ?1");
+    let sql =
+        format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE tracks.path = ?1 COLLATE NOCASE LIMIT 1");
     Ok(conn.query_row(&sql, params![path], track_from_row).optional()?)
+}
+
+/// Tracks the library holds for one directory, in disc and track order.
+///
+/// Not recursive: one directory, the same scope [`list_folder`] browses, so the
+/// Folders view can show the library's rows for exactly what is on screen.
+/// `folder` is matched `COLLATE NOCASE` for the reason [`track_by_path`] is,
+/// and `tracks_folder_group` carries the filter and the order together.
+///
+/// [`list_folder`]: super::list_folder
+pub fn folder_tracks(conn: &Connection, folder: &str, limit: i64) -> Result<Vec<Track>, DbError> {
+    let sql = format!(
+        "SELECT {TRACK_COLUMNS} FROM tracks
+         WHERE tracks.folder = ?1 COLLATE NOCASE
+         ORDER BY tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![folder, limit], track_from_row)?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+/// Whether the library holds any track from this directory.
+///
+/// What the Folders view asks before it decides between showing tags and
+/// offering to index. Deliberately "any", not "all": a directory part-way
+/// through its first scan is already indexed, and the rows fill in as it runs.
+pub fn folder_is_indexed(conn: &Connection, folder: &str) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM tracks WHERE folder = ?1 COLLATE NOCASE LIMIT 1",
+            params![folder],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 /// Artists, by album artist where one is tagged. Compilations therefore list
@@ -742,7 +1029,7 @@ mod tests {
         // The browse row hands these two strings to the drill-down. Whatever
         // casing the group chose, the drill-down must return every track the
         // row counted — a tile saying 3 that opens on 2 is the bug.
-        let tracks = album_tracks(&conn, &album.album, &album.artist).expect("album tracks");
+        let tracks = album_tracks(&conn, &album.album, &album.artist, 2_000).expect("album tracks");
         assert_eq!(
             tracks.len() as i64,
             album.track_count,
@@ -776,7 +1063,7 @@ mod tests {
         );
 
         // The artist screen's grid must agree with the artist's own row too.
-        let records = artist_albums(&conn, &artist.name).expect("artist albums");
+        let records = artist_albums(&conn, &artist.name, 2_000).expect("artist albums");
         assert_eq!(records.len() as i64, artist.album_count);
     }
 
@@ -815,16 +1102,30 @@ mod tests {
         // A library written by a build that predates the v2 indexes. Built by
         // running only the first migration, so this exercises the real upgrade
         // path rather than a fresh database pretending to be an old one.
-        let mut conn = Connection::open_in_memory().expect("opening");
+        let conn = Connection::open_in_memory().expect("opening");
         configure(&conn).expect("configure");
         conn.execute_batch(MIGRATIONS[0]).expect("v1 schema");
         conn.execute_batch("PRAGMA user_version = 1").expect("stamp v1");
 
-        let records = vec![
-            record(r"C:\M\a\1.flac", "One", "Portishead", "Dummy"),
-            record(r"C:\M\b\1.flac", "Two", "PORTISHEAD", "DUMMY"),
-        ];
-        upsert_batch(&mut conn, &records).expect("seeding v1");
+        // Written the way a v1 build wrote: `upsert_batch` now carries columns
+        // v1 does not have, and a build that old could not have set them.
+        for (path, title, artist, album) in [
+            (r"C:\M\a\1.flac", "One", "Portishead", "Dummy"),
+            (r"C:\M\b\1.flac", "Two", "PORTISHEAD", "DUMMY"),
+        ] {
+            conn.execute(
+                "INSERT INTO tracks (path, folder, title, artist, album, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
+                params![
+                    path,
+                    path.rsplit_once('\\').map(|(dir, _)| dir).unwrap_or(""),
+                    title,
+                    artist,
+                    album
+                ],
+            )
+            .expect("seeding v1");
+        }
 
         migrate(&conn).expect("migrating v1 forward");
         let version: u32 =
@@ -847,7 +1148,8 @@ mod tests {
         let albums = albums(&conn, 100, 0).expect("albums");
         assert_eq!(albums.len(), 1, "pre-existing case variants merge after the upgrade");
         assert_eq!(albums[0].track_count, 2);
-        let tracks = album_tracks(&conn, &albums[0].album, &albums[0].artist).expect("tracks");
+        let tracks =
+            album_tracks(&conn, &albums[0].album, &albums[0].artist, 2_000).expect("tracks");
         assert_eq!(tracks.len(), 2, "the drill-down must return what the row counted");
 
         assert_eq!(artists(&conn, 100, 0).expect("artists").len(), 1);
@@ -885,7 +1187,7 @@ mod tests {
         upsert_batch(&mut conn, &[again]).expect("rescan");
 
         assert_eq!(stats(&conn).expect("stats").tracks, 3, "rescan must not duplicate");
-        let (_, mtime) = stat_of(&conn, "C:\\M\\a\\1.flac").expect("stat").expect("row");
+        let (_, mtime, _) = stat_of(&conn, "C:\\M\\a\\1.flac").expect("stat").expect("row");
         assert_eq!(mtime, 99, "rescan must update the row it matched");
     }
 
@@ -968,7 +1270,7 @@ mod tests {
         // Inserted out of order on purpose.
         upsert_batch(&mut conn, &[second, first]).expect("seeding");
 
-        let tracks = album_tracks(&conn, "Album", "A").expect("album tracks");
+        let tracks = album_tracks(&conn, "Album", "A", 2_000).expect("album tracks");
         let titles: Vec<_> = tracks.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, ["First", "Second"]);
     }
@@ -1050,7 +1352,7 @@ mod tests {
     #[test]
     fn artist_albums_lists_a_discography_oldest_first() {
         let conn = discography();
-        let albums = artist_albums(&conn, "Unit").expect("artist albums");
+        let albums = artist_albums(&conn, "Unit", 2_000).expect("artist albums");
         let names: Vec<&str> = albums.iter().map(|a| a.album.as_str()).collect();
         assert_eq!(names, ["First", "Second"], "chronological, not alphabetical");
         assert_eq!(albums[0].track_count, 2);
@@ -1061,11 +1363,14 @@ mod tests {
         let conn = discography();
         // "Unit" plays on the compilation but is not its album artist, so the
         // compilation belongs to "Various" and nowhere else.
-        let unit: Vec<String> =
-            artist_albums(&conn, "Unit").expect("unit").into_iter().map(|a| a.album).collect();
+        let unit: Vec<String> = artist_albums(&conn, "Unit", 2_000)
+            .expect("unit")
+            .into_iter()
+            .map(|a| a.album)
+            .collect();
         assert!(!unit.contains(&"Mixtape".to_string()), "got {unit:?}");
 
-        let various = artist_albums(&conn, "Various").expect("various");
+        let various = artist_albums(&conn, "Various", 2_000).expect("various");
         assert_eq!(various.len(), 1);
         assert_eq!(various[0].album, "Mixtape");
     }
@@ -1098,5 +1403,207 @@ mod tests {
 
         let missing = track_by_path(&conn, r"C:\M\nowhere.flac").expect("lookup");
         assert!(missing.is_none(), "an unscanned path has no row, and that is not an error");
+    }
+
+    /// The regression behind "a track played from Folders has no cover": the
+    /// scanner stores the casing its walk produced, the view asks with the
+    /// casing the user typed, and Windows considers those the same file.
+    #[test]
+    fn track_by_path_matches_a_differently_cased_spelling_of_the_same_file() {
+        let conn = discography();
+
+        let shouted = track_by_path(&conn, r"C:\M\D\1.FLAC").expect("lookup");
+        assert_eq!(shouted.map(|t| t.title).as_deref(), Some("Early"));
+
+        let whispered = track_by_path(&conn, r"c:\m\d\1.flac").expect("lookup");
+        assert_eq!(whispered.map(|t| t.title).as_deref(), Some("Early"));
+    }
+
+    #[test]
+    fn folder_tracks_lists_one_directory_in_disc_and_track_order() {
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut second = record(r"C:\M\a\2.flac", "Second", "Unit", "Power");
+        second.track_no = Some(2);
+        let mut first = record(r"C:\M\a\1.flac", "First", "Unit", "Power");
+        first.track_no = Some(1);
+        let elsewhere = record(r"C:\M\b\1.flac", "Elsewhere", "Unit", "Power");
+        upsert_batch(&mut conn, &[second, first, elsewhere]).expect("seeding");
+
+        let titles: Vec<String> = folder_tracks(&conn, r"C:\M\a", 50)
+            .expect("folder tracks")
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(titles, ["First", "Second"], "track order, not insertion order");
+    }
+
+    #[test]
+    fn folder_tracks_and_indexed_ignore_the_casing_of_the_directory() {
+        let conn = discography();
+
+        assert_eq!(folder_tracks(&conn, r"C:\M\D", 50).expect("folder tracks").len(), 2);
+        assert_eq!(folder_tracks(&conn, r"c:\m\d", 50).expect("folder tracks").len(), 2);
+
+        assert!(folder_is_indexed(&conn, r"C:\M\D").expect("indexed"));
+        assert!(!folder_is_indexed(&conn, r"C:\M\nowhere").expect("indexed"));
+    }
+
+    /// The v2 lesson, re-checked for v3: a `COLLATE NOCASE` filter needs an
+    /// index written in that collation, or SQLite sorts every row through a
+    /// temp B-tree — which is what cost the album grid 178 ms at 50k tracks.
+    #[test]
+    fn folder_tracks_is_served_by_an_index_rather_than_a_temp_b_tree() {
+        let conn = discography();
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks
+             WHERE tracks.folder = ?1 COLLATE NOCASE
+             ORDER BY tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE
+             LIMIT ?2"
+        );
+
+        let mut stmt =
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).expect("explaining the plan");
+        let plan: String = stmt
+            .query_map(params![r"C:\M\d", 50], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            plan.contains("tracks_folder_group"),
+            "the v3 index should serve this query, plan was:\n{plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "one index should serve the filter and the order together, plan was:\n{plan}"
+        );
+    }
+
+    /// Totals are nullable on purpose: "this release has 15 tracks" and "this
+    /// file never said" are different answers, and 0 is neither.
+    #[test]
+    fn track_and_disc_totals_survive_a_round_trip_and_stay_null_when_untagged() {
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut tagged = record(r"C:\M\a\1.flac", "Tagged", "Unit", "Power");
+        tagged.track_no = Some(2);
+        tagged.track_total = Some(15);
+        tagged.disc_no = Some(1);
+        tagged.disc_total = Some(2);
+        let untagged = record(r"C:\M\a\2.flac", "Untagged", "Unit", "Power");
+        upsert_batch(&mut conn, &[tagged, untagged]).expect("seeding");
+
+        let found = track_by_path(&conn, r"C:\M\a\1.flac").expect("lookup").expect("a row");
+        assert_eq!((found.track_no, found.track_total), (Some(2), Some(15)));
+        assert_eq!((found.disc_no, found.disc_total), (Some(1), Some(2)));
+
+        let blank = track_by_path(&conn, r"C:\M\a\2.flac").expect("lookup").expect("a row");
+        assert_eq!((blank.track_total, blank.disc_total), (None, None));
+    }
+
+    /// A rescan must carry a corrected total through the `ON CONFLICT` branch.
+    /// Forgetting a column there is silent: the insert path looks right and
+    /// only a re-tagged file shows the stale value.
+    #[test]
+    fn a_rescan_updates_totals_rather_than_keeping_the_first_scans() {
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut before = record(r"C:\M\a\1.flac", "Song", "Unit", "Power");
+        before.track_total = Some(9);
+        before.disc_total = Some(1);
+        upsert_batch(&mut conn, &[before.clone()]).expect("first scan");
+
+        let mut after = before;
+        after.track_total = Some(15);
+        after.disc_total = Some(2);
+        upsert_batch(&mut conn, &[after]).expect("rescan");
+
+        let found = track_by_path(&conn, r"C:\M\a\1.flac").expect("lookup").expect("a row");
+        assert_eq!((found.track_total, found.disc_total), (Some(15), Some(2)));
+        assert_eq!(stats(&conn).expect("stats").tracks, 1, "a rescan updates, never duplicates");
+    }
+
+    /// v3 and v4 both add columns to a populated table. The rows have to come
+    /// through intact — a migration that drops a user's library is worse than
+    /// one that never ran.
+    #[test]
+    fn v3_and_v4_apply_over_a_populated_v2_database() {
+        let mut conn = open_in_memory().expect("opening the database");
+        upsert_batch(&mut conn, &[record(r"C:\M\a\1.flac", "Song", "Unit", "Power")])
+            .expect("seeding");
+
+        // Rewind to v2 and drop what came after it, so `migrate` has to apply
+        // both. Every later migration has to be undone here, not just the one
+        // under test: anything left behind makes `migrate` fail on a duplicate.
+        conn.execute_batch(
+            "DROP INDEX tracks_folder_group;
+             DROP INDEX tracks_path_nocase;
+             DROP INDEX tracks_title_sort;
+             DROP INDEX tracks_added;
+             DROP INDEX tracks_duration;
+             ALTER TABLE tracks DROP COLUMN track_total;
+             ALTER TABLE tracks DROP COLUMN disc_total;
+             ALTER TABLE tracks DROP COLUMN tag_rev;
+             PRAGMA user_version = 2;",
+        )
+        .expect("rewinding to v2");
+
+        migrate(&conn).expect("v3 and v4 apply");
+
+        let version: u32 =
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+        assert_eq!(version, MIGRATIONS.len() as u32);
+
+        let found = track_by_path(&conn, r"C:\M\a\1.flac").expect("lookup").expect("a row");
+        assert_eq!(found.title, "Song", "the existing row survives the migration");
+        assert_eq!(found.track_total, None, "a column added after the fact reads as unknown");
+
+        // The whole point of the stamp: a row written before it existed must
+        // read as behind the current reader, so the next scan re-reads it.
+        let rev: i64 = conn
+            .query_row("SELECT tag_rev FROM tracks LIMIT 1", [], |r| r.get(0))
+            .expect("tag_rev");
+        assert_eq!(rev, 0, "a pre-v4 row defaults to revision 0");
+        assert!(rev < super::super::tags::TAG_REV, "and is therefore behind the reader");
+    }
+
+    #[test]
+    fn a_random_run_is_as_long_as_asked_and_never_repeats_a_track() {
+        let mut conn = open_in_memory().expect("opening the database");
+        let records: Vec<TrackRecord> = (0..50)
+            .map(|i| {
+                record(
+                    &format!(r"C:\M\r\{i}.flac"),
+                    &format!("Track {i}"),
+                    "Someone",
+                    "Some Record",
+                )
+            })
+            .collect();
+        upsert_batch(&mut conn, &records).expect("seeding");
+
+        let run = random_tracks(&conn, 20).expect("a random run");
+        assert_eq!(run.len(), 20, "a shorter run than asked for would end the shuffle early");
+
+        // The failure this guards is a shuffle that plays the same file twice
+        // in twenty tracks, which reads as a bug in the shuffle rather than as
+        // chance. `ORDER BY RANDOM()` picks without replacement; pin it.
+        let mut paths: Vec<&str> = run.iter().map(|t| t.path.as_str()).collect();
+        paths.sort_unstable();
+        let distinct = paths.len();
+        paths.dedup();
+        assert_eq!(paths.len(), distinct, "a track appeared twice in one run");
+
+        for track in &run {
+            assert!(
+                track_by_path(&conn, &track.path).expect("lookup").is_some(),
+                "a random run returned a path that is not in the library: {}",
+                track.path
+            );
+        }
+
+        // Asking for more than exists returns what exists rather than failing:
+        // a small library still shuffles.
+        let everything = random_tracks(&conn, 500).expect("an oversized request");
+        assert_eq!(everything.len(), 50);
     }
 }

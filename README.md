@@ -50,6 +50,10 @@ Early development. See [`docs/roadmap.md`](docs/roadmap.md) for the phase plan, 
 **Appearance**
 - Three interface skins (`aurora`, `deck`, `mono`) selectable at runtime
 - Dark, light, and follow-system themes; comfortable or compact density
+- Custom accent colour, with the whole accent family derived from it
+- UI gradients off, soft, or vivid
+- Window transparency using Mica or Acrylic, reporting what Windows granted
+- Album art as a blurred player backdrop, or the plain cover
 - Reduced-motion preference, independent of the OS setting
 
 **Library**

@@ -71,6 +71,25 @@
   export function reset() {
     scrollToIndex(0);
   }
+
+  /** Dev-only: shout when the parent is not constraining this list's height.
+   *
+   *  The viewport sizes itself with `flex: 1; min-height: 0`, which only works
+   *  inside a flex column. In a block parent it grows to the spacer's full
+   *  height instead, and then every single row renders — silently, because the
+   *  screen still looks right until the list is long enough to stutter. That
+   *  shipped once, on the Folders view. A viewport taller than 200 rows is not
+   *  a viewport. */
+  $effect(() => {
+    if (!import.meta.env.DEV) return;
+    if (viewportH > rowHeight * 200) {
+      console.warn(
+        `VirtualList "${label ?? 'unlabelled'}" has a ${Math.round(viewportH)}px viewport ` +
+          `(${Math.round(viewportH / rowHeight)} rows): its parent is not a flex column, ` +
+          'so virtualization is doing nothing.'
+      );
+    }
+  });
 </script>
 
 <div

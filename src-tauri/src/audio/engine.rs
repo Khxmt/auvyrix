@@ -986,37 +986,88 @@ impl Worker {
         let requested = requested_format(&spec);
 
         let mut last_err = String::new();
-        // Attempt 0 is the configured backend; attempt 1 (exclusive only)
-        // is the shared fallback for a device that refuses exclusive mode
-        // at this format, or is busy. Pretending otherwise would turn a
-        // busy device into a silent player; falling back at least plays,
-        // and the snapshot reports exclusive=false, bit_perfect=false.
-        for attempt in 0..2 {
-            let exclusive = self.config.exclusive && attempt == 0 && self.file_sink_path.is_none();
-            let mut sink: Box<dyn AudioSink> = if self.file_sink_path.is_some() {
-                Box::new(super::output::file::FileSink::new(
-                    self.file_sink_path.as_deref().expect("checked above"),
-                ))
-            } else if exclusive {
-                #[cfg(windows)]
-                {
-                    Box::new(super::output::exclusive::ExclusiveSink::new(
-                        self.config.device_id.clone(),
-                        self.config.buffer_ms,
-                    ))
+        // The attempt chain, in order:
+        //
+        // 1. The configured backend on the configured device.
+        // 2. Exclusive only: shared mode on the same device, for a device
+        //    that refuses exclusive mode at this format, or is busy.
+        //    Pretending otherwise would turn a busy device into a silent
+        //    player; falling back at least plays, and the snapshot reports
+        //    exclusive=false, bit_perfect=false.
+        // 3. Shared mode on the system default device, when a specific
+        //    device was configured. A saved endpoint ID can outlive the
+        //    device it named (unplugged, docked away, default reassigned),
+        //    and retrying shared mode against that same missing ID -- what
+        //    this chain did before -- fails the load outright. The default
+        //    device exists precisely for "the named one is not here".
+        let exclusive_first = self.config.exclusive && self.file_sink_path.is_none();
+        let mut attempts: Vec<(bool, Option<String>)> =
+            vec![(exclusive_first, self.config.device_id.clone())];
+        if exclusive_first {
+            attempts.push((false, self.config.device_id.clone()));
+        }
+        if self.config.device_id.is_some() && self.file_sink_path.is_none() {
+            attempts.push((false, None));
+        }
+        let attempt_count = attempts.len();
+
+        // Sink construction as a fallible closure, deliberately: `open` is
+        // where a missing device fails, and a `?` there used to propagate
+        // straight out of `reopen`, skipping every later attempt. Returning
+        // the error here lets the loop treat a failed open exactly like a
+        // failed start -- record it, fall through to the next attempt.
+        let make_sink =
+            |exclusive: bool, device_id: &Option<String>| -> Result<Box<dyn AudioSink>, String> {
+                if self.file_sink_path.is_some() {
+                    return Ok(Box::new(super::output::file::FileSink::new(
+                        self.file_sink_path.as_deref().expect("checked above"),
+                    )));
                 }
-                #[cfg(not(windows))]
-                {
-                    Box::new(
-                        super::output::shared::SharedSink::open(self.config.device_id.as_deref())
-                            .map_err(|e| e.to_string())?,
-                    )
+                if exclusive {
+                    #[cfg(windows)]
+                    {
+                        return Ok(Box::new(super::output::exclusive::ExclusiveSink::new(
+                            device_id.clone(),
+                            self.config.buffer_ms,
+                        )));
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        return Ok(Box::new(
+                            super::output::shared::SharedSink::open(device_id.as_deref())
+                                .map_err(|e| e.to_string())?,
+                        ));
+                    }
                 }
-            } else {
-                Box::new(
-                    super::output::shared::SharedSink::open(self.config.device_id.as_deref())
+                Ok(Box::new(
+                    super::output::shared::SharedSink::open(device_id.as_deref())
                         .map_err(|e| e.to_string())?,
-                )
+                ))
+            };
+
+        for (index, (exclusive, device_id)) in attempts.into_iter().enumerate() {
+            let mut sink = match make_sink(exclusive, &device_id) {
+                Ok(sink) => sink,
+                Err(e) => {
+                    if exclusive {
+                        tracing::warn!(
+                            error = %e,
+                            "could not open exclusive output; falling back to shared mode"
+                        );
+                        last_err = e;
+                        continue;
+                    }
+                    if index + 1 < attempt_count {
+                        tracing::warn!(
+                            error = %e,
+                            "configured output device unavailable; trying the next output"
+                        );
+                        last_err = e;
+                        continue;
+                    }
+                    last_err = e;
+                    break;
+                }
             };
 
             // Sized from the requested format because the negotiated one is
@@ -1044,6 +1095,13 @@ impl Worker {
                         tracing::warn!(
                             error = %e,
                             "could not open exclusive output; falling back to shared mode"
+                        );
+                        continue;
+                    }
+                    if index + 1 < attempt_count {
+                        tracing::warn!(
+                            error = %e,
+                            "configured output device unavailable; trying the next output"
                         );
                         continue;
                     }

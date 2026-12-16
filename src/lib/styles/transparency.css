@@ -1,0 +1,37 @@
+/* The transparency axis: how much of the desktop shows through the window.
+
+   `data-transparency` on <html>, one of off | subtle | strong.
+
+   Two halves make this setting work and neither is enough alone. Windows
+   supplies the backdrop — Mica or Acrylic, applied from Rust in
+   `src-tauri/src/os/effects.rs`, because no stylesheet can ask for it. This
+   sheet opens the hole it shows through, by clearing the one token that paints
+   the window backing.
+
+   WHY ONLY THE CHROME
+   -------------------
+   The title bar, the nav rail and the shell go transparent; the content area
+   and every surface card stay opaque. That is the Windows 11 pattern — the
+   navigation pane carries the material, the content pane does not — and here
+   it is also what keeps the feature correct:
+
+   * Layers compound. `body`, `.shell` and `main` all paint a background, and
+     three translucent layers at 80% leave 99.2% — the effect applies, the
+     setting looks broken, and nothing says why. One token, painted by the
+     chrome only, cannot stack with itself.
+   * `LibraryShell`'s drill-down overlay (`.over`) covers the list behind it by
+     being opaque. Translucent content would show that list through the album
+     tracks on top of it.
+   * Text over a live Acrylic blur of arbitrary desktop content is unreadable
+     at any alpha worth having. The chrome holds icons and short labels on a
+     material Windows itself tunes for legibility; the track lists do not.
+
+   The difference between the two levels is the effect Windows applies, not the
+   alpha here: Mica tints the wallpaper and stays put as the window moves,
+   Acrylic samples live and blurs whatever is actually behind. Both are real and
+   visibly different; `os::effects` reports which one was granted. */
+
+[data-transparency="subtle"],
+[data-transparency="strong"] {
+  --bg-window: transparent;
+}

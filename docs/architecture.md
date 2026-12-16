@@ -99,11 +99,18 @@ goes through SQLite.
 
 ```text
   walk (serial)         ──▶ candidate paths        walkdir, no symlinks, depth 16
-  size + mtime vs db    ──▶ changed paths only     an unchanged tree reads no tags
+  size + mtime + tag_rev vs db ─▶ changed paths only  an unchanged tree reads no tags
   tags + artwork (rayon)──▶ records                lofty parse, image decode
   upsert batch (1 txn)  ──▶ tracks + FTS triggers  256 rows per transaction
   paths in db, not on disk ─▶ deleted
 ```
+
+The third comparison is `tag_rev`, the revision of the tag reader that wrote the row
+(`tags::TAG_REV`, schema v4). Size and mtime say the *file* did not change; they say nothing
+about whether the *reader* reads it better than it used to. A row stamped behind the current
+revision is re-read on the next scan even when the file is untouched, then goes quiet again —
+which is how a tag-reading fix reaches a library that was indexed before the fix existed,
+instead of only files edited afterwards.
 
 The walk stays serial because it is I/O-bound on directory metadata; the per-file work is
 CPU-bound and goes through rayon. Writes are batched because one transaction per file turns a
@@ -138,7 +145,12 @@ tokenised and quoted before they reach SQLite: FTS5 has its own operator syntax,
 of an album that embeds the same cover shares one thumbnail and a rescan of unchanged art
 decodes nothing. Order of operations when caching: reject on byte size, cap the decoder's
 dimensions and allocation, then decode — a 60 KB PNG can declare 70000×70000 pixels, which a
-size check alone lets through.
+size check alone lets through. Each key carries two renditions from that one decode: a 320px
+thumbnail for browse screens and a 720px rendition (`<key>_720.jpg`) for the player hero, which
+renders up to 420 CSS px and read as blur upscaled from 320px. The sized path falls back to the
+thumbnail when no large file exists yet — existing libraries gain theirs on the rescan that
+`TAG_REV = 2` forces, since the scanner only touches art for files it re-reads — and the
+orphan sweep recognises and reclaims both files by key.
 
 **What the webview may read.** `assetProtocol.scope` is empty in `tauri.conf.json`. `lib.rs`
 widens it at startup to the artwork cache and the configured music folders, and
@@ -169,19 +181,29 @@ src-tauri/src/
     watcher.rs   filesystem watch, debounced into a rescan
   stream/        radio, podcast, subsonic, dlna — one StreamSource    (phase 7)
                  trait
-  queue.rs       play queue, shuffle, repeat, m3u/pls                 (phase 6)
+  queue.rs       explicit play queue, m3u/pls                         (phase 6)
   os/            SMTC now-playing, media keys, tray                   (phase 6)
   settings.rs    persisted user settings; atomic write, defaults on a bad file
   commands/      Tauri IPC surface (thin handlers only)
 ```
 
+Shuffle and repeat are not waiting on `queue.rs`: they are already in, in the frontend
+stand-in (`src/lib/stores/playlist.svelte.ts`), acting on whatever list the user last played
+from. What `queue.rs` is still for is the queue itself — an explicit, user-edited list that
+outlives the screen it came from, and the modes moving behind it.
+
 ## Frontend conventions
 
 - State lives in `.svelte.ts` rune classes (`src/lib/stores/`), not Svelte stores.
 - Colours come from `src/lib/styles/tokens.css`. Nothing hard-codes a hex value.
-- Appearance has four independent axes, set as attributes on `<html>`: theme owns colour, skin
-  owns form and motion, density owns scale, motion overrides duration. A skin may not redefine a
-  colour token, which is what keeps skin and theme from multiplying. See [ui-skins.md](ui-skins.md).
+- Appearance has six independent axes, set as attributes on `<html>`: theme owns colour, skin
+  owns form and motion, density owns scale, motion overrides duration, gradient shapes the accent
+  ramps, transparency clears the window backing. A skin may not redefine a colour token, which is
+  what keeps skin and theme from multiplying. The accent override is the one continuous value and
+  the one runtime token write. See [ui-skins.md](ui-skins.md).
+- Window transparency is half stylesheet and half OS: `--bg-window` opens the hole, and
+  `src-tauri/src/os/effects.rs` asks Windows for Mica or Acrylic behind it. The request can be
+  refused, so the screen reports what was granted — never what was asked for.
 - Settings are owned by Rust, not the webview. See [settings.md](settings.md).
 - Only `transform` and `opacity` are animated; everything else drops frames in WebView2.
 - Long lists are virtualized. A 50k-track library must scroll at 60 fps.
@@ -204,6 +226,15 @@ strip has to know where every letter starts, and a virtual scrollbar can only be
 knows the row count. That is affordable precisely because albums and artists are aggregates: a
 50k-track library has a few thousand albums, not 50k.
 
+Songs is the exception, because it is the one browse screen that is not an aggregate: a
+50k-track library has 50k rows there. It streams instead — the store appends 2,000-row pages
+as they arrive (`library_tracks`, offset-resumable because there is no `GROUP BY` to restart),
+so the list is scrollable before the whole library has crossed the bridge, and the spacer grows
+with it rather than claiming a length it does not have yet. The cap that stops a pathological
+library paging forever (100,000 rows in the store) is shown in the view, not applied silently;
+sorting belongs to SQLite, one index per order (`db::TrackSort`), and the alphabet strip is
+offered only for the two alphabetical orders.
+
 ### Artwork in the webview
 
 The library hands out an `artwork_id` — a thumbnail cache key, not a path. Resolving one costs
@@ -212,5 +243,8 @@ an IPC call, because the Rust side owns where the cache lives and whether the fi
 repeatedly as rows recycle, and without that a fast scroll would issue thousands of duplicate
 round trips. The memo is cleared when a scan finishes, since re-tagging a file changes its key.
 
-Images are always the 320px thumbnail, never the source file. A grid of full-resolution covers
-decoded at once is how a browse screen runs out of memory.
+Images are always a cached rendition, never the source file: the 320px thumbnail for browse
+screens, the 720px rendition (`large` in `Artwork.svelte`) for the player's covers — the
+blurred backdrop deliberately stays on the 320px thumb. A grid of full-resolution covers
+decoded at once is how a browse screen runs out of memory; the large rendition exists only
+where one cover at a time is on screen at several hundred pixels.

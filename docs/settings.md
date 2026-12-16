@@ -22,7 +22,11 @@ created on first write.
     "skin": "aurora",
     "theme": "dark",
     "density": "comfortable",
-    "motion": "full"
+    "motion": "full",
+    "gradient": "soft",
+    "transparency": "off",
+    "art_backdrop": "blend",
+    "accent": null
   },
   "audio": {
     "device_id": null,
@@ -42,6 +46,10 @@ created on first write.
 | `ui.theme` | `dark`, `light`, `system` | `dark` |
 | `ui.density` | `comfortable`, `compact` | `comfortable` |
 | `ui.motion` | `full`, `reduced` | `full` |
+| `ui.gradient` | `off`, `soft`, `vivid` | `soft` |
+| `ui.transparency` | `off`, `subtle`, `strong` | `off` |
+| `ui.art_backdrop` | `blend`, `default` | `blend` |
+| `ui.accent` | `#rrggbb`, or `null` for the theme's accent | `null` |
 | `audio.device_id` | WASAPI endpoint ID, or `null` for the system default | `null` |
 | `audio.exclusive` | `true`, `false` | `false` |
 | `audio.buffer_ms` | 5–1000, clamped on load | `20` |
@@ -58,6 +66,23 @@ allowlist. `assetProtocol.scope` is empty in `tauri.conf.json`, and `lib.rs` wid
 startup to the artwork cache plus exactly these paths. Adding a folder in the settings screen
 is therefore a grant of read access under it, which is why the list is explicit rather than
 inferred from whatever has been played.
+
+`ui.accent` is the one value in this file the user types rather than picks from a list, so it is
+the one that is *validated* rather than merely decoded. `UiSettings::sanitized` accepts `#`
+followed by exactly six ASCII hex digits, lowercases it, and drops anything else to `null` — the
+same field-level recovery `buffer_ms` gets from clamping. It matters more here: an unknown enum
+reaches the DOM as a `data-` attribute that simply matches no rule, while the accent reaches it
+as a *value*, where a hand-edited string lands inside a `color-mix()` and silently voids every
+rule that uses it.
+
+`ui.transparency` is a request, not a result. Mica needs Windows 11 and Acrylic needs 1809, so the
+compositor can refuse it; `window_effect_status` reports what was actually applied and the screen
+shows that. The same rule as the bit-perfect badge — the UI never claims a capability it only
+asked for.
+
+`ui.art_backdrop` spells the plain presentation `default`, matching the label on the screen. Note
+that it is deliberately *not* the serde default: the player ships with the blurred bleed, and a
+settings file written before this field existed must keep it.
 
 `audio.buffer_ms` is the exclusive-mode device period. Shared mode ignores it — there the
 Windows mixer owns the period. An out-of-range value is clamped rather than rejected, the
@@ -106,12 +131,19 @@ defaults. Do not guess at a schema from the future.
 The settings screen is honest about what is not built. Only Appearance does anything today;
 everything else renders disabled with its phase number.
 
-| Section | Contents | State |
+The screen is a root list of categories, each drilling into its own page. Every root row carries
+the values currently in force, so the list reads as a status page as much as a menu.
+
+| Category | Contents | State |
 |---|---|---|
-| Appearance | skin, theme, density, motion | works |
+| Look and Feel | skin, theme, accent, UI gradients, density, motion, app transparency, album art | works |
 | Audio | output device, exclusive mode, buffer size, output status | works |
 | Library | music folders, rescan, index status | works |
-| Playback | equalizer, tone, ReplayGain, crossfade | phase 5 |
+| Playback | equalizer, ReplayGain, crossfade | phase 5 |
+
+The sub-page is held in `ui.settingsPage` rather than in the view, because selecting Settings in
+the nav rail while already inside a page must return to the root list, and the rail talks to
+`ui.go`.
 
 Phase 2 extends this screen with the Audio section; it does not build a second one.
 

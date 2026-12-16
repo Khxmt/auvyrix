@@ -10,6 +10,7 @@
   }
 
   const library: NavItem[] = [
+    { id: 'songs', label: 'Songs', icon: 'track' },
     { id: 'albums', label: 'Albums', icon: 'album' },
     { id: 'artists', label: 'Artists', icon: 'artist' },
     { id: 'genres', label: 'Genres', icon: 'genre' },
@@ -89,7 +90,7 @@
     flex-direction: column;
     gap: 2px;
     padding: 10px 8px;
-    background: var(--bg-base);
+    background: var(--bg-window);
     border-right: 1px solid var(--border);
     overflow-y: auto;
     overflow-x: hidden;

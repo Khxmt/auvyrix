@@ -56,7 +56,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    background: var(--bg-base);
+    background: var(--bg-window);
     border-bottom: 1px solid var(--border);
     flex: none;
   }

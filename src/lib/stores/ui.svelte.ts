@@ -1,6 +1,7 @@
 import type { ArtOrigin } from '../shared-art';
 
 export type ViewId =
+  | 'songs'
   | 'folders'
   | 'albums'
   | 'artists'
@@ -12,11 +13,27 @@ export type ViewId =
   | 'servers'
   | 'settings';
 
+/** A Settings sub-page. Settings is a root list of categories that drill into
+ *  one of these; null is the list itself. */
+export type SettingsPageId = 'look' | 'audio' | 'library' | 'playback';
+
 class UiState {
   /** Active library view in the main content area. */
-  view = $state<ViewId>('albums');
+  view = $state<ViewId>('songs');
+
+  /** Open Settings sub-page, or null for the root list.
+   *
+   *  Here rather than in a local `$state` inside the view because clicking
+   *  Settings in the rail while already inside a sub-page must return to the
+   *  root, and the rail talks to `go`, not to the view. */
+  settingsPage = $state<SettingsPageId | null>(null);
   /** Full-screen player overlay. */
   playerOpen = $state(false);
+  /** The player is closing: still mounted, playing its fade-and-drop exit
+   *  until `finishClose` unmounts it. Split from `playerOpen` so the exit
+   *  has somewhere to live — unmounting on close made any exit animation
+   *  impossible, because the element was gone in the same tick. */
+  playerExiting = $state(false);
   /** Narrow nav rail (icons only). */
   railCollapsed = $state(false);
   /** Live search query for the active view. */
@@ -36,19 +53,52 @@ class UiState {
   playerArtOrigin: ArtOrigin | null = null;
 
   go(view: ViewId) {
+    // Navigating dismisses the player. The rail lives outside `<main>`, so it
+    // stays clickable while the player covers the content area; without this
+    // the destination would mount behind the overlay — inert and invisible —
+    // and the player would appear to sit on top of it (Settings in
+    // particular: there is no way from there back except the player's own
+    // close control). `closePlayer` only starts the exit; the shell keeps
+    // the player mounted for the fade, over the view just navigated to.
+    this.closePlayer();
     this.view = view;
     this.query = '';
+    // Settings always opens on its root list, including when it is already the
+    // active view: the rail entry is the way back out of a sub-page.
+    this.settingsPage = null;
+  }
+
+  /** Drill into a Settings category. */
+  openSettingsPage(page: SettingsPageId) {
+    this.settingsPage = page;
+  }
+
+  /** Back to the Settings root list. */
+  closeSettingsPage() {
+    this.settingsPage = null;
   }
 
   /** Open the player, optionally growing its artwork out of the tile or row
    *  the user clicked. */
   openPlayer(origin: ArtOrigin | null = null) {
     this.playerArtOrigin = origin;
+    // Reopening mid-exit cancels the exit: the shell's timer effect cleans
+    // up after `playerExiting` going false, and the fade reverses.
+    this.playerExiting = false;
     this.playerOpen = true;
   }
 
+  /** Begin closing. The shell keeps the player mounted for the exit
+   *  animation's duration, then calls `finishClose`. */
   closePlayer() {
+    if (!this.playerOpen || this.playerExiting) return;
+    this.playerExiting = true;
+  }
+
+  /** End the exit: unmount. */
+  finishClose() {
     this.playerOpen = false;
+    this.playerExiting = false;
     this.playerArtOrigin = null;
   }
 

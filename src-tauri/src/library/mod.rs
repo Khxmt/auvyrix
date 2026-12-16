@@ -64,6 +64,18 @@ impl Library {
     /// artwork cache directory.
     pub fn open(db_path: &Path, cache_dir: &Path) -> Result<Self, db::DbError> {
         let conn = db::open(db_path)?;
+        // Before the connection is shared, which is the only moment a VACUUM
+        // can run: it cannot be inside a transaction and wants no other
+        // statement live. Deleting rows hands their pages to a freelist rather
+        // than back to the filesystem, so a library that once held 50k tracks
+        // keeps the 50k-track file until something rewrites it.
+        match db::reclaim_if_bloated(&conn) {
+            Ok(true) => tracing::info!(path = %db_path.display(), "reclaimed free pages"),
+            Ok(false) => {}
+            // Not fatal: a library that is merely larger than it needs to be
+            // still answers every query correctly.
+            Err(e) => tracing::warn!(error = %e, "could not reclaim free pages"),
+        }
         Ok(Self {
             db: Mutex::new(conn),
             db_path: db_path.to_path_buf(),
@@ -92,11 +104,16 @@ impl Library {
                     found,
                     known,
                     path = %db_path.display(),
-                    "library database is newer than this build; leaving it untouched and                      running without a library"
+                    "library database is newer than this build; leaving it untouched \
+                     and running without a library"
                 );
             }
             Err(e) => {
-                tracing::error!(error = %e, path = %db_path.display(), "library database                      unreadable; moving it aside and starting a fresh one");
+                tracing::error!(
+                    error = %e,
+                    path = %db_path.display(),
+                    "library database unreadable; moving it aside and starting a fresh one"
+                );
                 let aside = db_path.with_extension("db.broken");
                 let _ = std::fs::remove_file(&aside);
                 if std::fs::rename(db_path, &aside).is_ok() {
@@ -135,6 +152,18 @@ impl Library {
 
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    /// Fold the write-ahead log back in and truncate it.
+    ///
+    /// Called on exit. A scan does this for itself when it finishes; this is
+    /// for the log left by anything else that wrote — adding a folder, removing
+    /// one — which would otherwise sit on disk until the next scan commits.
+    pub fn checkpoint(&self) {
+        let conn = self.db.lock();
+        if let Err(e) = db::checkpoint_truncate(&conn) {
+            tracing::warn!(error = %e, "wal checkpoint on exit failed");
+        }
     }
 
     /// Where the database file lives, for the one caller that needs to open a
@@ -244,22 +273,41 @@ const AUDIO_EXTENSIONS: [&str; 10] =
 /// unbounded allocation driven by whatever is on disk.
 const MAX_ENTRIES: usize = 10_000;
 
+/// The same bound for subdirectories, counted separately.
+///
+/// Sharing one budget would let a directory of ten thousand empty folders hide
+/// every track beside them.
+const MAX_DIRS: usize = 10_000;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FolderEntry {
     /// Absolute path, used as the load target and as a stable list key.
     pub path: String,
-    /// File name without its extension — the phase 1 stand-in for a title.
+    /// File name without its extension — the stand-in for a title until the
+    /// library has a row for this file.
     pub name: String,
     /// Lowercased extension, for the format hint in the list.
     pub extension: String,
     pub size_bytes: u64,
 }
 
+/// A subdirectory, for descending into.
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderDir {
+    pub path: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FolderListing {
     pub path: String,
+    /// The directory above this one, or null at a drive root — what the view's
+    /// breadcrumb walks back up.
+    pub parent: Option<String>,
+    pub dirs: Vec<FolderDir>,
     pub entries: Vec<FolderEntry>,
-    /// True when the directory held more than [`MAX_ENTRIES`] playable files.
+    /// True when the directory held more than [`MAX_ENTRIES`] playable files
+    /// or more than [`MAX_DIRS`] subdirectories.
     pub truncated: bool,
 }
 
@@ -283,11 +331,17 @@ pub(crate) fn is_audio(path: &Path) -> bool {
         .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.as_str()))
 }
 
-/// List the playable files directly inside `dir`, sorted by name.
+/// List the subdirectories and playable files directly inside `dir`.
 ///
-/// Not recursive: one directory, one listing. Unreadable entries are skipped
-/// rather than failing the whole call, because a single permission-denied file
-/// should not hide the rest of an album.
+/// Not recursive: one directory, one listing. The subdirectories are what lets
+/// the Folders view be walked rather than typed into — descending is one more
+/// call to this function.
+///
+/// Unreadable entries are skipped rather than failing the whole call, because a
+/// single permission-denied file should not hide the rest of an album.
+///
+/// This reads the disk and nothing else. Tags and artwork come from the library
+/// ([`db::folder_tracks`]), keyed by the paths returned here.
 pub fn list_folder(dir: &Path) -> Result<FolderListing, LibraryError> {
     if !dir.is_dir() {
         return Err(LibraryError::NotADirectory(dir.display().to_string()));
@@ -297,21 +351,44 @@ pub fn list_folder(dir: &Path) -> Result<FolderListing, LibraryError> {
         .map_err(|source| LibraryError::Read { path: dir.display().to_string(), source })?;
 
     let mut entries: Vec<FolderEntry> = Vec::new();
+    let mut dirs: Vec<FolderDir> = Vec::new();
     let mut truncated = false;
 
     for entry in read.flatten() {
+        // Both budgets spent: nothing further can be added, so stop walking
+        // rather than spinning over the rest of a huge directory.
+        if entries.len() >= MAX_ENTRIES && dirs.len() >= MAX_DIRS {
+            truncated = true;
+            break;
+        }
+
         let path: PathBuf = entry.path();
-        if !is_audio(&path) {
+        // `file_type` avoids following a symlink, in either arm: a link back up
+        // the tree would otherwise offer a loop to descend into.
+        let Ok(file_type) = entry.file_type() else { continue };
+
+        if file_type.is_dir() {
+            if dirs.len() >= MAX_DIRS {
+                truncated = true;
+                continue;
+            }
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+            // A directory whose name is not valid Unicode has nothing to show
+            // in a list, and its path is already lossy.
+            if name.is_empty() {
+                continue;
+            }
+            dirs.push(FolderDir { path: path.display().to_string(), name });
             continue;
         }
-        // `file_type` avoids following a symlink to a directory.
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+
+        if !file_type.is_file() || !is_audio(&path) {
             continue;
         }
 
         if entries.len() >= MAX_ENTRIES {
             truncated = true;
-            break;
+            continue;
         }
 
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
@@ -329,8 +406,15 @@ pub fn list_folder(dir: &Path) -> Result<FolderListing, LibraryError> {
     // Case-insensitive, so "Zebra" and "apple" sort the way a listener expects
     // rather than the way ASCII does.
     entries.sort_by_key(|e| e.name.to_lowercase());
+    dirs.sort_by_key(|d| d.name.to_lowercase());
 
-    Ok(FolderListing { path: dir.display().to_string(), entries, truncated })
+    Ok(FolderListing {
+        path: dir.display().to_string(),
+        parent: dir.parent().map(|p| p.display().to_string()),
+        dirs,
+        entries,
+        truncated,
+    })
 }
 
 #[cfg(test)]
@@ -391,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn subdirectories_are_not_descended_into() {
+    fn subdirectories_are_offered_but_not_descended_into() {
         let dir = tempfile::tempdir().expect("temp dir");
         touch(dir.path(), "top.mp3");
         let nested = dir.path().join("album");
@@ -401,14 +485,44 @@ mod tests {
         let listing = list_folder(dir.path()).expect("listing");
         assert_eq!(listing.entries.len(), 1, "listing must not recurse");
         assert_eq!(listing.entries[0].name, "top");
+
+        // The subdirectory is named so the view can descend, which is one more
+        // call to this function rather than a deeper walk inside it.
+        let dirs: Vec<_> = listing.dirs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(dirs, ["album"]);
+        assert_eq!(listing.dirs[0].path, nested.display().to_string());
     }
 
     #[test]
-    fn a_directory_named_like_a_track_is_not_listed() {
+    fn a_directory_named_like_a_track_is_a_directory_not_a_track() {
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::create_dir(dir.path().join("trap.mp3")).expect("creating the directory");
 
-        assert!(list_folder(dir.path()).expect("listing").entries.is_empty());
+        let listing = list_folder(dir.path()).expect("listing");
+        assert!(listing.entries.is_empty(), "it is not playable");
+        assert_eq!(listing.dirs.len(), 1, "but it is somewhere to go");
+    }
+
+    #[test]
+    fn subdirectories_sort_case_insensitively_like_the_files_do() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["zeta", "Alpha", "mu"] {
+            std::fs::create_dir(dir.path().join(name)).expect("creating the subdirectory");
+        }
+
+        let listing = list_folder(dir.path()).expect("listing");
+        let dirs: Vec<_> = listing.dirs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(dirs, ["Alpha", "mu", "zeta"]);
+    }
+
+    #[test]
+    fn the_parent_is_reported_so_the_breadcrumb_can_walk_back_up() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let nested = dir.path().join("album");
+        std::fs::create_dir(&nested).expect("creating the subdirectory");
+
+        let listing = list_folder(&nested).expect("listing");
+        assert_eq!(listing.parent.as_deref(), Some(dir.path().display().to_string()).as_deref());
     }
 
     #[test]

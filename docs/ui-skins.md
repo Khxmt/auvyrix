@@ -1,6 +1,6 @@
 # Auvyrix skins
 
-The interface has four independent appearance axes. Separating them is what keeps the
+The interface has six independent appearance axes. Separating them is what keeps the
 stylesheet small: three skins times two themes is six looks from two short files each, not six
 hand-written variants.
 
@@ -10,16 +10,43 @@ hand-written variants.
 | Skin | `data-skin` | `aurora`, `deck`, `mono` | form and motion: radii, elevation, control geometry, easing, durations |
 | Density | `data-density` | `comfortable`, `compact` | scale: row heights, control sizes, gaps |
 | Motion | `data-motion` | `full`, `reduced` | duration override |
+| Gradient | `data-gradient` | `off`, `soft`, `vivid` | `--accent-gradient`, `--surface-gradient` |
+| Transparency | `data-transparency` | `off`, `subtle`, `strong` | `--bg-window` |
 
-All four are set on `<html>` by `settings.apply()` in `src/lib/stores/settings.svelte.ts`.
+All six are set on `<html>` by `settings.apply()` in `src/lib/stores/settings.svelte.ts`.
 `system` is a theme *preference*, not a value: it resolves to `dark` or `light` before it
 reaches the DOM.
+
+A seventh choice, the **accent**, is not an axis: it is a continuous value, so no attribute can
+carry it and no stylesheet can match it. `apply()` writes it as an inline custom property on
+`<html>` — `--accent`, a lightened `--accent-alt`, and an `--on-accent` computed for contrast —
+and the rest of the family is mixed from `--accent` in `tokens.css`, so one override propagates.
+Inline on `<html>` also outranks `[data-theme="light"]`, which is the intent: a colour someone
+picked should not change when they flip the theme.
+
+This is the codebase's only runtime token write, and `src/lib/tokens.ts` argues against reaching
+for one. That argument holds for tokens the app defines. It does not cover a value only the user
+can supply.
+
+### Transparency is two halves
+
+`data-transparency` clears `--bg-window`, which the title bar, the nav rail and the shell paint.
+It does not create the backdrop behind it: that is Mica or Acrylic, applied from Rust in
+`src-tauri/src/os/effects.rs`, because no stylesheet can ask Windows for it. Content surfaces stay
+opaque — the Windows 11 pattern, and here also what keeps the feature correct. The reasoning is in
+`transparency.css`; the short version is that `body`, `.shell` and `main` all paint a background
+and three translucent layers compound to almost nothing.
 
 ## A skin may not change colour
 
 This is the rule that makes the axes independent. A skin that redefined `--accent` or
 `--bg-surface` would have to be written twice, once per theme, and every future theme would
 have to be written three times.
+
+The accent setting is not a counter-example. A *skin* may not change colour; the *user* may. The
+override lands as an inline property on `<html>`, outside the skin sheets entirely, and every
+skin keeps composing its surfaces from whatever `--accent` then is — which is exactly why
+`color-mix` from a token, and never a literal, is the rule below.
 
 Where a skin needs a different control surface it composes one from theme tokens:
 
@@ -49,6 +76,12 @@ is a bug, not a feature — it will look right in dark mode and wrong in light.
 | Artwork | `--art-size-bar` `--art-radius` `--art-tile-min` |
 | Slider | `--slider-h` `--slider-thumb` |
 | Composed | `--skin-ctl-bg` `--skin-ctl-bg-active` |
+
+Two tokens sit outside the contract because they belong to other axes, and a skin overriding
+either would fight them: `--surface-gradient` (gradient axis, `gradient.css`) and `--bg-window`
+(transparency axis, `transparency.css`). `--bg-window` is the window backing, deliberately
+separate from `--bg-base`, which is also an *inset* surface — segmented controls, folder rows,
+the player — and a transparent segmented control would be a hole in a settings row.
 
 Adding a token to the contract is a deliberate change: declare it in `:root` in `tokens.css`
 with a sensible default, add the row above, and only then override it in a skin.
@@ -133,6 +166,11 @@ So the collapse lives in `reduced-motion.css`, imported **last** in `global.css`
 file handles `[data-motion="reduced"]`, which is the user forcing reduced motion from Settings
 regardless of the OS setting.
 
+`gradient.css` and `transparency.css` are imported after the skins and before
+`reduced-motion.css`. Neither declares a `--t-*` token, so neither can reintroduce the bug — but
+keep them on that side of the line anyway, so the rule stays "nothing after reduced-motion"
+rather than "nothing after it unless you checked".
+
 If you add a stylesheet after `reduced-motion.css` that sets a `--t-*` token, you have
 reintroduced the bug.
 
@@ -142,10 +180,11 @@ reintroduced the bug.
    only contract tokens, plus a `[data-skin="<name>"][data-density="compact"]` block with the
    compact sizes.
 2. Import it in `global.css`, before `reduced-motion.css` — which must stay last.
-3. Add the id to `SkinId` in `src/lib/stores/settings.svelte.ts`.
+3. Add the id to `SkinId` in `src/lib/ipc.ts` (the store re-exports it).
 4. Add the id to the `SkinId` enum in `src-tauri/src/settings.rs` — an unknown skin from the
    settings file must not reach the DOM.
-5. Add an entry to the picker list in `src/lib/views/SettingsView.svelte`.
+5. Add an entry to the picker list in `src/lib/views/settings/LookAndFeelPage.svelte`, and to
+   `SKIN_NAMES` in `src/lib/views/SettingsView.svelte` so the root summary names it.
 
 No component changes. A skin that needs a component change is not a skin; it is a layout, and
 it needs its own discussion.

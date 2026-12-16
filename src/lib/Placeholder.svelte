@@ -7,7 +7,10 @@
    *  Settings is absent because it is a real screen now; the type excludes it so
    *  that promoting another view means deleting its entry here and getting a
    *  compile error until the route exists. */
-  type PendingView = Exclude<ViewId, 'settings' | 'folders' | 'albums' | 'artists' | 'genres'>;
+  type PendingView = Exclude<
+    ViewId,
+    'settings' | 'songs' | 'folders' | 'albums' | 'artists' | 'genres'
+  >;
 
   const views: Record<PendingView, { title: string; icon: IconName; blurb: string; phase: number }> = {
     playlists: { title: 'Playlists', icon: 'playlist', blurb: 'Saved and imported playlists.', phase: 6 },
@@ -22,6 +25,7 @@
   function isPending(view: ViewId): view is PendingView {
     return (
       view !== 'settings' &&
+      view !== 'songs' &&
       view !== 'folders' &&
       view !== 'albums' &&
       view !== 'artists' &&

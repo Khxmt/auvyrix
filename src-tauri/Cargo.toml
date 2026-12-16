@@ -93,6 +93,9 @@ strip = true
 [profile.dev]
 # Debug builds must still decode audio in real time, or playback stutters while developing.
 opt-level = 1
+# Incremental stays on. If an interrupted build corrupts it, the link fails with
+# `LNK2019 anon.…llvm.…` (rust-lang/rust#86049) — recover with
+# `cargo clean -p auvyrix`; see CONTRIBUTING.md.
 
 [profile.dev.package."*"]
 opt-level = 3

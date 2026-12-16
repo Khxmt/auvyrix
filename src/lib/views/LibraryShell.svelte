@@ -1,7 +1,7 @@
 <script lang="ts">
-  /** Frame shared by the three library browse screens.
+  /** Frame shared by the four library browse screens.
    *
-   *  Each of Albums, Artists and Genres is a heading, a search box and a list;
+   *  Each of Albums, Artists, Genres and Songs is a heading, a search box and a list;
    *  only the list differs. The states around it — an unscanned library, a
    *  scan in progress, a failed query, a search that replaces the browse —
    *  are identical, and are handled once here so the three views cannot drift
@@ -13,21 +13,46 @@
 
   import type { Snippet } from 'svelte';
   import Icon from '../icons/Icon.svelte';
+  import ScanStatus from '../ScanStatus.svelte';
   import TrackList from '../TrackList.svelte';
   import LibraryDetail from './LibraryDetail.svelte';
-  import { library } from '../stores/library.svelte';
+  import { library, type BrowseList } from '../stores/library.svelte';
   import { ui } from '../stores/ui.svelte';
 
   interface Props {
     title: string;
+    /** Which store list this screen shows, so loading and errors are read per
+     *  list rather than from one flag shared by all of them. */
+    list: BrowseList;
     /** Rows in the browse list, for the count line. */
     count: number;
     /** Plural noun for the count line — "albums", "artists", "genres". */
     noun: string;
+    /** Optional controls beside the search box, such as a sort picker. */
+    controls?: Snippet;
     browse: Snippet;
   }
 
-  let { title, count, noun, browse }: Props = $props();
+  let { title, list, count, noun, controls, browse }: Props = $props();
+
+  const loading = $derived(library.isLoading(list));
+  const error = $derived(library.errorOf(list));
+
+  /** What a track has to carry to appear on this screen at all.
+   *
+   *  A library with tracks can still have nothing here: no file has to carry a
+   *  genre, and plenty do not. That is not an empty library and not a failure,
+   *  and showing an empty grid under "0 genres" leaves the user to work out
+   *  which of the three it is. */
+  const dimension = $derived(
+    list === 'genres'
+      ? 'a genre tag'
+      : list === 'artists'
+        ? 'an artist tag'
+        : list === 'albums'
+          ? 'an album tag'
+          : null
+  );
 
   const query = $derived(ui.query.trim());
 
@@ -48,18 +73,16 @@
     library.search(ui.query);
   });
 
-  /** One line under the heading: what the view holds, or what the library is
-   *  doing instead of holding it. */
+  /** One line under the heading: what the view holds. A running scan gets
+   * its own line below (`ScanStatus`) rather than replacing this one, so a
+   * search made during a scan still reads as a search. */
   const summary = $derived.by(() => {
-    if (library.scanning) {
-      const progress = library.scan;
-      const total = progress?.files_total ?? 0;
-      const seen = Math.min(progress?.files_seen ?? 0, total);
-      return total > 0 ? `Scanning — ${seen} of ${total} files` : 'Scanning…';
-    }
     if (query) {
       const hits = library.hits.length;
-      return `${hits} ${hits === 1 ? 'result' : 'results'} for “${query}”`;
+      const count = `${hits} ${hits === 1 ? 'result' : 'results'}`;
+      // "2000 results" with nothing else said reads as "all of them".
+      const capped = library.hitsTruncated ? ' (first ' + hits + ')' : '';
+      return `${count}${capped} for “${query}”`;
     }
     return `${count} ${count === 1 ? noun.replace(/s$/, '') : noun}`;
   });
@@ -73,6 +96,8 @@
       <h1>{title}</h1>
       <p>{summary}</p>
     </header>
+
+    <ScanStatus />
 
     <div class="search">
       <Icon name="search" size={15} />
@@ -91,8 +116,12 @@
       {/if}
     </div>
 
-    {#if library.error}
-      <p class="error" role="alert">{library.error}</p>
+    {#if controls}
+      <div class="controls">{@render controls()}</div>
+    {/if}
+
+    {#if error}
+      <p class="error" role="alert">{error}</p>
     {/if}
 
     {#if query}
@@ -117,10 +146,15 @@
           Add a music folder in Settings
         </button>
       </div>
-    {:else if count === 0 && library.loading}
+    {:else if count === 0 && loading}
       <div class="empty">
         <Icon name="waveform" size={36} weight={1.4} />
         <p>Loading…</p>
+      </div>
+    {:else if count === 0 && dimension !== null}
+      <div class="empty">
+        <Icon name="genre" size={36} weight={1.4} />
+        <p>Nothing here — no indexed file carries {dimension}.</p>
       </div>
     {:else}
       {@render browse()}
@@ -159,6 +193,13 @@
 
   .head {
     flex: none;
+  }
+
+  .controls {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   h1 {

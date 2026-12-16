@@ -8,8 +8,9 @@ Tauri 2 + Svelte 5 project, design token system, app shell (custom titlebar, nav
 now-playing bar), original icon set with a reproducible generator, GPL-3.0 licensing, CI.
 
 Settings persistence in Rust (`settings.rs`, atomic writes, defaults on a corrupt file) and the
-settings screen with a working Appearance section: three skins, theme, density, and a motion
-preference. See [ui-skins.md](ui-skins.md) and [settings.md](settings.md).
+settings screen whose root lists each category and drills into it, with a working Look and Feel
+page: three skins, theme, accent, gradients, density, motion, window transparency, and the
+player's album-art backdrop. See [ui-skins.md](ui-skins.md) and [settings.md](settings.md).
 
 ## Phase 1 — Engine core ✅
 
@@ -91,14 +92,14 @@ to a path.
 ## Phase 4 — Player and library UI
 
 - Player screen: blurred art backdrop, drag-to-change-track art pager, seek, transport
-- Library views: albums, artists, genres, folders
+- Library views: albums, artists, genres, songs, folders
 - Virtualized lists with alphabet fast-scroller
 - Shared-element transition from list row into the player
 
 *Done when:* a 50k-track library scrolls at 60 fps.
 
 **Half met, and the half that is met was measured rather than asserted.** Every bullet exists
-and the gates are green — `npm run check` is clean and the Rust suite passes 152 tests. The
+and the gates are green — `npm run check` is clean and the Rust suite passes 174 tests. The
 "done when" is a frame-rate claim, and the frame rate is still **not** measured: that needs a
 window, and no frame graph has been watched. The phase stays unticked until one is.
 
@@ -169,25 +170,192 @@ What is built:
 
 - **Albums, Artists and Genres**, each virtualized: a window of rows plus overscan, a spacer
   carrying the full height so the scrollbar is honest, and the window moved with `transform`
-  rather than `top`. Folders stays the unindexed directory browse it was in phase 1.
+  rather than `top`. Loading and error state is per list (`isLoading(list)` / `errorOf(list)`):
+  one shared boolean let whichever of three concurrent reloads finished first clear the flag
+  while the others were still in flight, which presented as a screen stuck on an empty grid.
+  A `generation` counter lets a view reset its virtual scroll when the lists are replaced
+  wholesale, instead of sitting blank past the end of a shorter list.
+- **Songs**, every track in one list — the only browse screen that is not an aggregate, and
+  therefore the only one as long as the library itself. It streams 2,000-row pages
+  (`library_tracks`, five index-served orders in `db::TrackSort`) so it is scrollable before
+  the library has finished arriving, caps at 100,000 rows *and says so on screen*, and offers
+  the alphabet strip only under the two alphabetical sorts. A shared `ScanStatus` note (the
+  same sentence in LibraryShell, Folders and Settings) replaces three hand-formatted copies
+  of the scan counters.
+- **Folders**, which is now a library view rather than the phase 1 directory browse. See
+  below.
 - **The alphabet fast-scroller**, built from the browse list's own order — SQLite returns it
   sorted `COLLATE NOCASE`, so the stops are one pass over the keys. Only letters that have rows
   are offered; a strip that lets you press `Q` on a library with no Q is a strip that lies.
   Anything not starting with an ASCII letter files under `#`, which is a simplification rather
   than a claim: an A–Z strip cannot index Cyrillic or CJK.
 - **The player screen**: a blurred backdrop (the same 320px thumbnail, scaled up — a static
-  filter on a small image, never an animated one), a three-cover pager dragged with pointer
-  capture and rubber-banding at the ends, seek, and transport.
+  filter on a small image, never an animated one), a cover pager dragged with pointer
+  capture and rubber-banding at the ends, seek, and transport. Covers slide at one constant
+  size — no grow/shrink — and the badges row reserves a fixed height, so neither the covers
+  nor the pager between them resize when a track change empties and refills the badges
+  (measured in the running app: cover scale previously animated 0.88 → 1.0 on every Next,
+  and the stage stepped ±24 px mid-transition as the badges row collapsed). The pager's covers are keyed by
+  track identity and positioned by distance from the current index, so the incoming cover is
+  the same element before and after a commit — no image swap, no scale snap at the end of a
+  slide. Hero and flanking covers are served by a 720px rendition (`<key>_720.jpg`) rather
+  than the 320px browse thumbnail, which upscaled to a 420px hero — further on any display
+  scaled past 100% — and read as blur; the backdrop stays on the 320px thumb, where the blur
+  is the point. The shared-element FLIPs pin `transform-origin: 0 0` in their animation
+  keyframes (the math always assumed it; nothing ever set it), and a screen opening under a
+  FLIP drops its entrance translate so the measured destination stops moving mid-flight.
+  Hiding the player fades and drops it out over `--t-med` — the entrance lift reversed —
+  instead of unmounting in the same tick; the shell keeps the view mounted for the exit
+  (reopening mid-fade reverses cleanly), and reduced motion collapses the wait to 1ms.
+  Neighbours rest at 70% opacity: at 45% they read as haze over the blurred backdrop
+  rather than as covers.
 - **The shared-element transition**, as a chain rather than one jump: an album tile grows into
   the detail screen's cover, and that cover grows into the player's hero. Both are FLIPs on
   `transform` alone, with the duration read from `--t-slow` at run time so the reduced-motion
   collapse applies to them too.
 
+### Folders, and what fixing it found
+
+Folders was the last screen reading the disk instead of the library, and it showed: a real
+folder of 294 files listed 294 file names, no artist, no album and no cover, while every one
+of those files carried all four. It is now built from both sources, each answering only what
+it can. The directory listing says which files are *there* — including ones the scanner has
+not reached — and the library says what each one *is*. A file never disappears for being
+unindexed, and never shows a file name where a real title exists. The screen also walks now:
+subdirectories are listed, the breadcrumb goes back up, and a folder outside every configured
+root says so and offers to index itself rather than silently showing names.
+
+Pointing the pipeline at that folder is also what found three tag-reading bugs, none of which
+any synthetic fixture would have produced. They are measured, not asserted — `AUVYRIX_SCAN_DIR`
+runs the whole pipeline over a real directory and prints its coverage:
+
+```sh
+AUVYRIX_SCAN_DIR="C:\Users\you\Music" cargo test \
+  --manifest-path src-tauri/Cargo.toml --lib \
+  a_real_directory_of_music -- --ignored --nocapture
+```
+
+| Field | Before | After |
+|---|---|---|
+| title | 100% | 100% |
+| artist | 99.3% | **100%** |
+| album | 98.3% | 99.0% |
+| year | 60.2% | **96.9%** |
+| artwork | 99.3% | **100%** |
+| duration | 99.3% | **100%** |
+
+- **Only the primary tag was read**, and 115 of 294 files kept their release year in an ID3v1
+  trailer and nowhere else — the tagger wrote a date frame ID3v2.3 does not define, or lofty's
+  v2.3 date handling dropped it on the way through. Fields now fall back tag by tag, each field
+  independently: an ID3v2 title beside an ID3v1 year yields both, where picking one tag meant
+  choosing which half of the metadata to lose. 96.9% is the ceiling here, not a shortfall —
+  the remaining nine files carry no date tag at all.
+- **Two MP3s read as completely untagged** because lofty sniffed them as AAC. Both carry a
+  long ID3 tag followed by junk whose first sync-looking bytes are `FF F9`: a valid ADTS sync
+  and an invalid MPEG layer. The parse then failed on the sample-rate index and the files came
+  back with no tags, no artwork and no duration — on screen, indistinguishable from an untagged
+  file. The sniff still goes first, but when it fails and the extension names a different
+  container, the extension gets its turn.
+- **A failed tag read was silent.** It is logged now. "Untagged" and "unparsed" look identical
+  in the UI and are completely different problems, and the second one is a bug in here.
+
+Three smaller corrections went with them: track and disc *totals* are read, so a row can say
+`2/15`; values a file stored more than once — including ID3v2.4's NUL-separated form, which
+used to arrive welded into one name belonging to nobody — are joined rather than truncated to
+the first; and an ALAC file in an MP4 container is no longer labelled `aac`, which had a
+lossless rip reading as lossy while the decoder reported `alac` for the same file.
+
+Schema v3 carries the folder and path indexes these need, in the collation the queries use —
+the same lesson v2 learned, applied to `WHERE folder = ? COLLATE NOCASE`. `track_by_path` now
+matches case-insensitively too: Windows paths are case-insensitive, and the two sides of that
+lookup are spelled by different people — the scanner stores what its walk produced, the
+Folders view asks with what the user typed. A binary match dropped the artwork of every file
+whose spelling disagreed, which looked exactly like a file with no cover. The `UNIQUE(path)`
+constraint stays binary, since changing it needs a table rebuild; what actually created
+duplicate rows was adding one folder twice under two spellings, and `library_add_folder` now
+refuses a root that only differs in case or nests inside another.
+
+The Folders screen then produced one more bug of a different kind, found only by running the
+app: its `.list` was a block container, so the `VirtualList` viewport — which sizes itself with
+`flex: 1; min-height: 0` — grew to its spacer's full height. On the 294-file folder that is
+roughly 15,000 px: `clientHeight` reported the whole list, so every row rendered with its
+artwork at once and the page scrolled the header away. Nothing was wrong that a type system
+could see. Fixed with a flex column on `.list`, plus a dev-only warning in `VirtualList` and
+`VirtualGrid` when a viewport exceeds 200 rows, so the next occurrence is loud instead of
+silent.
+
+### Songs, and schema v4 — the fixes that could not reach the library
+
+The coverage table above is a *pipeline* measurement: a fresh in-memory database, so every
+file is read. The already-indexed library told a different story — year coverage stuck at
+60.2% and `track_total` NULL on all 294 rows, exactly the table's *before* numbers. The cause
+is the change check: `changed_paths` skips any file whose size and mtime match the database,
+which is correct for files nobody edited and wrong for files the *reader* now reads better.
+The three tag fixes above changed nothing for any library indexed before them.
+
+Schema **v4** closes that hole: a `tag_rev` column (pre-v4 rows default to 0),
+`tags::TAG_REV = 1`, and the change check now also re-reads a row whose stamp is behind the
+reader. One scan re-reads everything and then goes quiet. The same migration adds the three
+indexes the Songs screen sorts by (`title`, `added_at`, `duration`, each with a trailing `id`
+so every order is total). Bumping `TAG_REV` when `tags.rs` changes is now a stated rule in
+`CONTRIBUTING.md`, because the next reader fix will otherwise ship the same way this one did.
+
+Re-measured after v4, rather than carried forward: the pipeline test re-run on the same
+294-file folder reproduces the table exactly (100% title/artist/artwork/duration, 99.0% album,
+96.9% year, plus `track_total` on 25.2% and 181 distinct covers). The real library — 922 tracks
+across the four configured folders — after one post-v4 rescan: every row stamped
+`tag_rev >= 1`, year on 904 tracks (98.0% of that wider set), track totals on 149, artwork and
+duration on all 922. Disk housekeeping went with it: `checkpoint_truncate` at scan end and app
+exit, `reclaim_if_bloated` (VACUUM past a freelist threshold) at open, and an orphan-thumbnail
+sweep. The database that measured 49 MB with a 48 MB WAL behind 294 real tracks now sits at
+2.41 MB with an empty WAL — the seeded-bench bloat that prompted the work is gone, and the
+clear-seeded path runs the same reclaim so a bench run cannot leave it behind again.
+
+`TAG_REV` is now 2, for the rendition backfill rather than a reader change: the bump re-reads
+every file once so each cover gains its 720px rendition beside the 320px thumb (tag output is
+unchanged; see `library/artwork.rs`).
+
 Deliberately carried, and not done here: the track rows play in place rather than navigating, so
-the transition runs from a cover rather than from a row; a real queue with shuffle and repeat is
-still phase 6, and the list on screen is still the list that plays; and nothing on these screens
+the transition runs from a cover rather than from a row; the explicit, user-edited queue is
+still phase 6, and the list on screen is still the list that plays; nothing on these screens
 infers `bitPerfect` — the player's badge is written from the engine's event and from nothing
-else.
+else; a multi-artist tag is joined for display rather than split into separate Artists rows,
+which would change what an artist *is* and belongs with its own schema and screens; and a genre
+of `Genre: ` stays a genre, because deciding a tag is nonsense is guessing, and this library
+does not guess.
+
+### Shuffle and repeat, brought forward
+
+These were held back from phase 4 on the grounds that they belong to the real queue. That was
+the wrong call for a player people actually listen to, so they are in now — against the
+stand-in list in `src/lib/stores/playlist.svelte.ts`, not against a queue that does not exist
+yet. Each control is a menu rather than a cycle, because "this song" and "this category" are
+different enough that pressing a button twice to find out which one you are in is not an
+interface:
+
+- **Repeat** — off, this song, or this category (the list that is playing).
+- **Shuffle** — off, songs (randomise the list that is playing), or category (a random run
+  drawn from the whole library, `library_random_tracks`).
+
+Three things about it are limitations rather than choices, and are stated here instead of
+being discovered:
+
+- **Repeat-one has a gap at the loop point.** `engine.rs`'s `set_next` refuses to arm the file
+  already playing as the gapless next — looping one file needs the open decoder rewound, not a
+  second decoder opened — so the track ends, stops, and is reloaded. Repeat-*category* has no
+  gap, because the track it wraps to is a different file and the hint arms normally. A
+  seamless single-track loop is an engine change, and it is phase 6's to make.
+- **The modes are session state.** They reset on restart. Persisting them needs a `settings.rs`
+  field and a settings-schema bump, which is its own change rather than a rider on this one.
+- **A library shuffle has no order to go back to.** Shuffling the list on screen can be undone,
+  because the order it arrived in is kept. A library-wide run arrives already shuffled by
+  SQLite, so turning shuffle off afterwards means "do not shuffle the next list", not "put
+  this one back".
+
+Shuffle keeps the playing track exactly where it is and permutes the rest around it, so
+turning it on does not interrupt what you are listening to, and clicking a row with shuffle
+already on plays *that* row — a shuffle that answers a click with a different track reads as a
+bug in the shuffle.
 
 ## Phase 5 — DSP
 
@@ -202,7 +370,8 @@ else.
 
 ## Phase 6 — Queue, playlists, OS integration
 
-- Play queue, shuffle, repeat modes
+- Play queue — explicit and user-edited, replacing the phase-4 stand-in list; the shuffle and
+  repeat modes built above move onto it, and gain a seamless single-track loop
 - m3u / pls import and export
 - SMTC now-playing (Windows media overlay)
 - Global media keys, tray icon, single instance, file associations

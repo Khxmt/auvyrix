@@ -76,6 +76,17 @@
     firstVisible = index;
   }
 
+  /** See the same guard in `VirtualList`. */
+  $effect(() => {
+    if (!import.meta.env.DEV) return;
+    if (viewportH > rowHeight * 200) {
+      console.warn(
+        `VirtualGrid "${label ?? 'unlabelled'}" has a ${Math.round(viewportH)}px viewport: ` +
+          'its parent is not a flex column, so virtualization is doing nothing.'
+      );
+    }
+  });
+
   export function reset() {
     scrollToIndex(0);
   }

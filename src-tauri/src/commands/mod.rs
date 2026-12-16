@@ -12,6 +12,7 @@ use crate::audio::output::{self as output, DeviceInfo};
 use crate::library::db::{Album, LibraryStats, NamedGroup, Track};
 use crate::library::scanner::ScanProgress;
 use crate::library::{self, artwork, db, FolderListing, Library};
+use crate::os::effects::{self, WindowEffectStatus};
 use crate::settings::{self, AudioSettings, Settings, UiSettings};
 
 /// Rows one library *track* query may return. The UI pages; nothing needs 50k
@@ -55,13 +56,25 @@ pub fn get_settings(state: tauri::State<'_, Mutex<Settings>>) -> Settings {
     state.lock().clone()
 }
 
-/// Replace the appearance settings and write them to disk.
+/// Replace the appearance settings, write them to disk, and apply the two axes
+/// that are not the webview's to apply.
+///
+/// Transparency and the native window theme live outside the document: no
+/// stylesheet can ask Windows for Mica. Returning the resulting
+/// [`WindowEffectStatus`] from the write that caused it means the screen reports
+/// what the compositor actually granted, from one round trip. A separate status
+/// command would be two calls that can disagree.
 #[tauri::command]
 pub fn set_ui_settings(
     ui: UiSettings,
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, Mutex<Settings>>,
-) -> Result<(), String> {
+    effect: tauri::State<'_, Mutex<WindowEffectStatus>>,
+) -> Result<WindowEffectStatus, String> {
+    let ui = ui.sanitized();
+    let (transparency, theme) = (ui.transparency, ui.theme);
+
     // Take a copy under the lock and release it before touching the filesystem.
     // Holding a lock across a write would block every other settings read for
     // the duration of the I/O.
@@ -71,7 +84,24 @@ pub fn set_ui_settings(
         settings.clone()
     };
 
-    settings::save(&app, &snapshot).map_err(|e| e.to_string())
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())?;
+
+    let status = effects::apply(&window, transparency, theme);
+    *effect.lock() = status;
+    Ok(status)
+}
+
+/// What the compositor currently has in effect, as last applied.
+///
+/// Read-only: the effect is applied by startup and by `set_ui_settings`, and
+/// both write into this cell, so the two cannot disagree. A command that
+/// re-applied the effect in order to report it would make opening Settings a
+/// side effect.
+#[tauri::command]
+pub fn window_effect_status(
+    effect: tauri::State<'_, Mutex<WindowEffectStatus>>,
+) -> WindowEffectStatus {
+    *effect.lock()
 }
 
 /// Replace the audio output settings, persist them, and tell the engine.
@@ -251,6 +281,17 @@ pub fn library_add_folder(
         return Err(format!("'{}' is not a directory", candidate.display()));
     }
 
+    // Refuse a root the library already covers. Windows paths are
+    // case-insensitive, so `C:\Music` and `c:\music` are one folder scanned
+    // twice — and because `tracks.path` is `UNIQUE` under binary collation,
+    // the second spelling writes a *second row per file*, which then shows as
+    // every track duplicated. Nesting is the same mistake one level up: adding
+    // a folder inside a configured root indexes its files again.
+    let configured = state.lock().library.folders.clone();
+    if let Some(existing) = root_covering(&configured, &candidate) {
+        return Err(format!("'{existing}' is already in your library"));
+    }
+
     let snapshot = {
         let mut settings = state.lock();
         settings.library.folders.push(candidate.display().to_string());
@@ -328,23 +369,63 @@ pub fn library_genres(
     library.query(|conn| db::genres(conn, limit, offset)).map_err(|e| e.to_string())
 }
 
+/// Every track in the library, one page at a time.
+///
+/// The Songs screen. This one really does page — it is not an aggregate, so an
+/// offset resumes — and `sort` picks between `ORDER BY` clauses written in
+/// [`db::TrackSort`]; nothing from here reaches the SQL. An unknown sort is an
+/// error rather than a silent fall back to the default, which would show a
+/// list that looks almost right.
+#[tauri::command]
+pub fn library_tracks(
+    sort: String,
+    desc: Option<bool>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<Track>, String> {
+    let sort = db::TrackSort::parse(&sort).ok_or_else(|| format!("unknown track sort: {sort}"))?;
+    let (limit, offset) = page(limit, offset);
+    library
+        .query(|conn| db::tracks(conn, sort, desc.unwrap_or(false), limit, offset))
+        .map_err(|e| e.to_string())
+}
+
+/// A random run of tracks from the whole library — what "shuffle category"
+/// plays.
+///
+/// Takes no offset: the order is random, so there is no page two to resume.
+/// See [`db::random_tracks`].
+#[tauri::command]
+pub fn library_random_tracks(
+    limit: Option<i64>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<Track>, String> {
+    let (limit, _) = page(limit, None);
+    library.query(|conn| db::random_tracks(conn, limit)).map_err(|e| e.to_string())
+}
+
 /// Tracks of one album, in disc and track order.
 #[tauri::command]
 pub fn library_album_tracks(
     album: String,
     artist: String,
+    limit: Option<i64>,
     library: tauri::State<'_, Arc<Library>>,
 ) -> Result<Vec<Track>, String> {
-    library.query(|conn| db::album_tracks(conn, &album, &artist)).map_err(|e| e.to_string())
+    let (limit, _) = page(limit, None);
+    library.query(|conn| db::album_tracks(conn, &album, &artist, limit)).map_err(|e| e.to_string())
 }
 
 /// Albums credited to one artist, oldest first.
 #[tauri::command]
 pub fn library_artist_albums(
     artist: String,
+    limit: Option<i64>,
     library: tauri::State<'_, Arc<Library>>,
 ) -> Result<Vec<Album>, String> {
-    library.query(|conn| db::artist_albums(conn, &artist)).map_err(|e| e.to_string())
+    let (limit, _) = group_page(limit, None);
+    library.query(|conn| db::artist_albums(conn, &artist, limit)).map_err(|e| e.to_string())
 }
 
 /// Every track credited to one artist, in discography order.
@@ -383,6 +464,34 @@ pub fn library_track(
     library.query(|conn| db::track_by_path(conn, &path)).map_err(|e| e.to_string())
 }
 
+/// The library's rows for one directory, in disc and track order.
+///
+/// What the Folders view lists once a folder is indexed: real titles, artists
+/// and artwork keys, for exactly the directory on screen. A directory the
+/// scanner has never seen returns no rows, and the view falls back to the file
+/// names [`list_folder`] reports.
+#[tauri::command]
+pub fn library_folder_tracks(
+    folder: String,
+    limit: Option<i64>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<Track>, String> {
+    let (limit, _) = page(limit, None);
+    library.query(|conn| db::folder_tracks(conn, &folder, limit)).map_err(|e| e.to_string())
+}
+
+/// Whether the library holds anything from this directory.
+///
+/// The Folders view asks before deciding between showing tags and offering to
+/// index, so the offer appears only where it would actually change something.
+#[tauri::command]
+pub fn library_folder_indexed(
+    folder: String,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<bool, String> {
+    library.query(|conn| db::folder_is_indexed(conn, &folder)).map_err(|e| e.to_string())
+}
+
 /// Full-text search. An empty or punctuation-only query returns nothing rather
 /// than everything.
 #[tauri::command]
@@ -399,13 +508,18 @@ pub fn library_search(
 /// asset protocol.
 ///
 /// The key comes from the webview, so it is validated as a bare hex key before
-/// it is joined to anything — see [`artwork::thumbnail_path`].
+/// it is joined to anything — see [`artwork::thumbnail_path`]. `large` asks
+/// for the 720px rendition the player shows; it falls back to the 320px
+/// thumbnail when no large file exists yet (see
+/// [`artwork::thumbnail_path_sized`]).
 #[tauri::command]
 pub fn library_artwork_path(
     key: String,
+    large: Option<bool>,
     library: tauri::State<'_, Arc<Library>>,
 ) -> Option<String> {
-    artwork::thumbnail_path(library.cache_dir(), &key).map(|p| p.display().to_string())
+    artwork::thumbnail_path_sized(library.cache_dir(), &key, large.unwrap_or(false))
+        .map(|p| p.display().to_string())
 }
 
 // --- bench (debug builds only) --------------------------------------------
@@ -447,10 +561,30 @@ pub async fn dev_seed_library(
 }
 
 /// Remove every synthetic row, leaving real tracks untouched.
+///
+/// The clear is followed by the housekeeping a scan would have done, because
+/// 50k deleted rows leave the two biggest messes this app can make: a
+/// write-ahead log that will not auto-checkpoint until something writes again,
+/// and a freelist holding the whole seeded library's pages. On this machine
+/// that was a 49 MB database and a 48 MB log behind 294 real tracks, carried
+/// from one bench run into every session after it.
 #[cfg(debug_assertions)]
 #[tauri::command]
 pub fn dev_clear_seeded_library(library: tauri::State<'_, Arc<Library>>) -> Result<usize, String> {
-    library.query(library::bench::clear).map_err(|e| e.to_string())
+    let removed = library.query(library::bench::clear).map_err(|e| e.to_string())?;
+
+    let cache_dir = library.cache_dir().to_path_buf();
+    library
+        .query(|conn| {
+            match artwork::sweep_orphans(&cache_dir, conn) {
+                Ok(n) => tracing::info!(removed = n, "swept seeded thumbnails"),
+                Err(e) => tracing::warn!(error = %e, "thumbnail sweep failed"),
+            }
+            db::reclaim_if_bloated(conn)
+        })
+        .map_err(|e| e.to_string())?;
+
+    Ok(removed)
 }
 
 /// Clamp a requested page to something the bridge can carry.
@@ -467,6 +601,84 @@ fn configured_roots(state: &tauri::State<'_, Mutex<Settings>>) -> Vec<PathBuf> {
     roots_of(&state.lock())
 }
 
+/// A configured root that is `candidate` itself or an ancestor of it, if any.
+///
+/// Compared case-insensitively and by path component rather than by string
+/// prefix: `C:\Music2` starts with the characters of `C:\Music` but is not
+/// inside it, and a `starts_with` on the raw strings would refuse the wrong
+/// folder. Trailing separators are normalised away by `Path`'s own iteration.
+fn root_covering(roots: &[String], candidate: &Path) -> Option<String> {
+    fn components(path: &Path) -> Vec<String> {
+        path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
+    }
+
+    let target = components(candidate);
+    roots
+        .iter()
+        .find(|folder| {
+            let root = components(Path::new(folder.as_str()));
+            !root.is_empty() && root.len() <= target.len() && target[..root.len()] == root[..]
+        })
+        .cloned()
+}
+
 fn roots_of(settings: &Settings) -> Vec<PathBuf> {
     settings.library.folders.iter().map(PathBuf::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Adding a folder twice under two spellings used to scan it twice, and
+    /// because `tracks.path` is `UNIQUE` under binary collation the second
+    /// spelling wrote a second row per file — every track shown twice.
+    #[test]
+    fn a_root_already_configured_is_recognised_whatever_its_casing() {
+        let roots = vec![r"C:\Users\me\Music".to_string()];
+
+        assert_eq!(
+            root_covering(&roots, Path::new(r"c:\users\me\music")).as_deref(),
+            Some(r"C:\Users\me\Music")
+        );
+        assert_eq!(
+            root_covering(&roots, Path::new(r"C:\USERS\ME\MUSIC")).as_deref(),
+            Some(r"C:\Users\me\Music")
+        );
+    }
+
+    #[test]
+    fn a_folder_inside_a_configured_root_is_already_covered() {
+        let roots = vec![r"C:\Users\me\Music".to_string()];
+        assert_eq!(
+            root_covering(&roots, Path::new(r"C:\Users\me\Music\Summer Playlist")).as_deref(),
+            Some(r"C:\Users\me\Music")
+        );
+    }
+
+    /// The reason this compares components rather than string prefixes: these
+    /// two share every character of the shorter one and are different folders.
+    #[test]
+    fn a_sibling_whose_name_starts_with_a_configured_root_is_not_covered() {
+        let roots = vec![r"C:\Music".to_string()];
+        assert_eq!(root_covering(&roots, Path::new(r"C:\Music2")), None);
+        assert_eq!(root_covering(&roots, Path::new(r"C:\Musicians\Demos")), None);
+    }
+
+    #[test]
+    fn a_folder_above_a_configured_root_is_not_covered_by_it() {
+        // Adding the parent is legitimate: it indexes more, not the same twice.
+        let roots = vec![r"C:\Users\me\Music\Rock".to_string()];
+        assert_eq!(root_covering(&roots, Path::new(r"C:\Users\me\Music")), None);
+    }
+
+    #[test]
+    fn nothing_is_covered_when_no_folder_is_configured() {
+        assert_eq!(root_covering(&[], Path::new(r"C:\Users\me\Music")), None);
+        assert_eq!(
+            root_covering(&[String::new()], Path::new(r"C:\Users\me\Music")),
+            None,
+            "a blank entry must not match every folder on the machine"
+        );
+    }
 }

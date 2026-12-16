@@ -30,6 +30,40 @@ npm run tauri dev
 
 Requirements: Rust 1.85+, Node 20+, MSVC build tools with the Windows SDK.
 
+### Troubleshooting: `LNK2019` / `LNK1120` with `anon.…llvm.…` symbols
+
+If `npm run tauri dev` fails at link time with errors like
+`unresolved external symbol anon.<hash>.<n>.llvm.<id>` (exit code 1120),
+the source is fine — the incremental cache for `auvyrix_lib` is corrupt,
+usually because a previous build was interrupted (Ctrl-C) mid-compile
+(rust-lang/rust#86049). Cargo considers the half-written rlib fresh, so
+re-running the build alone never fixes it. Clean just this crate and
+rebuild:
+
+```sh
+cargo clean --manifest-path src-tauri/Cargo.toml -p auvyrix
+npm run tauri dev
+```
+
+`tools/clean-caches.bat` does a full clean of every cache if a targeted
+one is not enough. Avoid interrupting `cargo`/`tauri dev` while it is
+compiling; let a rebuild finish before stopping it.
+
+### Changing what the tag reader reads: bump `TAG_REV`
+
+The scanner skips any file whose size and mtime still match the database — correctly, for a
+file nobody edited. But that also means a fix to `src-tauri/src/library/tags.rs` has *no effect*
+on an already-indexed library: the rows keep whatever the old reader found (this shipped once:
+40% of a real library kept a NULL year the fixed reader could read, with the new code in place).
+
+So: if your change makes `tags.rs` extract a field it previously missed or misread, increment
+`TAG_REV` in `tags.rs` in the same commit. Rows are stamped with the revision that wrote them
+(schema v4, `tag_rev` column, default 0 for pre-v4 rows), and the scanner re-reads any row
+stamped behind the current revision on the next scan — once, then it goes quiet. No schema
+migration is needed for a pure re-read; a migration is only for when the stored shape itself
+changes. Add or update a test that asserts a behind-revision row is re-read, the same way
+`db.rs`'s v4 migration test pins the stamp.
+
 Before pushing:
 
 ```sh

@@ -25,6 +25,13 @@
     fallback?: IconName;
     /** Tile corner radius. Defaults to the skin's artwork radius. */
     radius?: string;
+    /** Ask for the 720px rendition instead of the 320px thumbnail. For
+     *  surfaces rendered several hundred CSS px across — the player's
+     *  covers — where the thumbnail upscaled reads as blur. The small
+     *  rendition still paints first when it is already known, and swaps
+     *  up when the large one lands, so opening the player never flashes
+     *  an empty box while the larger file decodes. */
+    large?: boolean;
     class?: string;
   }
 
@@ -34,6 +41,7 @@
     fill = false,
     fallback = 'album',
     radius = 'var(--art-radius)',
+    large = false,
     class: className = ''
   }: Props = $props();
 
@@ -50,7 +58,7 @@
       return;
     }
 
-    const known = knownArtworkUrl(key);
+    const known = knownArtworkUrl(key, large);
     if (known !== undefined) {
       url = known;
       return;
@@ -60,8 +68,24 @@
     // does exactly that — so a late answer for the previous key is dropped
     // rather than painted over the new one.
     let current = true;
-    url = null;
-    artworkUrl(key).then((resolvedUrl) => {
+
+    if (large) {
+      // Progressive swap: paint the small rendition now if it is known (or
+      // fetch it for the same purpose), then replace it when the large
+      // rendition resolves. The swap does not restart the img fade — the
+      // CSS animation belongs to the element, not the `src`.
+      const knownSmall = knownArtworkUrl(key, false);
+      url = knownSmall ?? null;
+      if (knownSmall === undefined) {
+        void artworkUrl(key, false).then((small) => {
+          if (current && url === null) url = small;
+        });
+      }
+    } else {
+      url = null;
+    }
+
+    artworkUrl(key, large).then((resolvedUrl) => {
       if (current) url = resolvedUrl;
     });
     return () => {

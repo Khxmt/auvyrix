@@ -77,10 +77,63 @@ pub enum MotionId {
     Reduced,
 }
 
+/// How much the interface leans on gradients. Geometry, not colour: every level
+/// composes from `--accent`, so a custom accent and a gradient level are
+/// independent choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GradientId {
+    /// The gradient the app ships with. The default.
+    #[default]
+    Soft,
+    /// Flat fills; `--accent-gradient` collapses to the accent itself.
+    Off,
+    /// A steeper ramp, carried through to surfaces.
+    Vivid,
+}
+
+/// Window transparency. A *request*: Mica needs Windows 11 and Acrylic needs
+/// 1809, so what the compositor actually granted is reported back separately
+/// — see [`crate::os::effects`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransparencyId {
+    #[default]
+    Off,
+    /// Mica where available, Acrylic otherwise.
+    Subtle,
+    /// Acrylic, falling back to a plain blur.
+    Strong,
+}
+
+/// How album art backs the full-screen player.
+///
+/// `Plain` is spelled `default` in the file and labelled "Default" in the UI:
+/// it names the plain presentation, the cover sitting on the app surface. It is
+/// deliberately *not* the serde default — the player ships with the blurred
+/// bleed, and a settings file that predates this field must not lose it.
+///
+/// The variant is `Plain` rather than `Default` because a variant named
+/// `Default` beside `#[derive(Default)]` reads as a mistake every time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtBackdropId {
+    /// The cover, blurred and scaled, bleeding into the player background.
+    #[default]
+    Blend,
+    /// No backdrop: the cover on the app surface.
+    #[serde(rename = "default")]
+    Plain,
+}
+
 /// The appearance axes, as stored. Each field decodes leniently: a value this
 /// build does not recognise becomes the default rather than failing the parse
 /// and discarding the fields the user *did* set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// `accent` is the one continuous value here, and the only one that overrides a
+/// *theme* token. A skin may never change colour (`docs/ui-skins.md`); the user
+/// may, and this is where that choice lives.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UiSettings {
     #[serde(default, deserialize_with = "lenient")]
     pub skin: SkinId,
@@ -90,6 +143,37 @@ pub struct UiSettings {
     pub density: DensityId,
     #[serde(default, deserialize_with = "lenient")]
     pub motion: MotionId,
+    #[serde(default, deserialize_with = "lenient")]
+    pub gradient: GradientId,
+    #[serde(default, deserialize_with = "lenient")]
+    pub transparency: TransparencyId,
+    #[serde(default, deserialize_with = "lenient")]
+    pub art_backdrop: ArtBackdropId,
+    /// Accent override as `#rrggbb`, lowercase, or `None` for the theme's own
+    /// accent. Validated by [`UiSettings::sanitized`].
+    #[serde(default)]
+    pub accent: Option<String>,
+}
+
+impl UiSettings {
+    /// Bring the accent into the one shape the webview may write as an inline
+    /// custom property: `#` followed by exactly six ASCII hex digits.
+    ///
+    /// Anything else becomes `None`. This is the same field-level recovery the
+    /// enums get from `lenient`, and it matters more here: the enums reach the
+    /// DOM as a `data-` attribute that simply matches no rule, while the accent
+    /// reaches it as a *value*, where a hand-edited string would land in a
+    /// `color-mix()` and silently void every rule that uses it.
+    pub fn sanitized(mut self) -> Self {
+        self.accent = self.accent.and_then(|raw| {
+            let trimmed = raw.trim();
+            let valid = trimmed.len() == 7
+                && trimmed.starts_with('#')
+                && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            valid.then(|| trimmed.to_ascii_lowercase())
+        });
+        self
+    }
 }
 
 /// Audio output settings: which endpoint, exclusive or shared, and the
@@ -283,6 +367,7 @@ pub fn load_from(path: &Path) -> Settings {
     }
 
     settings.audio = settings.audio.sanitized();
+    settings.ui = settings.ui.sanitized();
     settings
 }
 
@@ -344,6 +429,10 @@ mod tests {
                 theme: ThemeId::Light,
                 density: DensityId::Compact,
                 motion: MotionId::Reduced,
+                gradient: GradientId::Vivid,
+                transparency: TransparencyId::Subtle,
+                art_backdrop: ArtBackdropId::Plain,
+                accent: Some("#ff8800".to_string()),
             },
             library: LibrarySettings {
                 last_folder: Some("C:/Music".to_string()),
@@ -418,6 +507,78 @@ mod tests {
         let body = r#"{"version":1,"ui":{"skin":"mono"},"audio":{"device":"x"}}"#;
         let path = write(dir.path(), body);
         assert_eq!(load_from(&path).ui.skin, SkinId::Mono);
+    }
+
+    #[test]
+    fn the_new_appearance_axes_default_when_absent() {
+        // A settings file written before gradients, transparency and the art
+        // backdrop existed must keep the skin and theme it does have.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write(dir.path(), r#"{"version":1,"ui":{"skin":"deck","theme":"light"}}"#);
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.ui.skin, SkinId::Deck);
+        assert_eq!(loaded.ui.theme, ThemeId::Light);
+        assert_eq!(loaded.ui.gradient, GradientId::Soft, "soft is the shipped gradient");
+        assert_eq!(loaded.ui.transparency, TransparencyId::Off, "transparency is opt-in");
+        assert_eq!(
+            loaded.ui.art_backdrop,
+            ArtBackdropId::Blend,
+            "the player ships with the blurred bleed"
+        );
+        assert_eq!(loaded.ui.accent, None);
+    }
+
+    #[test]
+    fn an_unknown_gradient_falls_back_without_losing_its_neighbours() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let body = r#"{"version":1,"ui":{"skin":"mono","gradient":"rainbow"}}"#;
+        let path = write(dir.path(), body);
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.ui.gradient, GradientId::default());
+        assert_eq!(loaded.ui.skin, SkinId::Mono, "a sibling field should survive");
+    }
+
+    #[test]
+    fn the_art_backdrop_spells_plain_as_default() {
+        // The UI labels the plain presentation "Default"; the file agrees, so a
+        // hand-edited settings file reads the way the screen does.
+        let json = serde_json::to_string(&ArtBackdropId::Plain).expect("serialising");
+        assert_eq!(json, r#""default""#);
+        assert_eq!(
+            serde_json::from_str::<ArtBackdropId>(r#""blend""#).expect("deserialising"),
+            ArtBackdropId::Blend
+        );
+    }
+
+    #[test]
+    fn an_accent_is_accepted_only_as_six_hex_digits() {
+        let accept = |raw: &str| {
+            UiSettings { accent: Some(raw.to_string()), ..UiSettings::default() }.sanitized().accent
+        };
+
+        // Lowercased, so one spelling reaches the DOM.
+        assert_eq!(accept("#FF0000").as_deref(), Some("#ff0000"));
+        assert_eq!(accept("#2dd4bf").as_deref(), Some("#2dd4bf"));
+        assert_eq!(accept("  #2dd4bf  ").as_deref(), Some("#2dd4bf"), "trimmed");
+
+        // Everything else is dropped rather than passed through to a
+        // `color-mix()` that would void every rule using the accent.
+        for bad in ["red", "#ff", "#GGGGGG", "#2dd4bf0", "2dd4bf", "", "#12345g"] {
+            assert_eq!(accept(bad), None, "{bad:?} should not be accepted");
+        }
+    }
+
+    #[test]
+    fn a_bad_accent_in_the_file_is_dropped_on_load() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let body = r#"{"version":1,"ui":{"skin":"deck","accent":"red"}}"#;
+        let path = write(dir.path(), body);
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.ui.accent, None);
+        assert_eq!(loaded.ui.skin, SkinId::Deck, "clamping must not drop the sibling fields");
     }
 
     #[test]

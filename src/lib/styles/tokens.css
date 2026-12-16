@@ -16,7 +16,14 @@
    Keep the brand colours in sync with tools/gen_icons.py. */
 
 :root {
-  /* --- surfaces --- [theme] */
+  /* --- surfaces --- [theme]
+     `--bg-window` is the window backing: the title bar, the nav rail and the
+     shell behind them. It is separate from `--bg-base` — which is also an
+     *inset* surface, used by segmented controls, folder rows and the player —
+     because the transparency axis makes the backing transparent so Windows'
+     backdrop shows through, and a transparent segmented control would be a
+     hole in a settings row. Keep them equal per theme. */
+  --bg-window: #0a0c11;
   --bg-base: #0a0c11;
   --bg-surface: #141821;
   --bg-elevated: #1c2230;
@@ -26,12 +33,19 @@
   --bg-press: rgb(255 255 255 / 0.08);
   --bg-selected: rgb(45 212 191 / 0.12);
 
-  /* --- brand --- [theme] */
+  /* --- brand --- [theme, overridable by the user]
+     `--accent` and `--accent-alt` are the only two the accent setting writes;
+     soft and glow are mixed from `--accent` so one override propagates to
+     every surface that uses them. Same percentages as the literals they
+     replaced, so the shipped look is unchanged.
+     `--accent-gradient` and `--surface-gradient` are shaped by the gradient
+     axis — see gradient.css. */
   --accent: #2dd4bf;
   --accent-alt: #22d3ee;
-  --accent-soft: rgb(45 212 191 / 0.18);
-  --accent-glow: rgb(45 212 191 / 0.35);
+  --accent-soft: color-mix(in oklab, var(--accent) 18%, transparent);
+  --accent-glow: color-mix(in oklab, var(--accent) 35%, transparent);
   --accent-gradient: linear-gradient(135deg, var(--accent-alt), var(--accent));
+  --surface-gradient: none;
   --on-accent: #04100e;
 
   /* --- text --- [theme] */
@@ -120,6 +134,7 @@
 }
 
 [data-theme="light"] {
+  --bg-window: #f7f9fc;
   --bg-base: #f7f9fc;
   --bg-surface: #ffffff;
   --bg-elevated: #ffffff;
@@ -131,8 +146,9 @@
 
   --accent: #0d9488;
   --accent-alt: #0891b2;
-  --accent-soft: rgb(13 148 136 / 0.14);
-  --accent-glow: rgb(13 148 136 / 0.3);
+  /* Light surfaces take a weaker tint for the same perceived strength. */
+  --accent-soft: color-mix(in oklab, var(--accent) 14%, transparent);
+  --accent-glow: color-mix(in oklab, var(--accent) 30%, transparent);
   --on-accent: #ffffff;
 
   --text: #0f1420;

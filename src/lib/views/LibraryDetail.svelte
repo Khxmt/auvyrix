@@ -165,14 +165,15 @@
     animation: rise var(--t-med) var(--ease-out);
   }
 
+  /* Opacity only, deliberately: this screen's cover is a FLIP target, and
+     a translating entrance moves the measured destination while the FLIP
+     is flying to it. The shared-element motion is the movement here. */
   @keyframes rise {
     from {
       opacity: 0;
-      translate: 0 8px;
     }
     to {
       opacity: 1;
-      translate: 0 0;
     }
   }
 

@@ -1,0 +1,49 @@
+/* The gradient axis: how much the interface leans on gradients.
+
+   `data-gradient` on <html>, one of off | soft | vivid.
+
+   This sheet may override `--accent-gradient` and `--surface-gradient` and
+   nothing else. Both compose from `--accent` and `--accent-alt`, never from a
+   literal, so a custom accent and a gradient level stay independent and light
+   mode needs no second rule — the same discipline the skin sheets follow for
+   `--skin-ctl-bg` (see docs/ui-skins.md).
+
+   `--surface-gradient` is a *layer*, meant to sit over a background rather
+   than replace one: it ends transparent, so whatever it covers still shows
+   through. `none` is the correct empty value for a background layer; a
+   transparent gradient would still cost a paint. */
+
+[data-gradient="off"] {
+  /* Flat fills. Collapsing to the accent itself rather than removing the token
+     keeps every `background: var(--accent-gradient)` valid — a missing
+     background is an invalid declaration, and the element would fall back to
+     transparent instead of to the accent. */
+  --accent-gradient: var(--accent);
+  --surface-gradient: none;
+}
+
+[data-gradient="soft"] {
+  /* What the app ships with, restated here so the attribute is never a no-op
+     that silently inherits a different default later. */
+  --accent-gradient: linear-gradient(135deg, var(--accent-alt), var(--accent));
+  --surface-gradient: linear-gradient(160deg, var(--accent-soft), transparent 62%);
+}
+
+[data-gradient="vivid"] {
+  /* A steeper ramp through the glow, which until now was declared and never
+     used. Three stops rather than two: the midpoint is what makes the ramp
+     read as a gradient at small sizes, where a two-stop blend over 30px just
+     looks like a flat average. */
+  --accent-gradient: linear-gradient(
+    135deg,
+    var(--accent-alt),
+    color-mix(in oklab, var(--accent-alt), var(--accent)),
+    var(--accent)
+  );
+  --surface-gradient: linear-gradient(
+    160deg,
+    var(--accent-glow),
+    var(--accent-soft) 45%,
+    transparent 78%
+  );
+}
