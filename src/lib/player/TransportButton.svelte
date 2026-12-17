@@ -167,15 +167,11 @@
     color: var(--ctl-primary-fg);
   }
 
-  /* Above the menu's dismiss scrim (80) while that menu is open.
-     The scrim covers the whole window, this key included, so without this a
-     click on an open key would land on the scrim, close the menu, and then
-     re-open it as the click resolved onto the key underneath — the key would
-     look like it did nothing. Raised, the click reaches the key directly and
-     the toggle closes, which is what it looks like it should do. It does not
-     overlap the panel (81), which sits clear of it. */
+  /* Engaged while its menu is open. No z-index is needed to stay clickable:
+     the menu has no scrim covering this key, and its outside-click
+     dismissal explicitly leaves the trigger alone (see `Menu.svelte`), so
+     the click that closes the menu is this key's own toggle. */
   .key[aria-expanded="true"] {
-    z-index: 82;
     background-color: var(--skin-ctl-bg-active);
   }
 </style>

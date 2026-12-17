@@ -66,6 +66,10 @@ notify = "8.2.1"
 # the dependency tree stays small and fewer parsers see untrusted bytes.
 # MIT/Apache-2.0.
 image = { version = "0.25.9", default-features = false, features = ["jpeg", "png"] }
+# Blocking HTTPS client for the LRCLIB lyrics lookup (api/get, api/search).
+# One job, small tree, no async runtime of its own; the fetch runs on a
+# command worker. MIT/Apache-2.0.
+ureq = "2"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28.0"

@@ -280,6 +280,18 @@ pub fn quit(app: &AppHandle) {
 /// No `effects::apply` here. The mini player's surface is the cover art, so it
 /// has nothing to show through a Mica backing, and the status that call records
 /// in managed state describes the main window.
+///
+/// `shadow(false)` is not cosmetic. On Windows an undecorated window with the
+/// shadow left on is given a 1px white border and, on Windows 11, corners
+/// rounded at the system's own radius — see the `shadow` field in Tauri's
+/// window config. The mini player rounds its surface itself, at `--r-lg`, which
+/// is the larger radius, so what was left over between the two was a white
+/// wedge in each of the four corners, in all four sizes. With the shadow off
+/// the window is exactly its client area and the corners outside the CSS radius
+/// are genuinely transparent. Nothing is lost by it here: the drop shadow is
+/// the only other thing the flag buys, and this window is `resizable(false)`,
+/// so the undecorated-resize handler that reads the same flag has no work to
+/// do either.
 fn build_mini(app: &AppHandle, w: f64, h: f64) -> Result<WebviewWindow, String> {
     WebviewWindowBuilder::new(app, MINI, WebviewUrl::App("mini.html".into()))
         .title("Auvyrix")
@@ -287,6 +299,7 @@ fn build_mini(app: &AppHandle, w: f64, h: f64) -> Result<WebviewWindow, String> 
         .resizable(false)
         .decorations(false)
         .transparent(true)
+        .shadow(false)
         .always_on_top(true)
         // Off the taskbar: the mini player is already above everything, and a
         // second Auvyrix button beside the hidden main window's absent one

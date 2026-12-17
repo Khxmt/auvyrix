@@ -127,7 +127,7 @@
 {#if miniOpen}
   <!-- The same popup the transport's repeat and shuffle keys use: a radio group
        with a tick on the size in effect, placed from the trigger's viewport
-       rect, dismissed by a scrim, Escape or Tab. -->
+       rect, dismissed by an outside click, Escape or Tab. -->
   <Menu
     anchor={miniButton ?? null}
     items={miniItems}
@@ -198,15 +198,11 @@
     outline-offset: -2px;
   }
 
-  /* Above the open menu's dismiss scrim (80), the same as the transport keys
-     that open one. The scrim covers the whole window, this button included, so
-     without this a click on the open button would land on the scrim, close the
-     menu, and then re-open it as the click resolved onto the button
-     underneath — the button would look like it did nothing. The panel (81)
-     sits below the title bar, clear of it. */
+  /* Engaged while its menu is open, the same as the transport keys. No
+     z-index is needed to stay clickable: the menu has no scrim covering this
+     button, and its outside-click dismissal leaves the trigger alone (see
+     `Menu.svelte`), so the click that closes the menu is this button's own. */
   .ctl[aria-expanded='true'] {
-    position: relative;
-    z-index: 82;
     background: var(--bg-hover);
     color: var(--text);
   }

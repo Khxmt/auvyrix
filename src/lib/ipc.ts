@@ -42,6 +42,8 @@ export type MiniModeId = 'square-sm' | 'square-md' | 'footer' | 'footer-sm';
 /** What the window's close button does. `tray` hides every window and keeps
  *  playing; `quit` ends the app. */
 export type CloseActionId = 'tray' | 'quit';
+/** How large the player's lyrics viewer sets its text. */
+export type LyricsFontSizeId = 'small' | 'medium' | 'large';
 
 /** The appearance axes, as the Rust side stores them.
  *
@@ -191,12 +193,71 @@ export interface WindowSettings {
   mini_y: number | null;
 }
 
+/** Lyrics settings, as the Rust side stores them.
+ *
+ *  `scan_embedded` reads the file's own tags (USLT in MP3, `©lyr` in MP4,
+ *  `LYRICS` in FLAC/Ogg); `scan_sidecar` reads a `<stem>.lrc` beside the
+ *  audio file. `prefer_embedded` decides which wins when both exist.
+ *  `highlight` follows the playback position in a synced viewer. */
+export interface LyricsSettings {
+  show_by_default: boolean;
+  highlight: boolean;
+  scan_embedded: boolean;
+  scan_sidecar: boolean;
+  prefer_embedded: boolean;
+  /** Search LRCLIB online when a track has no local lyrics. Sends the
+   *  track's title, artist, album and duration to lrclib.net. */
+  auto_search: boolean;
+  /** Write fetched lyrics into the file's tags (deferred while that file
+   *  is playing; written when it unloads). */
+  embed_fetched: boolean;
+  font_size: LyricsFontSizeId;
+}
+
+/** One word of an enhanced-LRC line, with the second it is sung. */
+export interface LyricsWord {
+  time: number;
+  text: string;
+}
+
+/** One lyric line. `time` is seconds into the track for a synced line, or
+ *  null for plain text. `words` is empty unless the source carried
+ *  per-word timestamps. */
+export interface LyricsLine {
+  time: number | null;
+  text: string;
+  words: LyricsWord[];
+}
+
+/** What a lyrics scan found for one track. `source` is `'embedded'` or
+ *  `'sidecar'`, or null when neither source had lyrics — an outcome rather
+ *  than an error, so the viewer can say nothing was found. */
+export interface LyricsResult {
+  source: string | null;
+  synced: boolean;
+  lines: LyricsLine[];
+}
+
+/** What an online (LRCLIB) lookup came back with. `status` is `found`,
+ *  `not_found`, `rate_limited`, `error`, or `disabled` (auto-search off).
+ *  On `found`, `result` is ready to show and sync immediately. `saved` is
+ *  where the lyrics were put — `embedded`, `sidecar`, or `pending`
+ *  (queued until the playing file unloads) — or null when writing fetched
+ *  lyrics is off. */
+export interface LyricsFetchOutcome {
+  status: string;
+  result: LyricsResult | null;
+  saved: string | null;
+  retry_after_secs: number | null;
+}
+
 export interface Settings {
   version: number;
   ui: UiSettings;
   audio: AudioSettings;
   library: LibrarySettings;
   window: WindowSettings;
+  lyrics: LyricsSettings;
 }
 
 /** Playback state as reported by the engine. Never inferred in the UI. */
@@ -295,6 +356,11 @@ interface Commands {
   set_audio_settings: { args: { audio: AudioSettings }; returns: void };
   set_last_folder: { args: { path: string }; returns: void };
   set_window_settings: { args: { window: WindowSettings }; returns: void };
+  set_lyrics_settings: { args: { lyrics: LyricsSettings }; returns: void };
+  /** Scan one audio file (embedded tag and/or `.lrc` sidecar) for lyrics. */
+  lyrics_scan: { args: { path: string }; returns: LyricsResult };
+  /** Look a track up on LRCLIB and save the lyrics into its file. */
+  lyrics_fetch_and_embed: { args: { path: string }; returns: LyricsFetchOutcome };
   /** Shrink to the mini player. Rust owns the transition: it builds or reuses
    *  the mini window, sizes and places it, and hides the main window. */
   window_enter_mini: { args: { mode: MiniModeId }; returns: void };
@@ -393,6 +459,9 @@ export const ipc = {
   setAudioSettings: (audio: AudioSettings) => call('set_audio_settings', { audio }),
   setLastFolder: (path: string) => call('set_last_folder', { path }),
   setWindowSettings: (window: WindowSettings) => call('set_window_settings', { window }),
+  setLyricsSettings: (lyrics: LyricsSettings) => call('set_lyrics_settings', { lyrics }),
+  scanLyrics: (path: string) => call('lyrics_scan', { path }),
+  fetchLyrics: (path: string) => call('lyrics_fetch_and_embed', { path }),
 
   enterMini: (mode: MiniModeId) => call('window_enter_mini', { mode }),
   exitMini: () => call('window_exit_mini'),

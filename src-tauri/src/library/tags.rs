@@ -16,8 +16,8 @@
 
 use std::path::Path;
 
-use lofty::config::{ParseOptions, ParsingMode};
-use lofty::file::FileType;
+use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::mp4::{Mp4Codec, Mp4File};
 use lofty::prelude::*;
 use lofty::probe::Probe;
@@ -158,6 +158,85 @@ fn read_inner(path: &Path) -> Result<TrackTags, lofty::error::LoftyError> {
     });
 
     Ok(out)
+}
+
+/// The embedded lyrics text, if the file carries any.
+///
+/// The keys are the ones lofty maps across containers: MP3's USLT frame
+/// arrives as `UnsyncLyrics`, MP4's `©lyr` atom and FLAC/Ogg `LYRICS` as
+/// `Lyrics`, `UNSYNCEDLYRICS` as `UnsyncLyrics`. `Lyrics` is asked first
+/// because a file carrying both has put its synced/plain distinction in the
+/// choice — and either way the text then goes through the LRC parser in
+/// `library::lyrics`, which is what discovers timestamps in it.
+///
+/// Deliberately *not* routed through [`clean`]: that helper strips control
+/// characters and caps at [`MAX_TAG_LEN`], both right for a title and both
+/// fatal here — lyrics are multiline and longer than a title by an order of
+/// magnitude. Bounding is the lyrics module's job ([`super::lyrics`]); this
+/// returns the tag as written. ID3v2's binary SYLT frame is not read: lofty
+/// stores it as an unparsed binary frame rather than a text item, so synced
+/// lyrics in an MP3 arrive the way taggers actually write them, as LRC text
+/// in USLT or as a sidecar file.
+///
+/// [`super::lyrics`]: crate::library::lyrics
+pub(crate) fn embedded_lyrics(path: &Path) -> Option<String> {
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(1024);
+    let file = probe_file(path, options).ok()?;
+    let sources = tag_sources(&file);
+    first(&sources, |tag| tag.get_string(ItemKey::Lyrics).map(str::to_string)).or_else(|| {
+        first(&sources, |tag| tag.get_string(ItemKey::UnsyncLyrics).map(str::to_string))
+    })
+}
+
+/// Write `text` into the file's primary tag as its lyrics, replacing any
+/// lyrics already there, and save the file.
+///
+/// The key is chosen by what the container accepts, in the order the reader
+/// prefers it: `Lyrics` where the format has one (MP4 `©lyr`, FLAC/Ogg
+/// `LYRICS`), else `UnsyncLyrics` (MP3's USLT frame, where lofty maps the
+/// key onto it) — [`Tag::insert_text`](lofty::tag::Tag::insert_text)
+/// reports whether the mapping exists, so the fallback is lofty's answer,
+/// not a table guessed here. Both keys are cleared first so a stale entry
+/// under the other key cannot outrank the new text on the next read.
+///
+/// A file with no primary tag gets one of its container's primary type,
+/// provided that type is writable; a container that takes no tag at all
+/// errors, and the caller falls back to a sidecar. Saving goes through
+/// lofty's own rewrite, which streams through a temporary file rather than
+/// truncating in place.
+///
+/// Callers must not use this on a file that is loaded for playback: even a
+/// temp-file rewrite replaced over a streaming decoder's open handle risks
+/// the decoder reading shifted bytes. `library::lyrics` defers the write
+/// until the file has unloaded; this stays a plain "write it now".
+pub(crate) fn write_embedded_lyrics(path: &Path, text: &str) -> Result<(), String> {
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(1024);
+    let mut file = probe_file(path, options).map_err(|e| e.to_string())?;
+
+    if file.primary_tag_mut().is_none() {
+        let tag_type = file.primary_tag_type();
+        if !file.tag_support(tag_type).is_writable() {
+            return Err(format!("{} cannot hold a lyrics tag", path.display()));
+        }
+        file.insert_tag(lofty::tag::Tag::new(tag_type));
+    }
+
+    let tag = file.primary_tag_mut().ok_or_else(|| "no writable tag".to_string())?;
+    tag.remove_key(ItemKey::Lyrics);
+    tag.remove_key(ItemKey::UnsyncLyrics);
+    let inserted = tag.insert_text(ItemKey::Lyrics, text.to_string())
+        || tag.insert_text(ItemKey::UnsyncLyrics, text.to_string());
+    if !inserted {
+        return Err(format!("{} cannot hold a lyrics tag", path.display()));
+    }
+
+    file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
 }
 
 /// Every tag the file carries, best first.

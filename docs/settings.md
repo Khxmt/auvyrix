@@ -47,6 +47,16 @@ created on first write.
     "mini_mode": "square-md",
     "mini_x": null,
     "mini_y": null
+  },
+  "lyrics": {
+    "show_by_default": false,
+    "highlight": true,
+    "scan_embedded": true,
+    "scan_sidecar": true,
+    "prefer_embedded": true,
+    "auto_search": true,
+    "embed_fetched": true,
+    "font_size": "medium"
   }
 }
 ```
@@ -75,6 +85,14 @@ created on first write.
 | `window.mini_mode` | `square-sm`, `square-md`, `footer`, `footer-sm` | `square-md` |
 | `window.mini_x` | screen x of the mini window, or `null` | `null` |
 | `window.mini_y` | screen y of the mini window, or `null` | `null` |
+| `lyrics.show_by_default` | `true`, `false` | `false` |
+| `lyrics.highlight` | `true`, `false` | `true` |
+| `lyrics.scan_embedded` | `true`, `false` | `true` |
+| `lyrics.scan_sidecar` | `true`, `false` | `true` |
+| `lyrics.prefer_embedded` | `true`, `false` | `true` |
+| `lyrics.auto_search` | `true`, `false` | `true` |
+| `lyrics.embed_fetched` | `true`, `false` | `true` |
+| `lyrics.font_size` | `small`, `medium`, `large` | `medium` |
 
 `last_folder` is the directory the Folders view reopens on launch. `folders` are the roots the
 library scanner indexes and watches. Neither is validated on load: a folder can be renamed,
@@ -189,6 +207,37 @@ deliberately pure and has no app handle to ask about monitors — and the monito
 between launch and the moment the window opens. An empty monitor list means enumeration failed,
 which is not evidence the position is bad, so the position is kept.
 
+`lyrics` is its own section for the same reason `window` is: most of it is behaviour — which
+sources a scan may read — rather than appearance, and a write of it has no business re-applying
+the window effect, so it goes through `set_lyrics_settings`, which only saves. The booleans that
+are on by default (`highlight`, both scans, `prefer_embedded`) carry an explicit serde default
+rather than a derived one, because a derived `false` would make a pre-`lyrics` file mean
+"scanning off". `font_size` decodes leniently like the other enums.
+
+The scan itself (`lyrics_scan`, `library::lyrics`) consults two sources per the flags: the audio
+file's embedded tag — USLT in MP3, `©lyr` in M4A/MP4, `LYRICS`/`UNSYNCEDLYRICS` in FLAC and Ogg,
+any format lofty can parse — and a `<stem>.lrc` sidecar beside the file. Embedded text written
+as LRC parses as synced (per-word `<mm:ss.xx>` tags too); plain text stays plain. ID3v2's binary
+SYLT frame is not read (lofty stores it unparsed), so synced MP3 lyrics arrive as LRC-in-USLT or
+as a sidecar, which is how taggers write them. Both sources are read bounded (1 MiB, 5000
+lines), and "no lyrics" is a result, not an error.
+
+When a track has no local lyrics, `auto_search` looks it up on LRCLIB (`lyrics_fetch_and_embed`):
+`/api/get` by title/artist/album/duration first (the server only answers within ±2 s of the
+duration), `/api/search` behind it with candidates scored locally — title and artist must match
+and the durations must agree before anything is believed, because a wrong lyric written into a
+file is worse than none. That sends the track's title, artist, album and duration to lrclib.net;
+the settings screen says so next to the switch. Responses are read bounded (512 KiB) with a
+timeout, a 429 honours `Retry-After`, and an instrumental record is an answer, not a failure.
+
+`embed_fetched` writes found lyrics into the file's tags (a fresh `.lrc` sidecar when the
+container takes no lyrics tag; an existing sidecar is never overwritten). The write is deferred
+while that file is loaded for playback — rewriting a tag header under the streaming decoder would
+shift the audio bytes it is reading — so the fetched lyrics show and sync immediately, and the
+state pump flushes the queue when the engine moves to another track or stops. Sync itself follows
+the engine's heard position; between its ~60 Hz snapshots the viewer runs a frame clock anchored
+to the last snapshot, so lines and words change at their stamped seconds.
+
 `audio.buffer_ms` is the exclusive-mode device period. Shared mode ignores it — there the
 Windows mixer owns the period. An out-of-range value is clamped rather than rejected, the
 same field-level recovery the appearance enums get.
@@ -235,7 +284,7 @@ defaults. Do not guess at a schema from the future.
 
 ## Sections
 
-The settings screen is honest about what is not built. Look and Feel, Audio and Library
+The settings screen is honest about what is not built. Look and Feel, Lyrics, Audio and Library
 work today; Playback renders disabled with its phase number.
 
 The screen is a root list of categories, each drilling into its own page. Every root row carries
@@ -244,6 +293,7 @@ the values currently in force, so the list reads as a status page as much as a m
 | Category | Contents | State |
 |---|---|---|
 | Look and Feel | skin, theme, accent, UI gradients, density, motion, app transparency, album art, window | works |
+| Lyrics | show by default, follow the playing line, text size, embedded/sidecar scanning, preferred source, LRCLIB auto-search, write fetched lyrics into files | works |
 | Audio | output device, exclusive mode, buffer size, output status | works |
 | Library | music folders, rescan, index status | works |
 | Playback | equalizer, ReplayGain, crossfade | phase 5 |

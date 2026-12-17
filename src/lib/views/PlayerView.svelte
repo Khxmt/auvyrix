@@ -17,6 +17,7 @@
   import TransportModes from '../TransportModes.svelte';
   import TransportButton from '../player/TransportButton.svelte';
   import VolumeKnob from '../player/VolumeKnob.svelte';
+  import LyricsPanel from '../player/LyricsPanel.svelte';
   import { artworkUrl, preloadArtwork } from '../artwork';
   import { player, formatTime } from '../stores/player.svelte';
   import { playlist, type PlaylistItem } from '../stores/playlist.svelte';
@@ -359,6 +360,8 @@
     if (closing) return;
     if (e.key === 'Escape') {
       ui.closePlayer();
+    } else if ((e.key === 'l' || e.key === 'L') && player.hasTrack) {
+      toggleLyrics();
     } else if (e.key === 'ArrowRight' && playlist.hasNext) {
       playlist.next();
     } else if (e.key === 'ArrowLeft' && playlist.hasPrevious) {
@@ -406,6 +409,23 @@
   });
 
   const seekable = $derived(player.hasTrack && player.duration > 0);
+
+  // --- lyrics --------------------------------------------------------------
+  //
+  // Open at mount from the setting, then the header button's to toggle —
+  // the setting is the default for a session in the player, not a lock: a
+  // track with no lyrics is reason enough to shut it mid-song, and opening
+  // the player again re-reads the choice. The panel itself owns the scan
+  // (see `player/LyricsPanel.svelte`); this view only decides it is up.
+  let lyricsOpen = $state(settings.lyricsShowByDefault);
+
+  function toggleLyrics() {
+    lyricsOpen = !lyricsOpen;
+  }
+
+  function seekToLine(seconds: number) {
+    if (player.duration > 0) player.seekTo(seconds / player.duration);
+  }
 </script>
 
 <div
@@ -431,9 +451,17 @@
       <Icon name="chevronDown" size={20} />
     </button>
     <p class="source truncate">{playlist.source ?? 'Now playing'}</p>
-    <span class="spacer"></span>
+    <TransportButton
+      label={lyricsOpen ? 'Hide lyrics' : 'Show lyrics'}
+      active={lyricsOpen}
+      disabled={!player.hasTrack}
+      onclick={toggleLyrics}
+    >
+      <Icon name="lyrics" size={19} />
+    </TransportButton>
   </header>
 
+  <div class="stage-row" class:with-lyrics={lyricsOpen}>
   <div
     class="pager"
     bind:this={pagerEl}
@@ -477,6 +505,18 @@
     {:else if showDeck}
       <Artwork {artworkId} size={edge} large radius="var(--r-lg)" />
     {/if}
+  </div>
+
+  {#if lyricsOpen}
+    <div class="lyrics-slot">
+      <LyricsPanel
+        path={player.track?.path ?? null}
+        position={player.displayPosition}
+        playing={player.isPlaying && player.scrubbing === null}
+        onSeek={seekToLine}
+      />
+    </div>
+  {/if}
   </div>
 
   <div class="meta">
@@ -696,8 +736,64 @@
     color: var(--text-faint);
   }
 
-  .bar .spacer {
-    width: var(--ctl-size);
+  /* --- stage (artwork, and lyrics beside it when open) --- */
+
+  /* The pager and the lyrics viewer share this row: the viewer takes its
+     column on the right and the pager — which sizes the hero cover from its
+     own box — gives the width back, so the art shrinks to fit beside the
+     words rather than the words covering it. Shut, the row is the pager
+     alone, exactly as it was. */
+  .stage-row {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    display: flex;
+    align-items: stretch;
+    gap: 18px;
+  }
+
+  .lyrics-slot {
+    flex: none;
+    width: min(400px, 42%);
+    min-width: 0;
+    min-height: 0;
+    animation: lyrics-in var(--t-med) var(--ease-out);
+  }
+
+  @keyframes lyrics-in {
+    from {
+      opacity: 0;
+      translate: 12px 0;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  /* Shrinking window, two steps. First the lyrics column gives ground
+     (narrower slot, tighter gap) while the panel's own measured scale
+     shrinks its type to fit; then, too narrow for two columns at any type
+     size, the words go under the cover and share the height with it. */
+  @media (width < 980px) {
+    .stage-row {
+      gap: 12px;
+    }
+
+    .lyrics-slot {
+      width: min(340px, 40%);
+    }
+  }
+
+  @media (width < 760px) {
+    .stage-row.with-lyrics {
+      flex-direction: column;
+    }
+
+    .lyrics-slot {
+      width: 100%;
+      flex: 1;
+    }
   }
 
   /* --- pager --- */

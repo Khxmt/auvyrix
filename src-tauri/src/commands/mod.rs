@@ -11,11 +11,14 @@ use tauri::Manager;
 use crate::audio::engine::{Engine, EngineCommand, EngineSnapshot, OutputConfig};
 use crate::audio::output::{self as output, DeviceInfo};
 use crate::library::db::{Album, LibraryStats, NamedGroup, Track};
+use crate::library::lyrics::{self, LyricsFetchOutcome, LyricsResult};
 use crate::library::scanner::ScanProgress;
 use crate::library::{self, artwork, db, FolderListing, Library};
 use crate::os::effects::{self, WindowEffectStatus};
 use crate::os::{self, picker, tray};
-use crate::settings::{self, AudioSettings, MiniModeId, Settings, UiSettings, WindowSettings};
+use crate::settings::{
+    self, AudioSettings, LyricsSettings, MiniModeId, Settings, UiSettings, WindowSettings,
+};
 use crate::PlayerControl;
 
 /// Rows one library *track* query may return. The UI pages; nothing needs 50k
@@ -180,6 +183,67 @@ pub fn set_window_settings(
     };
 
     settings::save(&app, &snapshot).map_err(|e| e.to_string())
+}
+
+/// Replace the lyrics settings and persist them.
+///
+/// Behaviour rather than appearance — which sources the scan may read — so it
+/// goes through its own setter and never re-applies a window effect, the
+/// same separation `set_window_settings` makes.
+#[tauri::command]
+pub fn set_lyrics_settings(
+    lyrics: LyricsSettings,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<(), String> {
+    let snapshot = {
+        let mut settings = state.lock();
+        settings.lyrics = lyrics;
+        settings.clone()
+    };
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())
+}
+
+/// Scan one audio file for lyrics: its embedded tag and/or a `.lrc` sidecar,
+/// per the stored lyrics settings.
+///
+/// `async` deliberately, like `dev_seed_library`: reading and parsing a file
+/// is I/O that belongs on a worker, not on the main thread a synchronous
+/// handler runs on. The handler still stays thin — it reads the settings and
+/// hands the path to [`lyrics::scan`], which owns every format.
+#[tauri::command(async)]
+pub fn lyrics_scan(path: String, state: tauri::State<'_, Mutex<Settings>>) -> LyricsResult {
+    let options = lyrics::LyricsScanOptions::from(&state.lock().lyrics);
+    lyrics::scan(Path::new(&path), &options)
+}
+
+/// Look a track up on LRCLIB and save what is found into its file.
+///
+/// The auto-search half of the lyrics viewer: called when the local scan
+/// found nothing. `async` like `lyrics_scan`, and for the same reason —
+/// this is network I/O plus a possible file rewrite, neither of which
+/// belongs on the main thread. The engine snapshot decides whether the
+/// write into the file happens now or is queued until the file unloads
+/// (`library::lyrics::PendingEmbeds`); the lyrics themselves are returned
+/// either way, ready to sync while the track plays.
+#[tauri::command(async)]
+pub fn lyrics_fetch_and_embed(
+    path: String,
+    state: tauri::State<'_, Mutex<Settings>>,
+    engine: tauri::State<'_, Engine>,
+    pending: tauri::State<'_, lyrics::PendingEmbeds>,
+) -> LyricsFetchOutcome {
+    let settings = state.lock().lyrics;
+    if !settings.auto_search {
+        return LyricsFetchOutcome {
+            status: "disabled".to_string(),
+            result: None,
+            saved: None,
+            retry_after_secs: None,
+        };
+    }
+    let currently_loaded = engine.snapshot().track.as_ref().is_some_and(|track| track.path == path);
+    lyrics::fetch_online(Path::new(&path), settings.embed_fetched, currently_loaded, &pending)
 }
 
 /// Shrink to the mini player at `mode`, remembering the choice.

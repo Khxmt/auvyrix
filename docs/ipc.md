@@ -73,6 +73,9 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `library_folder_indexed` | `folder: String` | `Result<bool, String>` | `library/db.rs` |
 | `library_search` | `query`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_artwork_path` | `key: String`, `large` | `Option<String>` | `library/artwork.rs` |
+| `set_lyrics_settings` | `lyrics: LyricsSettings` | `Result<(), String>` | `settings.rs` |
+| `lyrics_scan` | `path: String` | `LyricsResult` | `library/lyrics.rs` |
+| `lyrics_fetch_and_embed` | `path: String` | `LyricsFetchOutcome` | `library/lyrics.rs` + engine snapshot |
 
 Library reads are paged: `limit` is clamped to 2000 rows (`MAX_ROWS`), because nothing in the UI
 needs a 50k-row payload and serialising one would jank the bridge — with two exceptions that
@@ -170,6 +173,24 @@ path and knows nothing about artwork, so the library is asked for that path's ro
 something played from the Folders view outside every configured music folder. The caller is
 guarded on the path, because engine state arrives at ~60 Hz and this must not become a query
 per frame.
+
+`lyrics_scan` is `async` where most handlers are sync: reading and parsing a file belongs on a
+worker, not the main thread. It is the lyrics viewer's local backend — embedded tag (USLT,
+`©lyr`, `LYRICS`) and/or a `<stem>.lrc` sidecar, per the stored lyrics settings, parsed into
+timed or plain lines and bounded (1 MiB read, 5000 lines). No lyrics found is a result with
+`source: null`, not an error, so the viewer says so rather than failing. The handler stays
+thin: it reads the settings, derives the scan options, and hands the path to `library::lyrics`.
+
+`lyrics_fetch_and_embed` is the online half, called when the local scan finds nothing: LRCLIB
+lookup by signature (`/api/get`, ±2 s on duration) with a scored `/api/search` fallback, synced
+text preferred, instrumental records treated as answers. It is the one command that writes to a
+user's audio files, so it is careful in two specific ways. The match is verified locally (title,
+artist, duration) before anything is believed — a wrong lyric embedded in a file is worse than
+none. And when the engine snapshot shows that file loaded, the tag write is queued
+(`PendingEmbeds`) and flushed by the state pump on the next track change or stop, because
+rewriting a header under the streaming decoder would shift the audio it is reading; the lyrics
+are returned either way. Network happens only here, in Rust, bounded (512 KiB, 12 s) — the webview
+makes no network calls and the CSP is unchanged.
 
 Phase 5 adds the DSP surface (EQ bands, tone, preamp, ReplayGain), phase 6 the queue and
 playlist commands that replace `player_set_next`.

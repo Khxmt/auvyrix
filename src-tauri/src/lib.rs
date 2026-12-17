@@ -149,6 +149,12 @@ pub fn run() {
             library.watch_roots(roots);
             app.manage(library);
 
+            // Lyrics fetched online while their file was playing, waiting
+            // for that file to unload before the tag write (see
+            // `library::lyrics::PendingEmbeds`). Managed here because the
+            // state pump below is what flushes it.
+            app.manage(library::lyrics::PendingEmbeds::default());
+
             // The tray is what makes the close button something other than a
             // quit, so it is built before anything can be closed. A tray that
             // will not build is survived rather than fatal — but the settings
@@ -189,6 +195,9 @@ pub fn run() {
             commands::set_audio_settings,
             commands::set_last_folder,
             commands::set_window_settings,
+            commands::set_lyrics_settings,
+            commands::lyrics_scan,
+            commands::lyrics_fetch_and_embed,
             commands::window_enter_mini,
             commands::window_exit_mini,
             commands::window_quit,
@@ -356,6 +365,15 @@ fn spawn_state_pump(app: tauri::AppHandle) {
                 // app is hidden, which is exactly when an emit may fail.
                 if last.as_ref().map(tray_facts) != Some(tray_facts(&snapshot)) {
                     os::tray::update(&app, &snapshot);
+                    // A track change or a stop is the moment a file whose
+                    // fetched lyrics were queued for writing has unloaded
+                    // and can be rewritten safely. Each write runs on its
+                    // own thread, so nothing here stalls the pump.
+                    if let Some(pending) = app.try_state::<library::lyrics::PendingEmbeds>() {
+                        let current = snapshot.track.as_ref().map(|t| t.path.as_str());
+                        let stopped = snapshot.state == audio::engine::PlayState::Stopped;
+                        pending.flush_ready(current, stopped);
+                    }
                 }
 
                 // Logged and carried on, not fatal. Hidden to the tray there may

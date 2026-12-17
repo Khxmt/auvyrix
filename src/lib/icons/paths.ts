@@ -117,6 +117,12 @@ export const icons = {
   playlist: { d: ['M4 7h11', 'M4 12h11', 'M4 17h6'], circles: [{ cx: 17.8, cy: 16.4, r: 2.6 }] },
   queue: { d: ['M4 7h16', 'M4 12h16', 'M4 17h10', 'M17.5 14.5v5', 'M15 17h5'] },
   track: { d: ['M9 18V5.6l9-1.8v12.4'], circles: [{ cx: 6.6, cy: 18, r: 2.6 }, { cx: 15.6, cy: 16.2, r: 2.6 }] },
+  // Lines of verse with a note at the foot of them: the text is what reads
+  // as lyrics at 19px, the note says why it is here.
+  lyrics: {
+    d: ['M3.5 6h11', 'M3.5 10.2h11', 'M3.5 14.4h6', 'M17.6 20.2v-8.4', 'M17.6 11.8c1.4.3 2.3 1.1 2.7 2.2'],
+    circles: [{ cx: 15.3, cy: 20.2, r: 2.3 }]
+  },
 
   // --- streaming ---
   radio: {

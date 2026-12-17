@@ -417,6 +417,87 @@ impl LibrarySettings {
     }
 }
 
+/// How large the player's lyrics viewer sets its text. Presentation only;
+/// the medium size is what the viewer ships with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricsFontSizeId {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+/// Lyrics settings: whether the viewer opens with the player, what the scan
+/// consults, and how the viewer follows playback.
+///
+/// Its own section rather than more `ui` fields, for the same reason
+/// [`WindowSettings`] is: most of this is behaviour (which sources a scan may
+/// read), not appearance, and writing it must not re-apply the window effect
+/// the way `set_ui_settings` does. The viewer reads this copy plus the scan
+/// options derived from it in `library::lyrics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricsSettings {
+    /// Whether the lyrics viewer starts open when the full-screen player
+    /// does. Off by default: the artwork carousel is what the player ships
+    /// with, and the lyrics button is one press away.
+    #[serde(default)]
+    pub show_by_default: bool,
+    /// Highlight the synced line at the playback position and keep it in
+    /// view. On by default — following the words is the point of a synced
+    /// viewer — and meaningless for plain text, which has no position.
+    #[serde(default = "default_true")]
+    pub highlight: bool,
+    /// Scan the audio file's own tags for lyrics (USLT, `©lyr`, `LYRICS`).
+    #[serde(default = "default_true")]
+    pub scan_embedded: bool,
+    /// Scan a `<stem>.lrc` sidecar beside the audio file.
+    #[serde(default = "default_true")]
+    pub scan_sidecar: bool,
+    /// Embedded lyrics win over a sidecar when both exist. On by default,
+    /// matching what the file itself declares; off lets a curated `.lrc`
+    /// beside the file override the tag.
+    #[serde(default = "default_true")]
+    pub prefer_embedded: bool,
+    /// When a track has no local lyrics, search LRCLIB online for them.
+    /// Sends the track's title, artist, album and duration to lrclib.net —
+    /// that is the disclosure the settings screen makes next to this switch.
+    /// On by default because finding the words is the point of the viewer;
+    /// off makes the viewer local-only.
+    #[serde(default = "default_true")]
+    pub auto_search: bool,
+    /// Write lyrics fetched online into the audio file's tags (falling back
+    /// to a `.lrc` sidecar beside it when the container takes no lyrics
+    /// tag). While that file is the one playing, the write is deferred
+    /// until it unloads — rewriting a tag header under a streaming decoder
+    /// would shift the audio bytes it is reading — so the fetched lyrics
+    /// show immediately and land in the file at the next track change or
+    /// stop. See `library::lyrics::PendingEmbeds`.
+    #[serde(default = "default_true")]
+    pub embed_fetched: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    pub font_size: LyricsFontSizeId,
+}
+
+impl Default for LyricsSettings {
+    fn default() -> Self {
+        Self {
+            show_by_default: false,
+            highlight: true,
+            scan_embedded: true,
+            scan_sidecar: true,
+            prefer_embedded: true,
+            auto_search: true,
+            embed_fetched: true,
+            font_size: LyricsFontSizeId::default(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Root of the settings file.
 ///
 /// Not `Copy`: `LibrarySettings` owns a path. Handlers clone a snapshot and
@@ -434,6 +515,8 @@ pub struct Settings {
     pub audio: AudioSettings,
     #[serde(default)]
     pub window: WindowSettings,
+    #[serde(default)]
+    pub lyrics: LyricsSettings,
 }
 
 impl Default for Settings {
@@ -444,6 +527,7 @@ impl Default for Settings {
             library: LibrarySettings::default(),
             audio: AudioSettings::default(),
             window: WindowSettings::default(),
+            lyrics: LyricsSettings::default(),
         }
     }
 }
@@ -629,6 +713,16 @@ mod tests {
                 mini_x: Some(-1920),
                 mini_y: Some(64),
             },
+            lyrics: LyricsSettings {
+                show_by_default: true,
+                highlight: false,
+                scan_embedded: true,
+                scan_sidecar: false,
+                prefer_embedded: false,
+                auto_search: false,
+                embed_fetched: false,
+                font_size: LyricsFontSizeId::Large,
+            },
         };
 
         save_to(&path, &written).expect("saving");
@@ -774,6 +868,42 @@ mod tests {
         let loaded = load_from(&path);
         assert_eq!(loaded.ui.accent, None);
         assert_eq!(loaded.ui.skin, SkinId::Deck, "clamping must not drop the sibling fields");
+    }
+
+    #[test]
+    fn the_lyrics_section_defaults_to_the_shipped_behaviour() {
+        // A file written before `lyrics` existed must mean what the app ships
+        // with: viewer closed, highlighting on, both sources scanned with
+        // the embedded tag winning, medium text. The booleans that are on
+        // cannot come from a derived `Default` (which would give `false`),
+        // so this is the test that pins the hand-written one.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write(dir.path(), r#"{"version":1,"ui":{"skin":"deck"}}"#);
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.lyrics, LyricsSettings::default());
+        assert!(!loaded.lyrics.show_by_default, "the carousel is what ships");
+        assert!(loaded.lyrics.highlight, "following synced lines is the point");
+        assert!(loaded.lyrics.scan_embedded && loaded.lyrics.scan_sidecar);
+        assert!(loaded.lyrics.prefer_embedded);
+        assert!(loaded.lyrics.auto_search, "finding the words is the point of the viewer");
+        assert!(loaded.lyrics.embed_fetched);
+        assert_eq!(loaded.lyrics.font_size, LyricsFontSizeId::Medium);
+        assert_eq!(loaded.ui.skin, SkinId::Deck, "a sibling section must survive");
+    }
+
+    #[test]
+    fn an_unknown_lyrics_font_size_falls_back_without_losing_its_neighbours() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write(
+            dir.path(),
+            r#"{"version":1,"ui":{"skin":"mono"},"lyrics":{"font_size":"enormous","show_by_default":true}}"#,
+        );
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.lyrics.font_size, LyricsFontSizeId::Medium);
+        assert!(loaded.lyrics.show_by_default, "a valid sibling must survive");
+        assert_eq!(loaded.ui.skin, SkinId::Mono, "a sibling section must survive");
     }
 
     #[test]

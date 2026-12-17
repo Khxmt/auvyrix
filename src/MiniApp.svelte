@@ -97,6 +97,16 @@
 </div>
 
 <style>
+  /* The window is transparent and the mini player rounds its own surface, so
+     the document behind it must not paint anything either: `body` otherwise
+     carries `--bg-window` in every window, which is exactly what showed as
+     four opaque corners outside the radius on all four mini sizes. `:global`
+     because `<html>` and `<body>` live outside this component. */
+  :global(html),
+  :global(body) {
+    background: transparent;
+  }
+
   .shell {
     height: 100%;
     /* The window is transparent: the mini player draws its own rounded surface,

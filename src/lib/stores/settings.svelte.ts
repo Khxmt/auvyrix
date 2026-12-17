@@ -20,6 +20,8 @@ import type {
   CloseActionId,
   DensityId,
   GradientId,
+  LyricsFontSizeId,
+  LyricsSettings,
   MiniModeId,
   MotionId,
   SeekStyleId,
@@ -40,6 +42,8 @@ export type {
   CloseActionId,
   DensityId,
   GradientId,
+  LyricsFontSizeId,
+  LyricsSettings,
   MiniModeId,
   MotionId,
   SeekStyleId,
@@ -183,6 +187,31 @@ class SettingsState {
    *  position the user just dragged to. */
   private miniPosition: { x: number | null; y: number | null } = { x: null, y: null };
 
+  /** Whether the lyrics viewer starts open with the full-screen player. */
+  lyricsShowByDefault = $state(false);
+
+  /** Whether a synced viewer highlights the line at the playback position
+   *  and keeps it in view. */
+  lyricsHighlight = $state(true);
+
+  /** Whether the lyrics scan reads the audio file's own tags. */
+  lyricsScanEmbedded = $state(true);
+
+  /** Whether the lyrics scan reads a `.lrc` sidecar beside the audio file. */
+  lyricsScanSidecar = $state(true);
+
+  /** Whether embedded lyrics win over a sidecar when both exist. */
+  lyricsPreferEmbedded = $state(true);
+
+  /** Whether a track with no local lyrics is looked up on LRCLIB. */
+  lyricsAutoSearch = $state(true);
+
+  /** Whether fetched lyrics are written into the audio file. */
+  lyricsEmbedFetched = $state(true);
+
+  /** Text size in the lyrics viewer. */
+  lyricsFontSize = $state<LyricsFontSizeId>('medium');
+
   /** Whether an icon was actually put in the notification area at startup.
    *
    *  False outside Tauri and false when the tray failed to build, in which case
@@ -287,6 +316,17 @@ class SettingsState {
         x: stored.window?.mini_x ?? null,
         y: stored.window?.mini_y ?? null
       };
+      // Guarded the same way: a file written before the `lyrics` section
+      // existed loads with the shipped behaviour (viewer shut, both sources
+      // scanned, following on) rather than throwing the appearance away.
+      this.lyricsShowByDefault = stored.lyrics?.show_by_default ?? false;
+      this.lyricsHighlight = stored.lyrics?.highlight ?? true;
+      this.lyricsScanEmbedded = stored.lyrics?.scan_embedded ?? true;
+      this.lyricsScanSidecar = stored.lyrics?.scan_sidecar ?? true;
+      this.lyricsPreferEmbedded = stored.lyrics?.prefer_embedded ?? true;
+      this.lyricsAutoSearch = stored.lyrics?.auto_search ?? true;
+      this.lyricsEmbedFetched = stored.lyrics?.embed_fetched ?? true;
+      this.lyricsFontSize = stored.lyrics?.font_size ?? 'medium';
       // The window effect is applied at startup, from the file, before this
       // runs. Asking what it achieved is a separate read because the answer is
       // the compositor's, not the settings file's. The tray is the same kind of
@@ -499,6 +539,80 @@ class SettingsState {
   private persistWindow() {
     ipc.setWindowSettings(this.windowSnapshot()).catch((e) => {
       if (!(e instanceof IpcUnavailableError)) console.error('set_window_settings failed', e);
+    });
+  }
+
+  // --- lyrics --------------------------------------------------------------
+  //
+  // Persisted through their own command for the same reason as the window
+  // section: these are behaviour (what a scan may read), and a write has no
+  // business re-applying a window effect.
+
+  setLyricsShowByDefault(value: boolean) {
+    if (this.lyricsShowByDefault === value) return;
+    this.lyricsShowByDefault = value;
+    this.persistLyrics();
+  }
+
+  setLyricsHighlight(value: boolean) {
+    if (this.lyricsHighlight === value) return;
+    this.lyricsHighlight = value;
+    this.persistLyrics();
+  }
+
+  setLyricsScanEmbedded(value: boolean) {
+    if (this.lyricsScanEmbedded === value) return;
+    this.lyricsScanEmbedded = value;
+    this.persistLyrics();
+  }
+
+  setLyricsScanSidecar(value: boolean) {
+    if (this.lyricsScanSidecar === value) return;
+    this.lyricsScanSidecar = value;
+    this.persistLyrics();
+  }
+
+  setLyricsPreferEmbedded(value: boolean) {
+    if (this.lyricsPreferEmbedded === value) return;
+    this.lyricsPreferEmbedded = value;
+    this.persistLyrics();
+  }
+
+  setLyricsAutoSearch(value: boolean) {
+    if (this.lyricsAutoSearch === value) return;
+    this.lyricsAutoSearch = value;
+    this.persistLyrics();
+  }
+
+  setLyricsEmbedFetched(value: boolean) {
+    if (this.lyricsEmbedFetched === value) return;
+    this.lyricsEmbedFetched = value;
+    this.persistLyrics();
+  }
+
+  setLyricsFontSize(value: LyricsFontSizeId) {
+    if (this.lyricsFontSize === value) return;
+    this.lyricsFontSize = value;
+    this.persistLyrics();
+  }
+
+  /** Current lyrics choices in the shape the Rust side stores them. */
+  private lyricsSnapshot(): LyricsSettings {
+    return {
+      show_by_default: this.lyricsShowByDefault,
+      highlight: this.lyricsHighlight,
+      scan_embedded: this.lyricsScanEmbedded,
+      scan_sidecar: this.lyricsScanSidecar,
+      prefer_embedded: this.lyricsPreferEmbedded,
+      auto_search: this.lyricsAutoSearch,
+      embed_fetched: this.lyricsEmbedFetched,
+      font_size: this.lyricsFontSize
+    };
+  }
+
+  private persistLyrics() {
+    ipc.setLyricsSettings(this.lyricsSnapshot()).catch((e) => {
+      if (!(e instanceof IpcUnavailableError)) console.error('set_lyrics_settings failed', e);
     });
   }
 }

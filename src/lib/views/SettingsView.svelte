@@ -11,6 +11,7 @@
 
   import SettingsNavRow from '../settings/SettingsNavRow.svelte';
   import LookAndFeelPage from './settings/LookAndFeelPage.svelte';
+  import LyricsPage from './settings/LyricsPage.svelte';
   import AudioPage from './settings/AudioPage.svelte';
   import LibraryPage from './settings/LibraryPage.svelte';
   import PlaybackPage from './settings/PlaybackPage.svelte';
@@ -59,6 +60,20 @@
     if (settings.density === 'compact') parts.push('compact');
     if (settings.transparency !== 'off') parts.push('transparent');
     return parts.join(' · ');
+  });
+
+  const lyricsSummary = $derived.by(() => {
+    const sources = settings.lyricsScanEmbedded && settings.lyricsScanSidecar
+      ? 'Embedded + .lrc'
+      : settings.lyricsScanEmbedded
+        ? 'Embedded only'
+        : settings.lyricsScanSidecar
+          ? '.lrc only'
+          : 'Scanning off';
+    const following = settings.lyricsHighlight ? 'follows the line' : 'no following';
+    const opening = settings.lyricsShowByDefault ? 'opens with player' : 'on request';
+    const search = settings.lyricsAutoSearch ? 'LRCLIB auto-search' : 'local only';
+    return `${sources} · ${following} · ${opening} · ${search}`;
   });
 
   /** What the engine actually opened, not what was asked for — the device can
@@ -112,6 +127,12 @@
             onOpen={() => ui.openSettingsPage('look')}
           />
           <SettingsNavRow
+            title="Lyrics"
+            icon="lyrics"
+            summary={lyricsSummary}
+            onOpen={() => ui.openSettingsPage('lyrics')}
+          />
+          <SettingsNavRow
             title="Audio"
             icon="speaker"
             summary={audioSummary}
@@ -138,6 +159,8 @@
         </footer>
       {:else if ui.settingsPage === 'look'}
         <LookAndFeelPage />
+      {:else if ui.settingsPage === 'lyrics'}
+        <LyricsPage />
       {:else if ui.settingsPage === 'audio'}
         <AudioPage />
       {:else if ui.settingsPage === 'library'}

@@ -111,6 +111,14 @@
   --t-med: 220ms;
   --t-slow: 380ms;
 
+  /* --- stacking order ---
+     The one named rung for popups, above every page-level layer: a library
+     drill-down paints at 5 (`LibraryShell` `.over`), the full-screen player
+     at 20, the dev bench panel at 90. Those numbers live in the root
+     stacking context, so a popup only beats them by competing there too —
+     `Menu.svelte` portals itself to `<body>` for exactly that reason. */
+  --z-popup: 100;
+
   /* --- layout --- [skin] */
   --titlebar-h: 36px;
   --nowplaying-h: 86px;

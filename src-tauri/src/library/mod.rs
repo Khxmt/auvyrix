@@ -26,6 +26,7 @@ pub mod artwork;
 #[cfg(any(debug_assertions, feature = "bench"))]
 pub mod bench;
 pub mod db;
+pub mod lyrics;
 pub mod scanner;
 pub mod tags;
 pub mod watcher;

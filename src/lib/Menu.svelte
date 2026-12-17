@@ -21,6 +21,25 @@
    *  every scroll container and clip between the two, which is also what lets
    *  the same component serve the now-playing bar at the bottom of the window.
    *
+   *  **Why it is portalled to `<body>`.** `position: fixed` escapes clipping,
+   *  but not stacking contexts: the panel still paints inside every one its
+   *  ancestors creates — the now-playing bar's `isolation: isolate`, the
+   *  full-screen player's `z-index: 20`, the shell's when the cover art
+   *  reaches the window edge. Measured against those, an in-tree panel loses
+   *  to layers in the root context: the footer shuffle popup used to sit
+   *  *behind* an open library drill-down (`.over`, z-index 5), hidden by the
+   *  very page it was meant to float over. Mounting the panel on `<body>`
+   *  with `--z-popup` makes it compete in the root context, above the
+   *  player overlay, every library and settings page, and the dev bench.
+   *
+   *  **Why there is no scrim.** A full-window scrim would cover the trigger
+   *  as well as the page, and the trigger has to stay clickable to toggle
+   *  the menu shut. Dismissal is a capture-phase `pointerdown` listener
+   *  instead (see below): inside the panel or the trigger it does nothing,
+   *  anywhere else it closes the menu and keeps that press from activating
+   *  whatever was under the pointer — the "first click only dismisses"
+   *  behaviour a scrim gave, without covering the button that opened it.
+   *
    *  `settings/Select.svelte` is a native `<select>` on purpose and is not this:
    *  the OS popup it renders cannot be hung off an icon button, and these are
    *  three short fixed choices rather than a long system-supplied list. */
@@ -82,6 +101,54 @@
     void place();
   });
 
+  /** Move the panel to `<body>` for as long as the menu is mounted, so its
+   *  `--z-popup` competes in the root stacking context rather than inside
+   *  the surface that opened it. See the header comment. */
+  function portal(node: HTMLElement) {
+    document.body.appendChild(node);
+    return () => node.remove();
+  }
+
+  /** Outside-click dismissal, replacing the old full-window scrim.
+   *
+   *  A press inside the panel or on the trigger does nothing here — their
+   *  own handlers run (choosing an item, or toggling the menu shut).
+   *  Anywhere else, the menu closes *before* the page under the pointer
+   *  reacts (`capture` phase plus `stopPropagation`), and the click that
+   *  completes the press is swallowed, so dismissing the menu never also
+   *  activates the thing that was clicked.
+   *
+   *  The swallow listener is registered on `window` and deliberately not
+   *  removed by this effect's cleanup: closing unmounts the menu before
+   *  the click arrives, and the click still has to be stopped. It is
+   *  `once`, so it removes itself after firing; a press cancelled before
+   *  its click removes it on `pointercancel` instead. */
+  $effect(() => {
+    function swallow(ev: MouseEvent) {
+      window.removeEventListener('pointercancel', cancel, true);
+      ev.stopPropagation();
+      ev.preventDefault();
+    }
+
+    function cancel() {
+      window.removeEventListener('click', swallow, true);
+    }
+
+    function onPointerDown(e: PointerEvent) {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (panel?.contains(target) || anchor?.contains(target)) return;
+
+      window.addEventListener('click', swallow, { capture: true, once: true });
+      window.addEventListener('pointercancel', cancel, { capture: true, once: true });
+      e.stopPropagation();
+      onClose();
+    }
+
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  });
+
   /** Focus the checked item on open, so the keyboard starts where the
    *  current mode is rather than at the top of the list. */
   $effect(() => {
@@ -125,20 +192,9 @@
   }}
 />
 
-<!-- A transparent full-window layer, so a click anywhere outside dismisses.
-     `onpointerdown` rather than `onclick`: the menu should be gone by the time
-     whatever was clicked reacts. -->
-<div
-  class="scrim"
-  role="presentation"
-  onpointerdown={(e) => {
-    e.preventDefault();
-    onClose();
-  }}
-></div>
-
 <div
   bind:this={panel}
+  {@attach portal}
   class="menu"
   class:placed
   role="menu"
@@ -163,16 +219,13 @@
 </div>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    /* Above the player overlay (20), below the dev bench panel (90). */
-    z-index: 80;
-  }
-
   .menu {
     position: fixed;
-    z-index: 81;
+    /* The top rung of the app's one stacking scale: above the player
+       overlay (20), every library page and the dev bench panel (90).
+       Only meaningful because the panel is portalled to `<body>` — in
+       tree it would still be confined by its ancestors' contexts. */
+    z-index: var(--z-popup);
     min-width: 184px;
     padding: 5px;
     display: flex;
