@@ -5,18 +5,20 @@
    *  currently in force, so drilling in is a way to change something you can
    *  already see rather than a way to find out what it is.
    *
-   *  The screen is honest about what is not built: Playback renders with its
-   *  roadmap phase and its controls inert, rather than being hidden (which would
-   *  leave no sign it is coming) or enabled (which would be a lie). */
+   *  The screen is honest about what is not built. Every category here works;
+   *  where a page is only partly built, it names what is missing on the page
+   *  itself — as DSP does with ReplayGain — rather than being hidden (which
+   *  would leave no sign it is coming) or enabled (which would be a lie). */
 
   import SettingsNavRow from '../settings/SettingsNavRow.svelte';
   import LookAndFeelPage from './settings/LookAndFeelPage.svelte';
   import LyricsPage from './settings/LyricsPage.svelte';
   import AudioPage from './settings/AudioPage.svelte';
   import LibraryPage from './settings/LibraryPage.svelte';
-  import PlaybackPage from './settings/PlaybackPage.svelte';
+  import DspPage from './settings/DspPage.svelte';
   import { scanStatusText } from '../ScanStatus.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { dsp } from '../stores/dsp.svelte';
   import { player } from '../stores/player.svelte';
   import { library } from '../stores/library.svelte';
   import { ui } from '../stores/ui.svelte';
@@ -89,6 +91,21 @@
     return `${khz} kHz · ${mode}${player.bitPerfect ? ' · bit-perfect' : ''}`;
   });
 
+  /** What the chain is set to, not what it is doing — the player's badge is
+   *  the honest account of the consequences. */
+  const dspSummary = $derived.by(() => {
+    if (!dsp.enabled) return 'Chain switched out';
+    const parts: string[] = [];
+    if (dsp.eqEnabled) parts.push(dsp.preset ? `EQ · ${dsp.preset}` : 'EQ · custom');
+    if (dsp.toneEnabled && (dsp.bassDb !== 0 || dsp.trebleDb !== 0)) parts.push('tone');
+    if (dsp.limiter) parts.push('limiter');
+    if (dsp.balance !== 0) parts.push('balance');
+    if (dsp.stereoExpand !== 0) parts.push('width');
+    if (dsp.tempo !== 1) parts.push(`${dsp.tempo.toFixed(2)}x`);
+    if (dsp.crossfadeMs > 0) parts.push(`crossfade ${(dsp.crossfadeMs / 1000).toFixed(0)}s`);
+    return parts.length === 0 ? 'Nothing engaged' : parts.join(' · ');
+  });
+
   const librarySummary = $derived.by(() => {
     const scanning = scanStatusText(library.scan);
     if (scanning) return scanning;
@@ -145,11 +162,10 @@
             onOpen={() => ui.openSettingsPage('library')}
           />
           <SettingsNavRow
-            title="Playback"
+            title="DSP"
             icon="equalizer"
-            summary="Equalizer, ReplayGain, crossfade"
-            phase={5}
-            onOpen={() => ui.openSettingsPage('playback')}
+            summary={dspSummary}
+            onOpen={() => ui.openSettingsPage('dsp')}
           />
         </nav>
 
@@ -166,7 +182,7 @@
       {:else if ui.settingsPage === 'library'}
         <LibraryPage />
       {:else}
-        <PlaybackPage />
+        <DspPage />
       {/if}
     </div>
   {/key}

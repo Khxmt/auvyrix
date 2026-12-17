@@ -172,12 +172,20 @@ src-tauri/src/
   audio/
     engine.rs    playback state machine; owns the engine thread
     decoder.rs   Symphonia wrapper; interleaved f32 blocks out
-    resample.rs  linear SRC for shared mode; phase 5 replaces it under dsp/
+    resample.rs  linear SRC for shared mode; a windowed-sinc replacement
+                 under dsp/ is still ahead
     ring.rs      lock-free SPSC sample buffer
     alloc_audit.rs  panicking allocator the callback is audited under
     output/      AudioSink trait + backends (above)
-    dsp/         biquad, eq, tone, preamp, limiter, replaygain,      (phase 5)
-                 crossfade, balance
+    dsp/         mod.rs    the chain, its settings, and what a bypass is
+                 biquad.rs RBJ sections with ramped coefficients
+                 eq.rs     ten octave bands + preamp
+                 tone.rs   bass and treble shelves
+                 stereo.rs balance and mid/side width
+                 limiter.rs feed-forward peak limiter
+                 tempo.rs  WSOLA time-stretch (speed without pitch)
+                 crossfade.rs equal-power curve for track transitions
+                 replaygain.rs                                       (ahead)
     spectrum.rs  FFT taps for the visualiser                         (phase 5)
   library/
     mod.rs       list_folder (unindexed browse) + the Library handle

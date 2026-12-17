@@ -380,6 +380,52 @@ bug in the shuffle.
 
 *Done when:* biquad response matches analytic values in tests and the curve drags smoothly.
 
+**Most of it is in; two bullets are not, and the phase stays unticked.** What is built:
+
+- **The chain**, under `audio/dsp/`, between the resampler and the level: tempo, preamp and
+  ten octave bands, bass and treble shelves, balance and stereo width, and a peak limiter —
+  in that order, which is argued for in `dsp/mod.rs`. Coefficients ramp onto their new values
+  over ~20 ms, so a dragged fader is heard moving rather than clicking, and a section that has
+  arrived takes a cheaper settled path until the next change.
+- **Tempo** is a WSOLA time-stretch, not a resample: 0.5x to 2x with the pitch held. It is the
+  one stage that changes how many frames there are, which is why the position readout counts
+  the *track's* own time and not device frames.
+- **Crossfade**, 1 to 12 seconds, as a real overlap: a second decode path brings the incoming
+  track to the device's format and the two are mixed on an equal-power curve, so the loudness
+  holds across the join. Both tracks have to be on one device clock — an exclusive stream
+  cannot change rate under a playing buffer — and a next track at another rate takes the
+  existing format-switch path instead.
+- **Honesty**, which is the part that matters: `DspChain::is_bypass` is a third condition in
+  `bit_perfect_active`, and it reports false while a filter is still ramping back to flat as
+  well as while one is engaged. A crossfade takes the claim off for the length of the
+  transition. The master switch sets every stage neutral rather than skipping the chain, so a
+  bypass is a bypass.
+- **The panel**, `src/lib/dsp/`, rendered in two places from one component: the DSP page
+  in Settings, and under the stage in the full-screen player. Ten faders, a preamp, four knobs
+  and a tempo knob with its steppers, a drawn response curve, and thirteen presets.
+- **The indicator lamps**, `src/lib/dsp/Led.svelte`: one beside the equaliser, tone and
+  limiter switches and the crossfade heading, and one set into the player's surface under the
+  sound key, which is the only one visible with the panel shut. Each reports whether its stage
+  is in the path, and each takes a colour of its own (`ui.led_*` in the settings file). They
+  are appearance, not processing — see `docs/settings.md`.
+
+What is not:
+
+- **ReplayGain.** Nothing reads the tags and nothing applies a gain from them.
+- **Parametric mode.** The band centres and Q are fixed; only the gains move.
+- **A draggable curve.** The curve under the faders is a readout. It is drawn from the same
+  cookbook formulae the engine builds its coefficients from, so it is the shape being heard —
+  but dragging it would be a second way of setting the same ten numbers, and it should agree
+  with the first way before it exists.
+- **The windowed-sinc resampler.** Shared mode is still linear interpolation.
+
+Headless: biquad magnitudes are asserted against the analytic figures at every band, gain and
+rate (and every band is checked for pole stability); each stage is asserted to be
+sample-identical when neutral; the chain is asserted not to claim a bypass while ramping; and
+two end-to-end renders through the file sink check that a preamp actually changes the samples
+*and* takes the claim off, and that a crossfade comes out shorter than the two tracks butted
+together by the length of the fade.
+
 ## Phase 6 — Queue, playlists, OS integration
 
 - Play queue — explicit and user-edited, replacing the phase-4 stand-in list; the shuffle and

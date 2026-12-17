@@ -22,6 +22,7 @@
   import { playlist } from './lib/stores/playlist.svelte';
   import { library } from './lib/stores/library.svelte';
   import { settings } from './lib/stores/settings.svelte';
+  import { dsp } from './lib/stores/dsp.svelte';
   import { ui } from './lib/stores/ui.svelte';
   import { tokenMs } from './lib/tokens';
   import { suppressNativeContextMenu } from './lib/contextmenu';
@@ -68,6 +69,15 @@
   // defaults in place and the UI still works.
   $effect(() => {
     settings.load();
+  });
+
+  // The DSP settings come from the same file through a store of their own, for
+  // the reason the Rust side gives them their own command: they change while a
+  // control is being dragged, and they have no business sharing a write path
+  // with the appearance. Fetched here so the panel is never a frame of
+  // defaults, wherever it is opened from.
+  $effect(() => {
+    dsp.load();
   });
 
   // The only place the appearance attributes are written. Reading the four axes

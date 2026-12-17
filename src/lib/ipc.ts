@@ -63,7 +63,21 @@ export interface UiSettings {
   seek_style: SeekStyleId;
   footer_art_disc: boolean;
   icon_colors: boolean;
+  /** Whether the brand mark holds still rather than breathing through its
+   *  colours. Named for the off state so an absent field means the shipped
+   *  behaviour — the mark ships lit. */
+  pulse_breath_off: boolean;
   accent: string | null;
+  /** Indicator-lamp colours as `#rrggbb`, or null for the shipped colour.
+   *
+   *  Appearance rather than processing, which is why they are here and not in
+   *  `DspSettings`: a lamp reports what the chain has switched on, and its hue
+   *  changes nothing about the audio. Keeping them out of `dsp` also keeps a
+   *  colour pick off the write path that rebuilds filter coefficients. */
+  led_eq: string | null;
+  led_tone: string | null;
+  led_limiter: string | null;
+  led_crossfade: string | null;
 }
 
 /** What `set_ui_settings` managed to apply outside the document.
@@ -258,6 +272,37 @@ export interface Settings {
   library: LibrarySettings;
   window: WindowSettings;
   lyrics: LyricsSettings;
+  dsp: DspSettings;
+}
+
+/** Every DSP setting, as the Rust side stores them. Mirrors
+ *  `audio::dsp::DspConfig`, which is where the ranges and the meaning of each
+ *  field live.
+ *
+ *  Gains are decibels, ±12. `balance` is -1 (hard left) to 1, `stereo_expand`
+ *  0 to 1, `tempo` a playback rate from 0.5x to 2x with the pitch held, and
+ *  `crossfade_ms` a length with 0 for off.
+ *
+ *  `bands_db` is ten entries, low to high — the ISO octave centres from 31 Hz
+ *  to 16 kHz. A plain array rather than a tuple because that is what serde
+ *  makes of a `[f32; 10]`; the Rust side is the one that enforces the length.
+ *
+ *  `enabled` is the master switch and gates everything below it. None of this
+ *  is a claim about what is *audible*: the engine decides that, and reports
+ *  the consequence through `bit_perfect` in the player snapshot. */
+export interface DspSettings {
+  enabled: boolean;
+  eq_enabled: boolean;
+  preamp_db: number;
+  bands_db: number[];
+  tone_enabled: boolean;
+  bass_db: number;
+  treble_db: number;
+  limiter: boolean;
+  balance: number;
+  stereo_expand: number;
+  tempo: number;
+  crossfade_ms: number;
 }
 
 /** Playback state as reported by the engine. Never inferred in the UI. */
@@ -357,6 +402,10 @@ interface Commands {
   set_last_folder: { args: { path: string }; returns: void };
   set_window_settings: { args: { window: WindowSettings }; returns: void };
   set_lyrics_settings: { args: { lyrics: LyricsSettings }; returns: void };
+  /** Replace the DSP settings: persisted, and applied inside the running
+   *  stream. Sent while a slider is being dragged, so the handler is thin and
+   *  a write that changes nothing is dropped on the Rust side. */
+  set_dsp_settings: { args: { dsp: DspSettings }; returns: void };
   /** Scan one audio file (embedded tag and/or `.lrc` sidecar) for lyrics. */
   lyrics_scan: { args: { path: string }; returns: LyricsResult };
   /** Look a track up on LRCLIB and save the lyrics into its file. */
@@ -460,6 +509,7 @@ export const ipc = {
   setLastFolder: (path: string) => call('set_last_folder', { path }),
   setWindowSettings: (window: WindowSettings) => call('set_window_settings', { window }),
   setLyricsSettings: (lyrics: LyricsSettings) => call('set_lyrics_settings', { lyrics }),
+  setDspSettings: (dsp: DspSettings) => call('set_dsp_settings', { dsp }),
   scanLyrics: (path: string) => call('lyrics_scan', { path }),
   fetchLyrics: (path: string) => call('lyrics_fetch_and_embed', { path }),
 

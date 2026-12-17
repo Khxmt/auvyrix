@@ -36,6 +36,8 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 use super::decoder::{DecodedBlock, Decoder, SourceSpec};
+use super::dsp::crossfade::Fade;
+use super::dsp::{DspChain, DspConfig};
 use super::output::{
     encode_f32_into, encode_i32_into, i32_to_f32, smallest_format_for_bits, AudioSink,
     SampleFormat, StreamFormat,
@@ -46,6 +48,11 @@ use super::ring::{self, Producer};
 /// How much audio the ring holds. Long enough to absorb a slow decode or a
 /// scheduling hiccup, short enough that a seek does not have to discard much.
 const RING_SECONDS: f64 = 0.5;
+
+/// Frames of silence produced at a time while a crossfade outlives the track
+/// it is fading out of. A block rather than the whole remainder: the ring
+/// still has to be able to refuse it.
+const SILENCE_BLOCK_FRAMES: u64 = 2048;
 
 /// Engine wake-up interval while audio is flowing. The ring is topped up on
 /// every tick, so this bounds how late a refill can be.
@@ -173,6 +180,11 @@ pub enum EngineCommand {
     /// Apply new output settings: reopen the stream at the heard position
     /// if a track is loaded, otherwise take effect on the next load.
     SetOutput(OutputConfig),
+    /// Apply new DSP settings. Takes effect on the next decoded block —
+    /// filters ramp onto their new coefficients rather than stepping, so a
+    /// dragged slider is heard moving and never clicks. No reopen: the chain
+    /// sits inside the stream, not around it.
+    SetDsp(DspConfig),
     /// Name the track to transition into gaplessly at the end of the
     /// current one (`None` clears the hint). The queue proper is phase 6;
     /// this is only the frontend telling the engine what it already knows
@@ -339,6 +351,17 @@ struct Worker {
     /// for the ring-tail's worth of audio after a gapless swap).
     source_spec: Option<SourceSpec>,
 
+    /// Everything that happens to the samples between the resampler and the
+    /// device. Neutral by default, and a genuine bypass while it is — see
+    /// [`DspChain::is_bypass`], which the bit-perfect claim reads.
+    dsp: DspChain,
+    /// The incoming track and the curve, while a crossfade is in flight.
+    crossfade: Option<Crossfade>,
+    /// Device-format floats decoded ahead of the current track: what the
+    /// incoming side of a crossfade had buffered when the fade ended.
+    /// Drained before anything new is decoded.
+    carry: Vec<f32>,
+
     /// Float scratch: channel-mapped input, resampler output, and the
     /// i32→f32 conversion staging for integer sources on the float path.
     mapped: Vec<f32>,
@@ -348,21 +371,69 @@ struct Worker {
     /// we have got.
     pending: Vec<u8>,
     pending_at: usize,
+    /// Encode scratch. Device bytes are built here and appended to
+    /// `pending`, because one call can produce two blocks — the tempo
+    /// stage's tail and then the next track's first block — and the
+    /// encoders each clear what they are given.
+    encoded: Vec<u8>,
+    /// Frames of the track's own time that `pending` carries. Equal to its
+    /// frame count unless the tempo stage is engaged, which is the whole
+    /// reason it is counted separately: at 1.5x an output frame is 1.5
+    /// frames of the track, and a position readout counting output frames
+    /// would run slow.
+    pending_source_frames: f64,
 
     volume: f32,
     state: PlayState,
     eof: bool,
+    /// The current decoder has reached the end of its track.
+    ///
+    /// Kept rather than re-asked, because the end of a track is not one
+    /// event any more: the tempo stage has a tail to push out, a crossfade
+    /// may still be running, and only then is there a next track to swap in.
+    /// Each of those returns to the decode loop, and a decoder is not
+    /// required to answer `next_block` the same way twice once it is done.
+    decoder_eof: bool,
 
     /// Shown-track position at the last load/seek/transition, in seconds.
     base_seconds: f64,
     /// Device frames handed to the ring since the stream opened.
     pushed: u64,
-    /// `pushed` value at which the shown track's audio starts.
-    shown_track_start_pushed: u64,
-    /// Gapless: `pushed` boundary where the next track becomes the shown
-    /// one, and the snapshot to publish when the listener reaches it.
+    /// Frames of *track* time handed to the ring since the stream opened.
+    /// The same number as `pushed` whenever the tempo is 1.0.
+    source_pushed: f64,
+    /// `source_pushed` value at which the shown track's audio starts.
+    shown_track_start_source: f64,
+    /// Gapless and crossfade: the `pushed` boundary where the next track
+    /// becomes the shown one, the `source_pushed` reading there, and the
+    /// snapshot to publish when the listener reaches it.
     boundary_pushed: Option<u64>,
+    boundary_source: f64,
     pending_shown: Option<TrackSnapshot>,
+}
+
+/// The incoming half of a crossfade: a second decode path, producing the
+/// same device format as the outgoing one.
+///
+/// A whole path and not just a decoder, because the incoming track may be at
+/// a different sample rate and channel count and both have to be brought to
+/// the device's format *before* they can be added together. Its own
+/// resampler and its own scratch, therefore — the current track's are busy
+/// with the current track.
+struct Crossfade {
+    decoder: Decoder,
+    spec: SourceSpec,
+    path: PathBuf,
+    resampler: LinearResampler,
+    fade: Fade,
+    /// Device-format floats decoded but not yet mixed.
+    ready: Vec<f32>,
+    scratch_f32: Vec<f32>,
+    mapped: Vec<f32>,
+    chain: Vec<f32>,
+    /// The incoming track ran out before the fade did — a next track shorter
+    /// than the crossfade. The rest of the curve is fed silence.
+    eof: bool,
 }
 
 impl Worker {
@@ -384,18 +455,26 @@ impl Worker {
             resampler: None,
             device_format: None,
             source_spec: None,
+            dsp: DspChain::new(),
+            crossfade: None,
+            carry: Vec::new(),
             mapped: Vec::new(),
             chain: Vec::new(),
             scratch_f32: Vec::new(),
             pending: Vec::new(),
             pending_at: 0,
+            encoded: Vec::new(),
+            pending_source_frames: 0.0,
             volume: 0.75,
             state: PlayState::Stopped,
             eof: false,
+            decoder_eof: false,
             base_seconds: 0.0,
             pushed: 0,
-            shown_track_start_pushed: 0,
+            source_pushed: 0.0,
+            shown_track_start_source: 0.0,
             boundary_pushed: None,
+            boundary_source: 0.0,
             pending_shown: None,
         }
     }
@@ -425,6 +504,7 @@ impl Worker {
             }
             EngineCommand::Seek(seconds) => self.seek(seconds),
             EngineCommand::SetOutput(config) => self.set_output(config),
+            EngineCommand::SetDsp(config) => self.set_dsp(config),
             EngineCommand::SetNext(path) => self.set_next(path),
             EngineCommand::SetVolume(v) => {
                 self.volume = v.clamp(0.0, 1.0);
@@ -464,9 +544,15 @@ impl Worker {
         self.eof = false;
         self.base_seconds = 0.0;
         self.pushed = 0;
-        self.shown_track_start_pushed = 0;
+        self.source_pushed = 0.0;
+        self.shown_track_start_source = 0.0;
         self.boundary_pushed = None;
+        self.boundary_source = 0.0;
         self.pending_shown = None;
+        self.crossfade = None;
+        self.carry.clear();
+        self.decoder_eof = false;
+        self.dsp.reset();
         self.pending.clear();
         self.pending_at = 0;
 
@@ -509,9 +595,15 @@ impl Worker {
         self.eof = false;
         self.base_seconds = 0.0;
         self.pushed = 0;
-        self.shown_track_start_pushed = 0;
+        self.source_pushed = 0.0;
+        self.shown_track_start_source = 0.0;
         self.boundary_pushed = None;
+        self.boundary_source = 0.0;
         self.pending_shown = None;
+        self.crossfade = None;
+        self.carry.clear();
+        self.decoder_eof = false;
+        self.dsp.reset();
 
         *self.shared.track.lock() = None;
         self.shared.position_ms.store(0, Ordering::Relaxed);
@@ -582,9 +674,15 @@ impl Worker {
         self.eof = false;
         self.base_seconds = reached;
         self.pushed = 0;
-        self.shown_track_start_pushed = 0;
+        self.source_pushed = 0.0;
+        self.shown_track_start_source = 0.0;
         self.boundary_pushed = None;
+        self.boundary_source = 0.0;
         self.pending_shown = None;
+        self.crossfade = None;
+        self.carry.clear();
+        self.decoder_eof = false;
+        self.dsp.reset();
         if let Some(spec) = self.source_spec.clone() {
             let track = track_snapshot(&self.current_path.clone(), &spec);
             *self.shared.track.lock() = Some(track);
@@ -667,6 +765,15 @@ impl Worker {
                 if let Some(fmt) = self.device_format {
                     let frame_bytes = fmt.frame_bytes().max(1);
                     self.pushed += (written / frame_bytes) as u64;
+                    // The track's own time moves with it, in proportion to
+                    // how much of the staged block went in: `pending` is
+                    // written over several calls when the ring is nearly
+                    // full, and the position must not jump to the end of a
+                    // block the listener is halfway through.
+                    if !self.pending.is_empty() {
+                        let share = written as f64 / self.pending.len() as f64;
+                        self.source_pushed += self.pending_source_frames * share;
+                    }
                 }
 
                 // Short write means the ring is full; stop until the device
@@ -682,6 +789,7 @@ impl Worker {
 
             self.pending.clear();
             self.pending_at = 0;
+            self.pending_source_frames = 0.0;
 
             if !self.decode_into_pending() {
                 return;
@@ -692,89 +800,351 @@ impl Worker {
     /// Decode one block into `pending` (device-format bytes). Returns false
     /// at end of stream or on a fatal error.
     ///
-    /// At end of stream, if the next track can continue on the same device
-    /// clock, its pre-opened decoder is swapped in and decoding continues
-    /// into the same ring — that is the gapless transition: the previous
-    /// track's tail and this track's head are contiguous in the ring, and
-    /// the device never starves.
+    /// The end of a track is a sequence rather than an event. In order: what
+    /// the tempo stage is still holding, then the rest of a crossfade that
+    /// outlived its outgoing track, then the pre-opened next decoder swapped
+    /// in on the same stream — that last one is the gapless transition, where
+    /// the old track's tail and the new track's head are contiguous in the
+    /// ring and the device never starves. Only when none of those apply is
+    /// the stream over.
     fn decode_into_pending(&mut self) -> bool {
+        // Whatever the incoming side of a finished crossfade had already
+        // decoded goes out first, or the transition would skip it.
+        if !self.carry.is_empty() {
+            let Some(fmt) = self.device_format else { return false };
+            let mut carried = std::mem::take(&mut self.carry);
+            self.encode_device_floats(&mut carried, fmt);
+            carried.clear();
+            self.carry = carried;
+            return true;
+        }
+
         loop {
-            let (Some(decoder), Some(fmt), Some(spec)) =
-                (self.decoder.as_mut(), self.device_format, self.source_spec.clone())
-            else {
+            let (Some(fmt), Some(spec)) = (self.device_format, self.source_spec.clone()) else {
                 return false;
             };
-            let volume = self.volume;
+
+            self.maybe_begin_crossfade(fmt, &spec);
+
+            if self.decoder_eof {
+                if self.flush_dsp_tail(fmt) {
+                    return true;
+                }
+                if self.fade_against_silence(fmt) {
+                    return true;
+                }
+                if self.finish_crossfade() {
+                    continue;
+                }
+                if self.try_swap_to_next_same_stream() {
+                    continue;
+                }
+                self.eof = true;
+                return false;
+            }
+
+            let Some(decoder) = self.decoder.as_mut() else { return false };
 
             let block = match decoder.next_block() {
                 Ok(Some(block)) => block,
                 Ok(None) => {
-                    if self.try_swap_to_next_same_stream() {
-                        continue;
-                    }
-                    self.eof = true;
-                    return false;
+                    self.decoder_eof = true;
+                    continue;
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "decode failed, stopping the track");
+                    self.decoder_eof = true;
                     self.eof = true;
                     return false;
                 }
             };
 
             // The integer pass-through: native integer samples, unity gain,
-            // no channel remap, native rate, integer device format. Every
-            // clause matters — dropping any one of them means a float (or
-            // resampling, or remapping) stage touched the samples, and
-            // `publish_bit_perfect` accounts for each the same way.
+            // no channel remap, native rate, integer device format, every
+            // DSP stage neutral, and no transition in flight. Every clause
+            // matters — dropping any one of them means a float (or
+            // resampling, or a filter, or a second track) touched the
+            // samples, and `publish_bit_perfect` accounts for each the same
+            // way. The empty-buffer clause is the odd one out: it is not
+            // about the audio but about the encoders, which clear what they
+            // are given, so a block that follows a flushed tail has to take
+            // the appending path instead.
             let integer_passthrough = block.is_integer()
                 && spec.integer_native
                 && fmt.format.is_integer()
                 && fmt.sample_rate == spec.sample_rate
                 && fmt.channels == spec.channels
-                && volume == 1.0;
+                && self.volume == 1.0
+                && self.dsp.is_bypass()
+                && self.crossfade.is_none()
+                && self.pending.is_empty();
 
+            let mut floats = false;
             match block {
                 DecodedBlock::Integer(samples) if integer_passthrough => {
+                    self.pending_source_frames +=
+                        (samples.len() / usize::from(fmt.channels.max(1))) as f64;
                     encode_i32_into(samples, fmt.format, &mut self.pending);
                 }
                 DecodedBlock::Integer(samples) => {
-                    // Float path for an integer source (gain, remap, or a
-                    // float device): convert on this thread, where it is
-                    // allowed to cost something. The conversion is exact
-                    // for 16/24-bit sources; at 32 bits it is lossy, which
-                    // is precisely why it is not the pass-through above.
+                    // Float path for an integer source (gain, remap, a float
+                    // device, or anything in the chain): converted on this
+                    // thread, where it is allowed to cost something. The
+                    // conversion is exact for 16/24-bit sources; at 32 bits
+                    // it is lossy, which is precisely why it is not the
+                    // pass-through above.
                     self.scratch_f32.clear();
                     self.scratch_f32.extend(samples.iter().copied().map(i32_to_f32));
                     let Some(resampler) = self.resampler.as_mut() else { return false };
-                    encode_float_chain(
+                    to_device_floats(
                         &self.scratch_f32,
                         spec.channels,
                         fmt,
                         resampler,
-                        volume,
                         &mut self.mapped,
                         &mut self.chain,
-                        &mut self.pending,
                     );
+                    floats = true;
                 }
                 DecodedBlock::Float(samples) => {
                     let Some(resampler) = self.resampler.as_mut() else { return false };
-                    encode_float_chain(
+                    to_device_floats(
                         samples,
                         spec.channels,
                         fmt,
                         resampler,
-                        volume,
                         &mut self.mapped,
                         &mut self.chain,
-                        &mut self.pending,
                     );
+                    floats = true;
                 }
+            }
+
+            if floats {
+                // Out of the field and back again, so the chain and the
+                // crossfade can borrow the rest of `self` while they work on
+                // it. A `Vec` swap, not a copy.
+                let mut produced = std::mem::take(&mut self.chain);
+                self.mix_crossfade(&mut produced, fmt);
+                self.encode_device_floats(&mut produced, fmt);
+                produced.clear();
+                self.chain = produced;
+                self.finish_crossfade();
             }
 
             return true;
         }
+    }
+
+    /// Run `floats` through the chain, apply the level, and append the
+    /// device bytes to `pending`.
+    ///
+    /// Appended rather than written, because one pass of the decode loop can
+    /// produce two blocks — the tempo stage's tail and then the next track's
+    /// first block — and `encode_f32_into` clears what it is given.
+    fn encode_device_floats(&mut self, floats: &mut Vec<f32>, fmt: StreamFormat) {
+        if floats.is_empty() {
+            return;
+        }
+        let channels = usize::from(fmt.channels.max(1));
+        // Counted before the chain runs, not after: what goes in is the
+        // track's own time, what comes out is the device's, and the tempo
+        // stage is the difference between them.
+        self.pending_source_frames += (floats.len() / channels) as f64;
+
+        self.dsp.process(floats);
+
+        // Level last, so it applies to exactly what reaches the device.
+        if self.volume != 1.0 {
+            for sample in floats.iter_mut() {
+                *sample *= self.volume;
+            }
+        }
+
+        encode_f32_into(floats, fmt.format, &mut self.encoded);
+        self.pending.extend_from_slice(&self.encoded);
+    }
+
+    /// Push out the fragments the tempo stage is still holding at the end of
+    /// a track. Returns whether anything came out.
+    ///
+    /// Not counted as track time: these frames were counted when they went
+    /// into the stage. Skipped entirely during a crossfade — the fade is
+    /// already carrying the join, and a tail arriving beside it at full level
+    /// would be heard over the top of it.
+    fn flush_dsp_tail(&mut self, fmt: StreamFormat) -> bool {
+        if self.crossfade.is_some() {
+            return false;
+        }
+        let mut tail = std::mem::take(&mut self.chain);
+        tail.clear();
+        let produced = self.dsp.flush(&mut tail) > 0;
+        if produced {
+            if self.volume != 1.0 {
+                for sample in tail.iter_mut() {
+                    *sample *= self.volume;
+                }
+            }
+            encode_f32_into(&tail, fmt.format, &mut self.encoded);
+            self.pending.extend_from_slice(&self.encoded);
+        }
+        tail.clear();
+        self.chain = tail;
+        produced
+    }
+
+    /// Start a crossfade if the current track is within one of its end and a
+    /// next track is pre-opened and compatible.
+    fn maybe_begin_crossfade(&mut self, fmt: StreamFormat, spec: &SourceSpec) {
+        if self.crossfade.is_some() || self.decoder_eof || self.next_decoder.is_none() {
+            return;
+        }
+        let frames = self.dsp.config().crossfade_frames(fmt.sample_rate);
+        if frames == 0 || spec.duration <= 0.0 || spec.sample_rate == 0 {
+            return;
+        }
+
+        // A crossfade needs both tracks on one device clock, for the same
+        // reason the gapless swap does: an exclusive stream cannot change
+        // rate under a playing buffer, and these two have to be added
+        // together inside one. A next track at another rate takes the
+        // format-switch path instead — a gap, but the right audio.
+        let next_rate = self.next_decoder.as_ref().map_or(0, |d| d.spec().sample_rate);
+        if !can_continue_same_stream(fmt, next_rate) {
+            return;
+        }
+
+        // The fade is a length of device time; how much of the *track* that
+        // is depends on the tempo.
+        let fade_seconds =
+            frames as f64 / f64::from(fmt.sample_rate) * f64::from(self.dsp.time_ratio());
+        let Some(decoder) = self.decoder.as_ref() else { return };
+        let decoded = decoder.frames_emitted() as f64 / f64::from(spec.sample_rate);
+        if spec.duration - decoded > fade_seconds {
+            return;
+        }
+
+        let decoder = self.next_decoder.take().expect("checked above");
+        let next_spec = decoder.spec().clone();
+        let path = self.next_path.take().unwrap_or_default();
+        let resampler = LinearResampler::new(fmt.channels, next_spec.sample_rate, fmt.sample_rate);
+
+        // The incoming track's own time starts here, at the first sample of
+        // it that anybody hears. What the *screen* says changes later — see
+        // `finish_crossfade`.
+        self.boundary_source = self.source_pushed;
+
+        tracing::debug!(
+            ms = self.dsp.config().crossfade_ms,
+            into = %path.display(),
+            "crossfade started"
+        );
+
+        self.crossfade = Some(Crossfade {
+            decoder,
+            spec: next_spec,
+            path,
+            resampler,
+            fade: Fade::new(frames),
+            ready: Vec::new(),
+            scratch_f32: Vec::new(),
+            mapped: Vec::new(),
+            chain: Vec::new(),
+            eof: false,
+        });
+        // Two tracks added together is processing, so the claim comes off for
+        // the length of the transition and goes back on by itself after it.
+        self.publish_bit_perfect();
+    }
+
+    /// Mix the incoming track into `block`, following the curve.
+    fn mix_crossfade(&mut self, block: &mut [f32], fmt: StreamFormat) {
+        let channels = usize::from(fmt.channels.max(1));
+        let Some(crossfade) = self.crossfade.as_mut() else { return };
+        if block.is_empty() {
+            return;
+        }
+
+        crossfade.fill(block.len(), fmt);
+        let wanted = block.len();
+        if crossfade.ready.len() < wanted {
+            // The incoming track ended inside the fade — a next track shorter
+            // than the crossfade. The rest of the curve is fed silence, so
+            // the outgoing track still finishes on its own shape instead of
+            // being cut.
+            crossfade.ready.resize(wanted, 0.0);
+        }
+        crossfade.fade.mix(block, &crossfade.ready[..wanted], channels);
+        crossfade.ready.drain(..wanted);
+    }
+
+    /// Carry a fade whose outgoing track has already ended through to its
+    /// finish, against silence. Returns whether it produced a block.
+    ///
+    /// Without this the incoming track would jump from wherever the curve had
+    /// got to straight up to full level, which is the click the fade exists
+    /// to avoid.
+    fn fade_against_silence(&mut self, fmt: StreamFormat) -> bool {
+        let Some(crossfade) = self.crossfade.as_ref() else { return false };
+        if crossfade.fade.is_done() {
+            return false;
+        }
+        let channels = usize::from(fmt.channels.max(1));
+        let frames = crossfade.fade.remaining().min(SILENCE_BLOCK_FRAMES) as usize;
+        if frames == 0 {
+            return false;
+        }
+
+        let mut block = std::mem::take(&mut self.chain);
+        block.clear();
+        block.resize(frames * channels, 0.0);
+        self.mix_crossfade(&mut block, fmt);
+        self.encode_device_floats(&mut block, fmt);
+        block.clear();
+        self.chain = block;
+        true
+    }
+
+    /// Make the incoming track the current one, once its fade is over.
+    /// Returns whether it did.
+    fn finish_crossfade(&mut self) -> bool {
+        if !self.crossfade.as_ref().is_some_and(|c| c.fade.is_done()) {
+            return false;
+        }
+        let Some(crossfade) = self.crossfade.take() else { return false };
+
+        tracing::debug!(path = %crossfade.path.display(), "crossfade finished");
+
+        self.current_path = crossfade.path;
+        self.source_spec = Some(crossfade.spec);
+        self.decoder = Some(crossfade.decoder);
+        self.resampler = Some(crossfade.resampler);
+
+        // The screen changes over here, at the end of the fade, and not at the
+        // start of it where the incoming track's audio actually began.
+        //
+        // During a fade both tracks are playing but only one of them is the
+        // one this engine can act on: `decoder`, `current_path` and everything
+        // a seek touches are still the outgoing track's until this moment.
+        // Showing the incoming title any earlier would put a seek bar on
+        // screen that belongs to a track the engine would not seek — drag it
+        // and the *other* track would jump. So the title and the seek bar
+        // change together, when they become true together.
+        //
+        // The position is still right: `boundary_source` was recorded when the
+        // fade began, so the incoming track's readout picks up a fade's worth
+        // in, which is exactly how far into it the listener is.
+        if let Some(spec) = self.source_spec.as_ref() {
+            self.boundary_pushed = Some(self.pushed);
+            self.pending_shown = Some(track_snapshot(&self.current_path, spec));
+        }
+        // Whatever it had decoded past the end of the fade: encoded first,
+        // before anything else is pulled from the decoder it came from.
+        self.carry = crossfade.ready;
+        self.decoder_eof = crossfade.eof;
+        self.eof = false;
+        self.publish_bit_perfect();
+        true
     }
 
     /// Output frames written but not yet consumed by the device.
@@ -792,13 +1162,24 @@ impl Worker {
     }
 
     /// Position within the *shown* track that the listener has reached.
+    ///
+    /// Measured in the track's own time rather than in device frames,
+    /// because the tempo stage makes the two differ: at 1.5x, three frames
+    /// of the track become two frames at the device, and a readout counting
+    /// what the device consumed would report a track running slow. Only the
+    /// ring's backlog is converted with the *current* ratio, so changing the
+    /// tempo can shift the readout by at most a ring — half a second — and
+    /// never rescales the minutes already played.
     fn heard_position_seconds(&self) -> f64 {
         let Some(fmt) = self.device_format else { return self.base_seconds };
         if fmt.sample_rate == 0 {
             return self.base_seconds;
         }
-        let within = self.heard_total_frames().saturating_sub(self.shown_track_start_pushed);
-        self.base_seconds + within as f64 / f64::from(fmt.sample_rate)
+        let ratio = f64::from(self.dsp.time_ratio());
+        let backlog = self.ring_backlog_frames() as f64 * ratio;
+        let heard = (self.source_pushed - backlog).max(0.0);
+        let within = (heard - self.shown_track_start_source).max(0.0);
+        self.base_seconds + within / f64::from(fmt.sample_rate)
     }
 
     /// Report where the listener actually is, not where decoding has reached.
@@ -820,12 +1201,13 @@ impl Worker {
     /// *heard* position crosses the same boundary, or the seek bar would
     /// jump to the new track while the old one is still audible.
     fn publish_shown_track(&mut self) {
-        let (Some(boundary), Some(track)) = (self.boundary_pushed, self.pending_shown.take())
-        else {
-            return;
-        };
+        // Taken one at a time, and the boundary read first: a `take` inside a
+        // tuple pattern runs before the pattern can fail, and a snapshot taken
+        // out for a boundary that is not there would be dropped on the floor.
+        let Some(boundary) = self.boundary_pushed else { return };
+        let Some(track) = self.pending_shown.take() else { return };
         if self.heard_total_frames() >= boundary {
-            self.shown_track_start_pushed = boundary;
+            self.shown_track_start_source = self.boundary_source;
             self.base_seconds = 0.0;
             self.boundary_pushed = None;
             self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
@@ -841,14 +1223,35 @@ impl Worker {
     fn publish_bit_perfect(&self) {
         let capable = self.sink.as_ref().is_some_and(|s| s.can_be_bit_perfect());
         let resampler_bypass = self.resampler.as_ref().is_some_and(|r| r.is_bypass());
+        // A crossfade is two tracks added together, which is processing by
+        // any definition — so the claim comes off for the length of the
+        // transition and goes back on by itself when it ends.
+        let dsp_bypass = self.dsp.is_bypass() && self.crossfade.is_none();
         let active = match &self.source_spec {
-            Some(spec) => {
-                bit_perfect_active(capable, spec, self.device_format, self.volume, resampler_bypass)
-            }
+            Some(spec) => bit_perfect_active(
+                capable,
+                spec,
+                self.device_format,
+                self.volume,
+                resampler_bypass,
+                dsp_bypass,
+            ),
             None => false,
         };
 
         self.shared.bit_perfect.store(active, Ordering::Relaxed);
+    }
+
+    /// Apply new DSP settings.
+    ///
+    /// No reopen and no flush: the chain lives inside the stream, and its
+    /// filters ramp onto the new coefficients over about 20 ms, so a slider
+    /// being dragged is heard moving rather than clicking its way across. The
+    /// bit-perfect claim is republished because the chain is one of the three
+    /// things it rests on.
+    fn set_dsp(&mut self, config: DspConfig) {
+        self.dsp.set_config(config);
+        self.publish_bit_perfect();
     }
 
     /// Apply new output settings. With a track loaded, reopen the stream
@@ -919,6 +1322,7 @@ impl Worker {
         // Snapshot the boundary before any frame of the new track is pushed:
         // everything already pushed belongs to the old track.
         self.boundary_pushed = Some(self.pushed);
+        self.boundary_source = self.source_pushed;
         self.pending_shown = Some(track_snapshot(&path, &spec));
 
         self.current_path = path;
@@ -930,6 +1334,7 @@ impl Worker {
         self.resampler =
             Some(LinearResampler::new(devfmt.channels, spec.sample_rate, devfmt.sample_rate));
         self.eof = false;
+        self.decoder_eof = false;
         true
     }
 
@@ -950,11 +1355,17 @@ impl Worker {
             return false;
         }
 
-        self.pushed = 0;
-        self.shown_track_start_pushed = 0;
         self.base_seconds = 0.0;
+        self.pushed = 0;
+        self.source_pushed = 0.0;
+        self.shown_track_start_source = 0.0;
         self.boundary_pushed = None;
+        self.boundary_source = 0.0;
         self.pending_shown = None;
+        self.crossfade = None;
+        self.carry.clear();
+        self.decoder_eof = false;
+        self.dsp.reset();
         self.eof = false;
         self.pending.clear();
         self.pending_at = 0;
@@ -1090,6 +1501,10 @@ impl Worker {
                         spec.sample_rate,
                         negotiated.sample_rate,
                     ));
+                    // Filter state is per channel and the smoothing rate is
+                    // per sample rate, so the chain is sized here, with the
+                    // stream, and never from the block loop.
+                    self.dsp.prepare(negotiated.sample_rate, negotiated.channels);
                     self.publish_output_facts();
                     return Ok(negotiated);
                 }
@@ -1140,6 +1555,57 @@ impl Worker {
     }
 }
 
+impl Crossfade {
+    /// Decode and convert until `ready` holds at least `wanted` samples, or
+    /// the incoming track runs out.
+    fn fill(&mut self, wanted: usize, fmt: StreamFormat) {
+        while self.ready.len() < wanted && !self.eof {
+            let block = match self.decoder.next_block() {
+                Ok(Some(block)) => block,
+                Ok(None) => {
+                    self.eof = true;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "the incoming track failed to decode; finishing the fade against silence"
+                    );
+                    self.eof = true;
+                    break;
+                }
+            };
+
+            match block {
+                DecodedBlock::Integer(samples) => {
+                    self.scratch_f32.clear();
+                    self.scratch_f32.extend(samples.iter().copied().map(i32_to_f32));
+                    to_device_floats(
+                        &self.scratch_f32,
+                        self.spec.channels,
+                        fmt,
+                        &mut self.resampler,
+                        &mut self.mapped,
+                        &mut self.chain,
+                    );
+                }
+                DecodedBlock::Float(samples) => {
+                    to_device_floats(
+                        samples,
+                        self.spec.channels,
+                        fmt,
+                        &mut self.resampler,
+                        &mut self.mapped,
+                        &mut self.chain,
+                    );
+                }
+            }
+
+            self.ready.extend_from_slice(&self.chain);
+        }
+    }
+}
+
 /// The format to *ask* for when opening `spec`.
 ///
 /// An integer-native source asks for its exact depth (the exclusive backend
@@ -1172,7 +1638,9 @@ fn can_continue_same_stream(device_format: StreamFormat, next_rate: u32) -> bool
 /// 1. The backend can be bit-perfect and exclusive is engaged (shared mode
 ///    traverses the Windows mixer and fails here unconditionally).
 /// 2. The DSP chain is fully bypassed: the source decoded natively as
-///    integer, unity gain, no resampling, no channel remap.
+///    integer, unity gain, no resampling, no channel remap, and every stage
+///    of `dsp` neutral *and settled* — a filter still ramping back towards
+///    flat is still filtering.
 /// 3. The device accepted the source's exact rate, channel count, and
 ///    bit depth.
 ///
@@ -1186,11 +1654,13 @@ fn bit_perfect_active(
     negotiated: Option<StreamFormat>,
     volume: f32,
     resampler_bypass: bool,
+    dsp_bypass: bool,
 ) -> bool {
     capable
         && spec.integer_native
         && volume == 1.0
         && resampler_bypass
+        && dsp_bypass
         && negotiated.is_some_and(|f| {
             f.format.is_integer()
                 && f.format.bits() == spec.bit_depth
@@ -1199,33 +1669,23 @@ fn bit_perfect_active(
         })
 }
 
-/// The float chain: channel-map, resample, apply gain, encode to device
-/// bytes. Any block that goes through here is, by construction, not a
-/// bit-perfect candidate — which is why `publish_bit_perfect` mirrors
-/// every clause of the integer pass-through test in
-/// `decode_into_pending`.
-#[allow(clippy::too_many_arguments)]
-fn encode_float_chain(
+/// Channel-map and resample `src` into `chain`: the device's layout and rate,
+/// but still floats.
+///
+/// Everything that follows — the DSP chain, the level, the encoder — works on
+/// what this produces, and anything that goes through here is by construction
+/// not a bit-perfect candidate, which is why `publish_bit_perfect` mirrors
+/// every clause of the integer pass-through test in `decode_into_pending`.
+fn to_device_floats(
     src: &[f32],
     src_channels: u16,
     device_format: StreamFormat,
     resampler: &mut LinearResampler,
-    volume: f32,
     mapped: &mut Vec<f32>,
     chain: &mut Vec<f32>,
-    out: &mut Vec<u8>,
 ) {
     map_channels(src, src_channels, device_format.channels, mapped);
     resampler.process(mapped, chain);
-
-    // Gain last, so it applies to exactly what reaches the device.
-    if volume != 1.0 {
-        for sample in chain.iter_mut() {
-            *sample *= volume;
-        }
-    }
-
-    encode_f32_into(chain, device_format.format, out);
 }
 
 /// Snapshot for a path/spec pair (phase 3 fills artist/album from tags).
@@ -1753,6 +2213,132 @@ mod null_and_gapless {
         );
     }
 
+    /// The DSP chain in the path, rendered end to end.
+    ///
+    /// Two things have to be true at once for the chain to be wired in
+    /// honestly, and one without the other is a bug the unit tests cannot
+    /// see: the samples must actually change, and the claim must come off.
+    #[test]
+    fn a_dsp_stage_changes_the_samples_and_takes_the_claim_with_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source_path = dir.path().join("source.wav");
+        let out_path = dir.path().join("rendered.wav");
+        let frames = 44_100 / 2;
+        write_pattern_wav(&source_path, 44_100, 2, 16, frames);
+
+        let engine = Engine::spawn_with_file_sink(out_path.clone());
+        engine.send(EngineCommand::SetVolume(1.0)).expect("sending SetVolume");
+        // A preamp alone: no filter to ring, no tempo to resample, so the
+        // output is the source at a known gain and nothing else.
+        engine
+            .send(EngineCommand::SetDsp(DspConfig {
+                eq_enabled: true,
+                preamp_db: -6.0,
+                ..DspConfig::default()
+            }))
+            .expect("sending SetDsp");
+        engine.send(EngineCommand::Load { path: source_path, play: true }).expect("sending Load");
+
+        let playing = wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .expect("the track never loaded");
+        assert!(
+            !playing.bit_perfect,
+            "a preamp in the path is not bit-perfect, whatever the device accepted"
+        );
+
+        wait_for(&engine, Duration::from_secs(30), |s| s.state == PlayState::Stopped)
+            .expect("the render never finished");
+        drop(engine);
+
+        let (rate, channels, bits, data) = read_output_wav(&out_path);
+        assert_eq!((rate, channels, bits), (44_100, 2, 16));
+
+        let expected = expected_samples(16, frames as usize * 2);
+        let rendered = output_samples(&data, 16);
+        assert_eq!(rendered.len(), expected.len(), "a gain must not change the length");
+
+        // -6 dB is half, and the pattern is loud enough that halving it is
+        // unambiguous. Compared loosely: the sample path is float here, and
+        // the point is that the stage ran, not that it rounded a particular
+        // way.
+        let gain = 10.0_f64.powf(-6.0 / 20.0);
+        let mut checked = 0;
+        for (got, want) in rendered.iter().zip(&expected) {
+            let target = *want as f64 * gain;
+            if target.abs() < 64.0 {
+                continue;
+            }
+            assert!(
+                (*got as f64 - target).abs() < target.abs() * 0.02 + 2.0,
+                "sample {got} is not {target:.1}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 1000, "the pattern gave too few loud samples to judge by");
+    }
+
+    /// A crossfade renders as an overlap, not as a join.
+    ///
+    /// The length is the proof and it needs no ear: two tracks butted
+    /// together are as long as both of them, and two tracks crossfaded are
+    /// shorter by the length of the fade, because the fade is time they
+    /// spend on top of each other.
+    #[test]
+    fn a_crossfade_overlaps_the_two_tracks_rather_than_joining_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a_path = dir.path().join("a.wav");
+        let b_path = dir.path().join("b.wav");
+        let out_path = dir.path().join("rendered.wav");
+        let rate = 44_100_u32;
+        let a_frames = rate * 2;
+        let b_frames = rate * 2;
+        let fade_ms = 1000_u32;
+        write_pattern_wav(&a_path, rate, 2, 16, a_frames);
+        write_pattern_wav(&b_path, rate, 2, 16, b_frames);
+
+        let engine = Engine::spawn_with_file_sink(out_path.clone());
+        engine.send(EngineCommand::SetVolume(1.0)).expect("sending SetVolume");
+        engine
+            .send(EngineCommand::SetDsp(DspConfig {
+                crossfade_ms: fade_ms,
+                ..DspConfig::default()
+            }))
+            .expect("sending SetDsp");
+
+        // Loaded paused and the next track named before play, for the same
+        // reason as the gapless test: the file render is unpaced and would
+        // otherwise sometimes reach the end of A before the hint arrived.
+        engine.send(EngineCommand::Load { path: a_path, play: false }).expect("sending Load");
+        wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .expect("track A never loaded");
+        engine.send(EngineCommand::SetNext(Some(b_path))).expect("sending SetNext");
+        engine.send(EngineCommand::Play).expect("sending Play");
+
+        wait_for(&engine, Duration::from_secs(60), |s| s.state == PlayState::Stopped)
+            .expect("the render never finished");
+        drop(engine);
+
+        let (out_rate, channels, bits, data) = read_output_wav(&out_path);
+        assert_eq!((out_rate, channels, bits), (rate, 2, 16));
+
+        let rendered_frames = (data.len() / 4) as u32;
+        let butted = a_frames + b_frames;
+        let overlapped = butted - rate * fade_ms / 1000;
+
+        assert!(
+            rendered_frames < butted - rate / 4,
+            "rendered {rendered_frames} frames: no overlap happened at all"
+        );
+        // Within a tenth of a second of the arithmetic. The fade starts at a
+        // block boundary rather than at an exact sample, so the overlap is
+        // the length asked for give or take one decoded block.
+        let slack = rate / 10;
+        assert!(
+            rendered_frames.abs_diff(overlapped) < slack,
+            "rendered {rendered_frames} frames, expected about {overlapped}"
+        );
+    }
+
     #[test]
     fn bit_perfect_requires_all_three_conditions() {
         let spec = |bit_depth: u32, integer_native: bool| SourceSpec {
@@ -1765,20 +2351,29 @@ mod null_and_gapless {
         };
         let exact = Some(StreamFormat::new(44_100, 2, SampleFormat::I16));
 
-        assert!(bit_perfect_active(true, &spec(16, true), exact, 1.0, true), "all conditions met");
+        assert!(
+            bit_perfect_active(true, &spec(16, true), exact, 1.0, true, true),
+            "all conditions met"
+        );
 
         // Condition 1: backend capability (shared mode is false here).
-        assert!(!bit_perfect_active(false, &spec(16, true), exact, 1.0, true));
-        // Condition 2: DSP bypass — float source, gain, resampler.
-        assert!(!bit_perfect_active(true, &spec(16, false), exact, 1.0, true));
-        assert!(!bit_perfect_active(true, &spec(16, true), exact, 0.5, true));
-        assert!(!bit_perfect_active(true, &spec(16, true), exact, 1.0, false));
+        assert!(!bit_perfect_active(false, &spec(16, true), exact, 1.0, true, true));
+        // Condition 2: the chain bypassed — float source, gain, resampler,
+        // and anything switched on in `dsp`.
+        assert!(!bit_perfect_active(true, &spec(16, false), exact, 1.0, true, true));
+        assert!(!bit_perfect_active(true, &spec(16, true), exact, 0.5, true, true));
+        assert!(!bit_perfect_active(true, &spec(16, true), exact, 1.0, false, true));
+        assert!(
+            !bit_perfect_active(true, &spec(16, true), exact, 1.0, true, false),
+            "a DSP stage in the path is not bit-perfect, however quiet its effect"
+        );
         // Condition 3: exact rate, channels, depth; integer format.
         assert!(!bit_perfect_active(
             true,
             &spec(16, true),
             Some(StreamFormat::new(48_000, 2, SampleFormat::I16)),
             1.0,
+            true,
             true
         ));
         assert!(!bit_perfect_active(
@@ -1786,6 +2381,7 @@ mod null_and_gapless {
             &spec(16, true),
             Some(StreamFormat::new(44_100, 1, SampleFormat::I16)),
             1.0,
+            true,
             true
         ));
         assert!(
@@ -1794,6 +2390,7 @@ mod null_and_gapless {
                 &spec(16, true),
                 Some(StreamFormat::new(44_100, 2, SampleFormat::I24)),
                 1.0,
+                true,
                 true
             ),
             "a widened depth is exact playback, but not bit-perfect"
@@ -1803,9 +2400,10 @@ mod null_and_gapless {
             &spec(16, true),
             Some(StreamFormat::new(44_100, 2, SampleFormat::F32)),
             1.0,
+            true,
             true
         ));
-        assert!(!bit_perfect_active(true, &spec(16, true), None, 1.0, true));
+        assert!(!bit_perfect_active(true, &spec(16, true), None, 1.0, true, true));
     }
 
     #[test]

@@ -195,6 +195,21 @@
   </SettingRow>
 
   <SettingRow
+    label="Logo breathing"
+    description="Light the pulse mark in the title bar and on the player like an RGB LED: it fades up and down through six colours instead of sitting in the accent. Off leaves it still, in the accent you picked. Reduced motion stops it whichever way this is set."
+  >
+    <SegmentedControl
+      label="Logo breathing"
+      value={settings.pulseBreathOff ? 'off' : 'on'}
+      options={[
+        { value: 'off', label: 'Off' },
+        { value: 'on', label: 'On' }
+      ]}
+      onChange={(v) => settings.setPulseBreathing(v === 'on')}
+    />
+  </SettingRow>
+
+  <SettingRow
     label="UI gradients"
     description="How far the accent ramps across fills and surfaces. Off makes every accent fill flat."
   >

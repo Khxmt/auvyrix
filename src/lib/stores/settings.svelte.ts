@@ -72,6 +72,40 @@ export const ACCENT_PRESETS: { hex: string; name: string }[] = [
  *  DOM, the Rust side because a settings file can be hand-edited. */
 export const ACCENT_PATTERN = /^#[0-9a-f]{6}$/i;
 
+/** Which indicator lamp a colour belongs to. One key per stage that has a lamp
+ *  beside its switch — see `dsp/Led.svelte`. */
+export type LedId = 'eq' | 'tone' | 'limiter' | 'crossfade';
+
+/** The colour each lamp is when nothing has been picked for it.
+ *
+ *  Chosen the way a rack of hardware is lettered rather than from the accent:
+ *  four lamps in one accent is a row of identical dots, and the point of a
+ *  lamp beside a switch is that you know which switch it belongs to without
+ *  reading the label. Green for the equaliser, blue for tone, amber for the
+ *  limiter — amber because the limiter is the one that is working hardest when
+ *  it is lit — and violet for crossfade. */
+export const LED_DEFAULTS: Record<LedId, string> = {
+  eq: '#4ade80',
+  tone: '#60a5fa',
+  limiter: '#fb923c',
+  crossfade: '#a78bfa'
+};
+
+/** Lamp colours the picker offers, beside each lamp's own.
+ *
+ *  A lamp is a small bright dot on a dark bezel, so these are chosen for how
+ *  they read lit at 11 px rather than for how they read as a fill: each stays
+ *  a recognisable hue once the bloom around it has washed its centre towards
+ *  white. Original values — see CONTRIBUTING.md on provenance. */
+export const LED_PRESETS: { hex: string; name: string }[] = [
+  { hex: '#4ade80', name: 'Green' },
+  { hex: '#2dd4bf', name: 'Cyan' },
+  { hex: '#60a5fa', name: 'Blue' },
+  { hex: '#a78bfa', name: 'Violet' },
+  { hex: '#fb923c', name: 'Amber' },
+  { hex: '#f43f5e', name: 'Red' }
+];
+
 /** Custom properties the accent override writes, cleared together. */
 const ACCENT_PROPS = ['--accent', '--accent-alt', '--on-accent'] as const;
 
@@ -101,6 +135,8 @@ export const BUFFER_MS_OPTIONS = [5, 10, 20, 50] as const;
 type ResolvedTheme = 'dark' | 'light';
 
 const LIGHT_QUERY = '(prefers-color-scheme: light)';
+
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 
 class SettingsState {
   skin = $state<SkinId>('aurora');
@@ -134,8 +170,35 @@ class SettingsState {
    *  derived in `src/lib/icons/colors.ts`; this is only whether it is used. */
   iconColors = $state(false);
 
+  /** Whether the brand mark holds still instead of breathing through its
+   *  colours. Named for the off state so that absent means the shipped
+   *  behaviour, the way `artHideCarousel` is — the lit mark is what ships.
+   *
+   *  Read through {@link pulseBreathing}, never directly: this is the switch,
+   *  not the answer. */
+  pulseBreathOff = $state(false);
+
   /** Accent override as `#rrggbb`, or null for the theme's own accent. */
   accent = $state<string | null>(null);
+
+  /** Indicator-lamp overrides as `#rrggbb`, or null for the lamp's shipped
+   *  colour. Read through {@link led}, which resolves the nulls. */
+  ledEq = $state<string | null>(null);
+  ledTone = $state<string | null>(null);
+  ledLimiter = $state<string | null>(null);
+  ledCrossfade = $state<string | null>(null);
+
+  /** The colour each lamp is actually lit in.
+   *
+   *  Resolved here rather than at each lamp so a component never has to know
+   *  what null means, and so the two surfaces that draw the same lamp — the
+   *  player and the Settings page — cannot disagree about it. */
+  readonly led = $derived<Record<LedId, string>>({
+    eq: this.ledEq ?? LED_DEFAULTS.eq,
+    tone: this.ledTone ?? LED_DEFAULTS.tone,
+    limiter: this.ledLimiter ?? LED_DEFAULTS.limiter,
+    crossfade: this.ledCrossfade ?? LED_DEFAULTS.crossfade
+  });
 
   /** What Windows actually granted for `transparency`, as the Rust side
    *  reported it, or null before anything has been asked for.
@@ -228,8 +291,25 @@ class SettingsState {
    *  than being sampled once at startup. */
   private systemPrefersLight = $state(false);
 
+  /** Tracks the OS reduced-motion preference, for the one piece of motion the
+   *  duration tokens cannot reach. `reduced-motion.css` collapses `--t-*`,
+   *  which covers every transition in the app; a keyframe animation that runs
+   *  forever has no duration token to collapse, so the mark asks here. */
+  private systemReducedMotion = $state(false);
+
   readonly resolvedTheme = $derived<ResolvedTheme>(
     this.theme === 'system' ? (this.systemPrefersLight ? 'light' : 'dark') : this.theme
+  );
+
+  /** Whether the brand mark is actually lit and cycling.
+   *
+   *  Resolved here so neither surface that draws it has to know what the
+   *  switch means, and so the title bar and the player can never disagree.
+   *  Reduced motion wins over the switch in both directions it can: the OS
+   *  preference and Settings' own Motion axis both stop it, and there is no
+   *  forcing it back on — the same rule as `reduced-motion.css`. */
+  readonly pulseBreathing = $derived(
+    !this.pulseBreathOff && this.motion !== 'reduced' && !this.systemReducedMotion
   );
 
   constructor() {
@@ -238,6 +318,10 @@ class SettingsState {
     this.systemPrefersLight = mq.matches;
     // Never removed: this instance lives for the lifetime of the document.
     mq.addEventListener('change', (e) => (this.systemPrefersLight = e.matches));
+
+    const motionMq = window.matchMedia(REDUCED_MOTION_QUERY);
+    this.systemReducedMotion = motionMq.matches;
+    motionMq.addEventListener('change', (e) => (this.systemReducedMotion = e.matches));
   }
 
   /** Write the appearance axes onto `<html>`. Called from one `$effect` in the
@@ -299,7 +383,14 @@ class SettingsState {
       this.seekStyle = stored.ui.seek_style ?? 'default';
       this.footerArtDisc = stored.ui.footer_art_disc ?? false;
       this.iconColors = stored.ui.icon_colors ?? false;
+      this.pulseBreathOff = stored.ui.pulse_breath_off ?? false;
       this.accent = stored.ui.accent ?? null;
+      // Guarded the same way: a build older than the indicator lamps wrote no
+      // colour for them, and null is exactly right — it means the shipped one.
+      this.ledEq = stored.ui.led_eq ?? null;
+      this.ledTone = stored.ui.led_tone ?? null;
+      this.ledLimiter = stored.ui.led_limiter ?? null;
+      this.ledCrossfade = stored.ui.led_crossfade ?? null;
       // Guarded: a backend older than this build has no `audio` or `library`
       // section, and a TypeError here would throw away the appearance settings
       // too.
@@ -410,6 +501,13 @@ class SettingsState {
     this.persist();
   }
 
+  /** Takes the state the switch is in — breathing on — and stores its
+   *  negation, so the stored field keeps meaning "not the shipped behaviour". */
+  setPulseBreathing(breathing: boolean) {
+    this.pulseBreathOff = !breathing;
+    this.persist();
+  }
+
   /** Null restores the theme's own accent. A malformed value is ignored rather
    *  than stored: the Rust side would drop it anyway, and writing it here first
    *  would put it on `<html>` for one frame. */
@@ -417,6 +515,38 @@ class SettingsState {
     if (accent !== null && !ACCENT_PATTERN.test(accent)) return;
     this.accent = accent === null ? null : accent.toLowerCase();
     this.persist();
+  }
+
+  /** Recolour one indicator lamp. Null restores its shipped colour, and a
+   *  malformed value is ignored for the same reason as the accent: the Rust
+   *  side would drop it anyway, and storing it first would put it in a
+   *  `color-mix()` for one frame. */
+  setLed(id: LedId, color: string | null) {
+    if (color !== null && !ACCENT_PATTERN.test(color)) return;
+    const value = color === null ? null : color.toLowerCase();
+    if (id === 'eq') this.ledEq = value;
+    else if (id === 'tone') this.ledTone = value;
+    else if (id === 'limiter') this.ledLimiter = value;
+    else this.ledCrossfade = value;
+    this.persist();
+  }
+
+  /** Every lamp back to its shipped colour. */
+  resetLeds() {
+    this.ledEq = null;
+    this.ledTone = null;
+    this.ledLimiter = null;
+    this.ledCrossfade = null;
+    this.persist();
+  }
+
+  /** The override stored for one lamp, or null. The pickers bind to this; the
+   *  lamps themselves read {@link led}. */
+  ledOverride(id: LedId): string | null {
+    if (id === 'eq') return this.ledEq;
+    if (id === 'tone') return this.ledTone;
+    if (id === 'limiter') return this.ledLimiter;
+    return this.ledCrossfade;
   }
 
   /** Null selects the system default endpoint. */
@@ -463,7 +593,12 @@ class SettingsState {
       seek_style: this.seekStyle,
       footer_art_disc: this.footerArtDisc,
       icon_colors: this.iconColors,
-      accent: this.accent
+      pulse_breath_off: this.pulseBreathOff,
+      accent: this.accent,
+      led_eq: this.ledEq,
+      led_tone: this.ledTone,
+      led_limiter: this.ledLimiter,
+      led_crossfade: this.ledCrossfade
     };
   }
 

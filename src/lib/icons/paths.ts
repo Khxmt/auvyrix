@@ -73,6 +73,16 @@ export const icons = {
   waveform: {
     d: ['M3 12h2', 'M7.5 8v8', 'M12 4.5v15', 'M16.5 8v8', 'M21 12h-2']
   },
+  /** The brand mark: one pulse crossing a flat line.
+   *
+   *  A single open polyline rather than the bars of `waveform`, so that it
+   *  still reads as one gesture at 16px in the title bar and carries a colour
+   *  across the whole glyph when `PulseMark` lights it. Drawn flat at both
+   *  ends and symmetric about y=12, which is what lets it sit on a text
+   *  baseline beside the wordmark without optical alignment. */
+  pulse: {
+    d: ['M1.6 12H6.2L8 8.2 10 14 11.9 3.9 13.8 19.8 15.6 9.6 17.1 15.1 18.8 8.4 20.3 12H22.4']
+  },
   /** Look and Feel: a palette with its thumb hole and four wells. */
   palette: {
     d: [

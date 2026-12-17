@@ -27,6 +27,16 @@ use serde::de::{Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+use crate::audio::dsp::DspConfig;
+
+/// The DSP section, as stored.
+///
+/// The type itself lives in `audio::dsp`, where the meaning of each field is:
+/// a settings module that redeclared it would be a second place for the
+/// ranges to drift from. This alias is only the name the schema uses, in
+/// keeping with the other sections.
+pub type DspSettings = DspConfig;
+
 /// Schema version written into the file. Bumped only for an *incompatible*
 /// change; a new field or a new enum variant is handled by `serde(default)` and
 /// the lenient field decoder, and does not need a bump.
@@ -206,29 +216,70 @@ pub struct UiSettings {
     /// this is only whether they are drawn.
     #[serde(default)]
     pub icon_colors: bool,
+    /// Whether the brand mark holds still instead of breathing through its
+    /// colours.
+    ///
+    /// Named for the off state rather than the on state, the same way
+    /// [`art_hide_carousel`](Self::art_hide_carousel) is: the derived
+    /// `Default` gives `false`, and `false` has to mean the shipped
+    /// behaviour — which here is the lit mark. Whether it is also *allowed* to
+    /// move is the webview's business, not this field's: reduced motion, from
+    /// the OS or from [`motion`](Self::motion), stops it regardless of what is
+    /// stored here.
+    #[serde(default)]
+    pub pulse_breath_off: bool,
     /// Accent override as `#rrggbb`, lowercase, or `None` for the theme's own
     /// accent. Validated by [`UiSettings::sanitized`].
     #[serde(default)]
     pub accent: Option<String>,
+    /// Colour of the equaliser indicator lamp, as `#rrggbb`, or `None` for the
+    /// shipped colour.
+    ///
+    /// The four lamps are appearance, not processing: they report what the DSP
+    /// chain has switched on, and which hue they report it in changes nothing
+    /// about the audio. That is why they live here beside the accent rather
+    /// than in [`DspSettings`] — a write of a lamp colour must not go down the
+    /// path that rebuilds filter coefficients, and `dsp` is the shape the
+    /// engine is handed.
+    #[serde(default)]
+    pub led_eq: Option<String>,
+    /// Colour of the tone indicator lamp. See [`led_eq`](Self::led_eq).
+    #[serde(default)]
+    pub led_tone: Option<String>,
+    /// Colour of the limiter indicator lamp. See [`led_eq`](Self::led_eq).
+    #[serde(default)]
+    pub led_limiter: Option<String>,
+    /// Colour of the crossfade indicator lamp. See [`led_eq`](Self::led_eq).
+    #[serde(default)]
+    pub led_crossfade: Option<String>,
+}
+
+/// Bring a stored colour into the one shape the webview may write as an inline
+/// custom property: `#` followed by exactly six ASCII hex digits.
+///
+/// Anything else becomes `None`. This is the same field-level recovery the
+/// enums get from `lenient`, and it matters more here: the enums reach the DOM
+/// as a `data-` attribute that simply matches no rule, while a colour reaches
+/// it as a *value*, where a hand-edited string would land in a `color-mix()`
+/// and silently void every rule that uses it.
+fn sanitized_hex(raw: Option<String>) -> Option<String> {
+    raw.and_then(|raw| {
+        let trimmed = raw.trim();
+        let valid = trimmed.len() == 7
+            && trimmed.starts_with('#')
+            && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit());
+        valid.then(|| trimmed.to_ascii_lowercase())
+    })
 }
 
 impl UiSettings {
-    /// Bring the accent into the one shape the webview may write as an inline
-    /// custom property: `#` followed by exactly six ASCII hex digits.
-    ///
-    /// Anything else becomes `None`. This is the same field-level recovery the
-    /// enums get from `lenient`, and it matters more here: the enums reach the
-    /// DOM as a `data-` attribute that simply matches no rule, while the accent
-    /// reaches it as a *value*, where a hand-edited string would land in a
-    /// `color-mix()` and silently void every rule that uses it.
+    /// Bring every colour here into the shape described by [`sanitized_hex`].
     pub fn sanitized(mut self) -> Self {
-        self.accent = self.accent.and_then(|raw| {
-            let trimmed = raw.trim();
-            let valid = trimmed.len() == 7
-                && trimmed.starts_with('#')
-                && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit());
-            valid.then(|| trimmed.to_ascii_lowercase())
-        });
+        self.accent = sanitized_hex(self.accent);
+        self.led_eq = sanitized_hex(self.led_eq);
+        self.led_tone = sanitized_hex(self.led_tone);
+        self.led_limiter = sanitized_hex(self.led_limiter);
+        self.led_crossfade = sanitized_hex(self.led_crossfade);
         self
     }
 }
@@ -502,7 +553,12 @@ fn default_true() -> bool {
 ///
 /// Not `Copy`: `LibrarySettings` owns a path. Handlers clone a snapshot and
 /// release the lock before writing, so the file I/O never happens under it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Not `Eq` either, since the DSP section holds gains and a tempo ratio as
+/// floats. `PartialEq` is all this is ever used for — comparing a snapshot
+/// with what was stored — and a total equality it cannot honestly provide is
+/// not worth quantising the settings for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// Schema version; see [`CURRENT_VERSION`].
     #[serde(default = "default_version")]
@@ -517,6 +573,8 @@ pub struct Settings {
     pub window: WindowSettings,
     #[serde(default)]
     pub lyrics: LyricsSettings,
+    #[serde(default)]
+    pub dsp: DspSettings,
 }
 
 impl Default for Settings {
@@ -528,6 +586,7 @@ impl Default for Settings {
             audio: AudioSettings::default(),
             window: WindowSettings::default(),
             lyrics: LyricsSettings::default(),
+            dsp: DspSettings::default(),
         }
     }
 }
@@ -606,6 +665,9 @@ pub fn load_from(path: &Path) -> Settings {
 
     settings.audio = settings.audio.sanitized();
     settings.ui = settings.ui.sanitized();
+    // A hand-edited gain of 400 dB, or a NaN, reaches a filter coefficient
+    // and the output is silence that no amount of restarting fixes.
+    settings.dsp = settings.dsp.sanitized();
     settings
 }
 
@@ -700,7 +762,12 @@ mod tests {
                 seek_style: SeekStyleId::Pulse,
                 footer_art_disc: true,
                 icon_colors: true,
+                pulse_breath_off: true,
                 accent: Some("#ff8800".to_string()),
+                led_eq: Some("#4ade80".to_string()),
+                led_tone: Some("#60a5fa".to_string()),
+                led_limiter: Some("#fb923c".to_string()),
+                led_crossfade: Some("#a78bfa".to_string()),
             },
             library: LibrarySettings {
                 last_folder: Some("C:/Music".to_string()),
@@ -722,6 +789,22 @@ mod tests {
                 auto_search: false,
                 embed_fetched: false,
                 font_size: LyricsFontSizeId::Large,
+            },
+            // Every kind of field the section has: a switch, a gain, the
+            // band array, a bipolar knob, a ratio and a duration.
+            dsp: DspSettings {
+                enabled: true,
+                eq_enabled: true,
+                preamp_db: -2.5,
+                bands_db: [4.0, 3.5, 3.0, 0.0, -1.5, 0.0, 2.0, 4.5, 6.0, 7.0],
+                tone_enabled: true,
+                bass_db: 3.0,
+                treble_db: -1.5,
+                limiter: true,
+                balance: -0.25,
+                stereo_expand: 0.4,
+                tempo: 1.25,
+                crossfade_ms: 3000,
             },
         };
 
@@ -815,6 +898,7 @@ mod tests {
         assert_eq!(loaded.ui.seek_style, SeekStyleId::Plain, "the plain seek bar is the default");
         assert!(!loaded.ui.footer_art_disc, "the square cover is what the bar ships with");
         assert!(!loaded.ui.icon_colors, "the rail ships monochrome");
+        assert!(!loaded.ui.pulse_breath_off, "the mark ships lit and breathing");
         assert_eq!(loaded.ui.accent, None);
     }
 
@@ -857,6 +941,38 @@ mod tests {
         for bad in ["red", "#ff", "#GGGGGG", "#2dd4bf0", "2dd4bf", "", "#12345g"] {
             assert_eq!(accept(bad), None, "{bad:?} should not be accepted");
         }
+    }
+
+    #[test]
+    fn the_indicator_lamp_colours_are_held_to_the_same_shape_as_the_accent() {
+        let ui = UiSettings {
+            led_eq: Some("#4ADE80".to_string()),
+            led_tone: Some("green".to_string()),
+            led_limiter: Some("  #fb923c  ".to_string()),
+            led_crossfade: Some("#a78bfa".to_string()),
+            ..UiSettings::default()
+        }
+        .sanitized();
+
+        assert_eq!(ui.led_eq.as_deref(), Some("#4ade80"), "lowercased");
+        assert_eq!(ui.led_tone, None, "a name is not a value a custom property may carry");
+        assert_eq!(ui.led_limiter.as_deref(), Some("#fb923c"), "trimmed");
+        assert_eq!(ui.led_crossfade.as_deref(), Some("#a78bfa"));
+    }
+
+    #[test]
+    fn a_file_without_the_lamp_colours_loads_with_the_shipped_ones() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write(dir.path(), r#"{"version":1,"ui":{"skin":"deck"}}"#);
+
+        let loaded = load_from(&path);
+        // None is "the shipped colour", which the webview supplies: a build
+        // older than the lamps wrote no such field, and must not come back
+        // with four black ones.
+        assert_eq!(loaded.ui.led_eq, None);
+        assert_eq!(loaded.ui.led_tone, None);
+        assert_eq!(loaded.ui.led_limiter, None);
+        assert_eq!(loaded.ui.led_crossfade, None);
     }
 
     #[test]

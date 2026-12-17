@@ -17,7 +17,8 @@ use crate::library::{self, artwork, db, FolderListing, Library};
 use crate::os::effects::{self, WindowEffectStatus};
 use crate::os::{self, picker, tray};
 use crate::settings::{
-    self, AudioSettings, LyricsSettings, MiniModeId, Settings, UiSettings, WindowSettings,
+    self, AudioSettings, DspSettings, LyricsSettings, MiniModeId, Settings, UiSettings,
+    WindowSettings,
 };
 use crate::PlayerControl;
 
@@ -135,6 +136,45 @@ pub fn set_audio_settings(
         exclusive: audio.exclusive,
         buffer_ms: audio.buffer_ms,
     }))
+}
+
+/// Replace the DSP settings, persist them, and tell the engine.
+///
+/// Called on every movement of a slider or a knob, which is why it does as
+/// little as it does: the engine applies the change inside the running
+/// stream — no reopen, no flush, filters ramping onto their new coefficients
+/// over about 20 ms — and the file write is the only part that costs
+/// anything. The handler stays thin and synchronous; see `audio::dsp` for
+/// what the engine then does with it.
+///
+/// Sanitised here as well as on load, for the same reason every other
+/// setting is: a value arriving from the webview and a value arriving from a
+/// hand-edited file are the same problem.
+#[tauri::command]
+pub fn set_dsp_settings(
+    dsp: DspSettings,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<Settings>>,
+    engine: tauri::State<'_, Engine>,
+) -> Result<(), String> {
+    let dsp = dsp.sanitized();
+    let snapshot = {
+        let mut settings = state.lock();
+        if settings.dsp == dsp {
+            // A knob that reports the value it already has — a click that
+            // did not move it, a slider snapping back to where it was — is
+            // not a reason to write the file or disturb the chain.
+            return Ok(());
+        }
+        settings.dsp = dsp;
+        settings.clone()
+    };
+
+    // The engine first: it is what the listener hears, and a settings file
+    // that cannot be written is no reason to leave the sound where it was.
+    let sent = engine.send(EngineCommand::SetDsp(dsp));
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())?;
+    sent
 }
 
 /// Remember the folder the Folders view last opened.

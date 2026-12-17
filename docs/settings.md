@@ -31,7 +31,12 @@ created on first write.
     "seek_style": "default",
     "footer_art_disc": false,
     "icon_colors": false,
-    "accent": null
+    "pulse_breath_off": false,
+    "accent": null,
+    "led_eq": null,
+    "led_tone": null,
+    "led_limiter": null,
+    "led_crossfade": null
   },
   "audio": {
     "device_id": null,
@@ -57,6 +62,20 @@ created on first write.
     "auto_search": true,
     "embed_fetched": true,
     "font_size": "medium"
+  },
+  "dsp": {
+    "enabled": true,
+    "eq_enabled": false,
+    "preamp_db": 0.0,
+    "bands_db": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "tone_enabled": false,
+    "bass_db": 0.0,
+    "treble_db": 0.0,
+    "limiter": false,
+    "balance": 0.0,
+    "stereo_expand": 0.0,
+    "tempo": 1.0,
+    "crossfade_ms": 0
   }
 }
 ```
@@ -75,7 +94,12 @@ created on first write.
 | `ui.seek_style` | `default`, `line`, `pulse` | `default` |
 | `ui.footer_art_disc` | `true`, `false` | `false` |
 | `ui.icon_colors` | `true`, `false` | `false` |
+| `ui.pulse_breath_off` | `true`, `false` | `false` |
 | `ui.accent` | `#rrggbb`, or `null` for the theme's accent | `null` |
+| `ui.led_eq` | `#rrggbb`, or `null` for the shipped colour | `null` |
+| `ui.led_tone` | `#rrggbb`, or `null` for the shipped colour | `null` |
+| `ui.led_limiter` | `#rrggbb`, or `null` for the shipped colour | `null` |
+| `ui.led_crossfade` | `#rrggbb`, or `null` for the shipped colour | `null` |
 | `audio.device_id` | WASAPI endpoint ID, or `null` for the system default | `null` |
 | `audio.exclusive` | `true`, `false` | `false` |
 | `audio.buffer_ms` | 5–1000, clamped on load | `20` |
@@ -164,6 +188,17 @@ than snapping to the top. The turning element is inside the one the shared-eleme
 measures, because the bounding box of a rotating square changes size as it goes round. It carries
 the same hand-written reduced-motion rules as the pulse seek bar, for the same reason.
 
+`ui.pulse_breath_off` stops the brand mark breathing. The mark is the pulse glyph in the title
+bar beside the wordmark and on the player's deck beside the source, and lit is how it ships — it
+fades up and down while cycling six hues, like an RGB LED. Named for the off state so that an
+absent field means the shipped behaviour, the way `art_hide_carousel` is. The cycle is built as one
+glyph drawn once per hue and cross-faded (`src/lib/PulseMark.svelte`), so nothing but `opacity`
+ever moves: an animated `color`, a `hue-rotate()` filter or a moving gradient would repaint the
+glyph every frame, which is the thing `docs/ui-skins.md` forbids. The stack is ordered so an opaque
+layer always sits under the one fading in, which is what keeps the brightness the eye reads the
+breath's alone. Reduced motion stops it whatever is stored here — both the OS preference and
+`ui.motion` — and there is no forcing it back on, the same rule the duration tokens follow.
+
 `ui.icon_colors` gives each icon in the nav rail and on the Settings screens a colour of its own
 instead of the colour of the text beside it. The colour is not random per render: the hue is a
 hash of the icon's name (`src/lib/icons/colors.ts`), so an icon keeps its colour between renders,
@@ -172,6 +207,23 @@ would disagree about what colour Albums is. Only the hue comes from the name; li
 are `--icon-tint-l` and `--icon-tint-c`, theme tokens the light theme restates, which is what keeps
 every hue the hash can land on readable on the surface it sits on. Off by default: the shipped rail
 is monochrome but for the accent.
+
+`ui.led_eq`, `ui.led_tone`, `ui.led_limiter` and `ui.led_crossfade` are the colours of the four
+indicator lamps on the DSP panel — the small LEDs beside the equaliser, tone and limiter switches
+and the crossfade heading, plus the equaliser's second lamp set into the player's surface under
+the sound key, which is the only one visible with the sound panel shut. Each is `#rrggbb` or
+`null` for the shipped colour (green, blue, amber, violet), and each goes through the same
+six-hex-digit validation as the accent, on both sides, for the same reason: the webview writes it
+into a `color-mix()` as a *value*, where a hand-edited string would void every rule using it.
+
+They live in `ui` rather than in `dsp` deliberately. A lamp reports what the chain has switched
+on; its hue changes nothing about the audio, and a colour pick has no business travelling down
+the write path that rebuilds filter coefficients and goes to the engine. The colours are picked
+on the DSP page all the same, next to the switches they report, because that is where someone
+looking at a lamp is.
+
+Four colours rather than one accent: four lamps in one colour is a row of identical dots, and the
+point of a lamp beside a switch is knowing which switch it belongs to without reading the label.
 
 `window` is its own section rather than four more `ui` fields, for two reasons. `close_action`
 is behaviour, not appearance — it decides whether the app keeps running, which is a different
@@ -238,6 +290,44 @@ state pump flushes the queue when the engine moves to another track or stops. Sy
 the engine's heard position; between its ~60 Hz snapshots the viewer runs a frame clock anchored
 to the last snapshot, so lines and words change at their stamped seconds.
 
+`dsp` is the DSP chain, and it is the one section whose type lives somewhere else:
+`settings::DspSettings` is an alias for `audio::dsp::DspConfig`, where the ranges and the
+meaning of each field already have to be written down for the filters. A second declaration
+here would be a second place for them to drift.
+
+Its shipped state is **the master switch on and every stage neutral**, which is a bypass by
+construction — the samples reach the device untouched and the bit-perfect badge still lights.
+On rather than off because the master is an A/B of settings the user has made: shipping it off
+would mean every control is dead until a switch nobody knows about is found.
+
+| Field | Range | Notes |
+|---|---|---|
+| `enabled` | bool | Master. Off, every stage is set neutral — not skipped — so a bypass is a bypass rather than a chain being stepped around |
+| `eq_enabled`, `preamp_db`, `bands_db` | ±12 dB | Ten peaking sections on the ISO octave centres 31 Hz – 16 kHz; the preamp runs in front of them |
+| `tone_enabled`, `bass_db`, `treble_db` | ±12 dB | A low shelf at 120 Hz and a high shelf at 6 kHz |
+| `limiter` | bool | Feed-forward peak limiter holding 0.97, one gain across the frame |
+| `balance` | -1 … 1 | Cuts one side, never lifts the other |
+| `stereo_expand` | 0 … 1 | Mid/side; anything centred is left exactly where it is |
+| `tempo` | 0.5 … 2.0 | WSOLA time-stretch — speed without pitch |
+| `crossfade_ms` | 0, or 200 … 12000 | 0 is off; a nonzero value is clamped into the range |
+
+Sanitised on the way in from the file **and** on the way in from the webview, because a
+hand-edited gain of 400 dB and a buggy slider are the same problem: a non-finite number reaching
+a filter coefficient is silence that no amount of restarting fixes.
+
+Written through `set_dsp_settings`, which is its own command for a reason the other sections do
+not have: these change *while a control is being dragged*, dozens of times a second. The handler
+drops a write that changes nothing, the store batches to one send per 50 ms with the leading
+edge sent immediately, and the engine applies the change inside the running stream — no reopen,
+no flush, filter coefficients ramping over about 20 ms so a dragged fader is heard moving rather
+than clicking its way across. The stored chain is also sent to the engine once at startup
+(`lib.rs`): nothing on the audio path would otherwise ask for it, and an equaliser set last
+session would sit in the file doing nothing.
+
+Anything engaged takes the stream off the bit-perfect path, and the engine says so by itself —
+`dsp::DspChain::is_bypass` is one of the three conditions in `bit_perfect_active`, and it reports
+false while a filter is still *ramping* back to flat as well as while one is engaged.
+
 `audio.buffer_ms` is the exclusive-mode device period. Shared mode ignores it — there the
 Windows mixer owns the period. An out-of-range value is clamped rather than rejected, the
 same field-level recovery the appearance enums get.
@@ -284,8 +374,10 @@ defaults. Do not guess at a schema from the future.
 
 ## Sections
 
-The settings screen is honest about what is not built. Look and Feel, Lyrics, Audio and Library
-work today; Playback renders disabled with its phase number.
+The settings screen is honest about what is not built. Every category works today; the pieces of
+phase 5 that are not built (ReplayGain, per-band frequency and Q, a draggable response curve) are
+named on the DSP page itself rather than greying the page out around the controls that do
+work.
 
 The screen is a root list of categories, each drilling into its own page. Every root row carries
 the values currently in force, so the list reads as a status page as much as a menu.
@@ -296,7 +388,7 @@ the values currently in force, so the list reads as a status page as much as a m
 | Lyrics | show by default, follow the playing line, text size, embedded/sidecar scanning, preferred source, LRCLIB auto-search, write fetched lyrics into files | works |
 | Audio | output device, exclusive mode, buffer size, output status | works |
 | Library | music folders, rescan, index status | works |
-| Playback | equalizer, ReplayGain, crossfade | phase 5 |
+| DSP | equaliser and preamp, tone, limiter, balance, stereo width, tempo, crossfade, indicator lamp colours | works |
 
 The sub-page is held in `ui.settingsPage` rather than in the view, because selecting Settings in
 the nav rail while already inside a page must return to the root list, and the rail talks to

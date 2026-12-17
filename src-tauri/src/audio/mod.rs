@@ -7,6 +7,7 @@
 #[cfg(test)]
 pub mod alloc_audit;
 pub mod decoder;
+pub mod dsp;
 pub mod engine;
 pub mod output;
 pub mod resample;

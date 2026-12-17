@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tracing_subscriber::EnvFilter;
 
-use audio::engine::{Engine, EngineSnapshot};
+use audio::engine::{Engine, EngineCommand, EngineSnapshot};
 use library::Library;
 
 /// Counts heap traffic so the real-time path can be asserted allocation-free.
@@ -106,6 +106,12 @@ pub fn run() {
             // backdrop would be lost on every restart until the user opened
             // Settings and touched the control again.
             let (transparency, theme) = (loaded.ui.transparency, loaded.ui.theme);
+            // Read before the move for the same reason, and for one more: the
+            // chain is not part of opening a stream, so nothing on the audio
+            // path would ever ask for it. Without this an equaliser set last
+            // session would sit in the settings file doing nothing until a
+            // control was touched.
+            let dsp = loaded.dsp;
             app.manage(Mutex::new(loaded));
 
             // The status is managed state rather than a local, so the settings
@@ -122,7 +128,11 @@ pub fn run() {
 
             // The engine opens no device until the first load, so this is safe
             // on a machine with no audio endpoint at all.
-            app.manage(Engine::spawn_with_output(output));
+            let engine = Engine::spawn_with_output(output);
+            if let Err(e) = engine.send(EngineCommand::SetDsp(dsp)) {
+                tracing::warn!(error = %e, "could not apply the stored DSP settings");
+            }
+            app.manage(engine);
 
             // The library is opened after the settings, because the folders it
             // watches and the paths the webview may read both come from them.
@@ -196,6 +206,7 @@ pub fn run() {
             commands::set_last_folder,
             commands::set_window_settings,
             commands::set_lyrics_settings,
+            commands::set_dsp_settings,
             commands::lyrics_scan,
             commands::lyrics_fetch_and_embed,
             commands::window_enter_mini,

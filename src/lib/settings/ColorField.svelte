@@ -1,16 +1,21 @@
 <script lang="ts">
-  /** Accent picker: a row of swatches plus a hex field.
+  /** Colour picker: a row of swatches plus a hex field.
    *
    *  A radio group rather than a row of buttons, for the same reason as
    *  `SegmentedControl` — a screen reader should announce one choice with n
    *  options, not n unrelated buttons — and with the same roving tabindex, so
    *  the group is one tab stop and the arrow keys move within it.
    *
-   *  The first swatch is the theme's own accent, which is `null` rather than a
+   *  The first swatch is the shipped default, which is `null` rather than a
    *  colour: "no override" has to be reachable, and it is not the same thing as
-   *  picking the colour that happens to be the current default. A custom accent
-   *  is written to both themes, so choosing dark teal and then switching to
-   *  light keeps dark teal; the theme default follows the theme.
+   *  picking the colour that happens to be the current default. For the accent
+   *  that default is the theme's own, written to both themes, so choosing dark
+   *  teal and then switching to light keeps dark teal.
+   *
+   *  Used for the accent and for the DSP indicator lamps. The two differ only
+   *  in what the first swatch stands for and what it is called, which is why
+   *  `defaultColor` and `defaultName` are props rather than a second copy of
+   *  this file.
    *
    *  The hex field commits only a complete, valid value. Typing `#2` must not
    *  repaint the interface, and a half-typed colour is not an error worth
@@ -25,9 +30,21 @@
     onChange: (accent: string | null) => void;
     /** Names the group for assistive technology. */
     label: string;
+    /** What the first swatch is called. */
+    defaultName?: string;
+    /** What the first swatch shows, as a CSS colour. Defaults to the accent,
+     *  which is what "theme default" means. */
+    defaultColor?: string;
   }
 
-  let { value, presets, onChange, label }: Props = $props();
+  let {
+    value,
+    presets,
+    onChange,
+    label,
+    defaultName = 'Theme default',
+    defaultColor = 'var(--accent)'
+  }: Props = $props();
 
   /** What the hex field shows. Separate from `value` so a partial entry can sit
    *  in the input without being a selection, the same way `Slider` keeps a
@@ -53,7 +70,7 @@
   });
 
   const options = $derived<{ accent: string | null; name: string }[]>([
-    { accent: null, name: 'Theme default' },
+    { accent: null, name: defaultName },
     ...presets.map((p) => ({ accent: p.hex, name: p.name }))
   ]);
 
@@ -103,7 +120,7 @@
         tabindex={option.accent === value ? 0 : -1}
         title={option.name}
         aria-label={option.name}
-        style:--swatch={option.accent ?? 'var(--accent)'}
+        style:--swatch={option.accent ?? defaultColor}
         onclick={() => onChange(option.accent)}
         onkeydown={onKeyDown}
       ></button>
@@ -121,7 +138,7 @@
     spellcheck="false"
     autocomplete="off"
     maxlength="7"
-    aria-label="Accent colour as a hex value"
+    aria-label="{label} as a hex value"
     aria-invalid={malformed ? 'true' : undefined}
   />
 </div>
@@ -169,16 +186,18 @@
       0 0 0 4px var(--accent);
   }
 
-  /* The theme default reads as "not a colour choice": the accent shows through a
-     dashed ring rather than filling the circle. */
+  /* The default reads as "not a colour choice": the colour shows through a ring
+     rather than filling the circle. Composed from `--swatch`, so the accent's
+     default is the accent and a lamp's is that lamp's own colour — for the
+     accent this mixes to exactly `--accent-soft`. */
   .swatch.theme {
-    background: var(--accent-soft);
-    box-shadow: 0 0 0 1px var(--accent) inset;
+    background: color-mix(in oklab, var(--swatch) 18%, transparent);
+    box-shadow: 0 0 0 1px var(--swatch) inset;
   }
 
   .swatch.theme.on {
     box-shadow:
-      0 0 0 1px var(--accent) inset,
+      0 0 0 1px var(--swatch) inset,
       0 0 0 2px var(--bg-surface),
       0 0 0 4px var(--accent);
   }

@@ -18,12 +18,16 @@
   import TransportButton from '../player/TransportButton.svelte';
   import VolumeKnob from '../player/VolumeKnob.svelte';
   import LyricsPanel from '../player/LyricsPanel.svelte';
+  import DspPanel from '../dsp/DspPanel.svelte';
+  import Led from '../dsp/Led.svelte';
+  import PulseMark from '../PulseMark.svelte';
   import { artworkUrl, preloadArtwork } from '../artwork';
   import { player, formatTime } from '../stores/player.svelte';
   import { playlist, type PlaylistItem } from '../stores/playlist.svelte';
   import { library } from '../stores/library.svelte';
   import { ui } from '../stores/ui.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { dsp } from '../stores/dsp.svelte';
   import { playSharedArt } from '../shared-art';
 
   interface Props {
@@ -419,6 +423,23 @@
   // (see `player/LyricsPanel.svelte`); this view only decides it is up.
   let lyricsOpen = $state(settings.lyricsShowByDefault);
 
+  // --- sound ---------------------------------------------------------------
+  //
+  // The DSP panel opens under the stage — under the lyrics when those are up,
+  // since they share that row — rather than over it. The artwork, the title
+  // and the transport stay where they are and the panel takes the space
+  // between them and the seek bar, so reaching for a fader never costs sight
+  // of what is playing.
+  //
+  // Shut by default, every time. Unlike the lyrics viewer this has no
+  // "open with the player" setting: the panel is tall, and a screen that
+  // opens on a bench of faders is a screen that has forgotten it is a player.
+  let soundOpen = $state(false);
+
+  function toggleSound() {
+    soundOpen = !soundOpen;
+  }
+
   function toggleLyrics() {
     lyricsOpen = !lyricsOpen;
   }
@@ -450,6 +471,12 @@
     <button class="icon" onclick={() => ui.closePlayer()} aria-label="Close the player">
       <Icon name="chevronDown" size={20} />
     </button>
+    <!-- The mark again, bigger and with its bloom, because the deck is where a
+         piece of hardware puts its lamp. It is the same component the title bar
+         carries, breathing off the same setting, so the two can never be lit
+         differently. Decorative: the source beside it is what says where you
+         are. -->
+    <PulseMark size={22} breathing={settings.pulseBreathing} glow />
     <p class="source truncate">{playlist.source ?? 'Now playing'}</p>
     <TransportButton
       label={lyricsOpen ? 'Hide lyrics' : 'Show lyrics'}
@@ -459,6 +486,35 @@
     >
       <Icon name="lyrics" size={19} />
     </TransportButton>
+    <!-- Not disabled without a track: the chain is a setting, and someone who
+         wants to flatten an EQ before pressing play should not have to press
+         play first.
+
+         The lamp under the key is why the button is worth looking at while the
+         panel is shut: an equaliser that is in the path is an equaliser that
+         has taken the bit-perfect badge off, and that should be visible
+         without opening a panel to find out. It is set into the player's
+         surface below the key rather than tucked against the glyph, because
+         that is where an indicator sits on a piece of hardware — under the
+         switch it reports, not on it. -->
+    <div class="sound-key">
+      <TransportButton
+        label={soundOpen ? 'Hide the sound panel' : 'Equaliser and sound'}
+        active={soundOpen}
+        onclick={toggleSound}
+      >
+        <Icon name="equalizer" size={19} />
+      </TransportButton>
+      <span class="lamp">
+        <Led
+          on={dsp.enabled && dsp.eqEnabled}
+          color={settings.led.eq}
+          size={12}
+          label="Equaliser"
+          title="Equaliser"
+        />
+      </span>
+    </div>
   </header>
 
   <div class="stage-row" class:with-lyrics={lyricsOpen}>
@@ -518,6 +574,15 @@
     </div>
   {/if}
   </div>
+
+  {#if soundOpen}
+    <!-- Its own scroll region: the panel is taller than the space under the
+         artwork on a short window, and the transport below it must not be
+         pushed off the screen to reach a fader. -->
+    <div class="sound-slot">
+      <DspPanel compact />
+    </div>
+  {/if}
 
   <div class="meta">
     <h1 class="truncate">{player.track?.title ?? 'Nothing playing'}</h1>
@@ -769,6 +834,62 @@
       opacity: 1;
       translate: 0 0;
     }
+  }
+
+  /* The dot on the sound key: lit while any stage is engaged. Static, and
+     outside the icon so it does not move with it. */
+  /* The sound key and its lamp. The lamp is positioned out of flow so the
+     header keeps its height whatever `--ctl-size` the skin sets: it hangs into
+     the 14px gap below the bar, which is the player's own surface and is empty
+     at this edge — the artwork below is centred. */
+  .sound-key {
+    position: relative;
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+
+  /* A wrapper this component owns, rather than reaching into the lamp with
+     `:global`: the two rules would have equal specificity and the winner would
+     come down to stylesheet order between components, which nothing here
+     controls. */
+  .sound-key .lamp {
+    position: absolute;
+    top: calc(100% + 3px);
+    left: 50%;
+    translate: -50% 0;
+    line-height: 0;
+  }
+
+  /* The sound panel, under the stage and above the title. Its own scroller,
+     and a bounded share of the height: the player is still a player with the
+     panel open, so the artwork keeps the room it needs to be worth looking
+     at. */
+  .sound-slot {
+    flex: none;
+    width: 100%;
+    max-height: min(46vh, 420px);
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-right: 2px;
+    animation: sound-in var(--t-med) var(--ease-out);
+  }
+
+  @keyframes sound-in {
+    from {
+      opacity: 0;
+      translate: 0 -10px;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  /* With the panel up the stage gives ground rather than the transport: the
+     covers shrink, the keys stay where the hand expects them. */
+  .player:has(.sound-slot) .stage-row {
+    min-height: 120px;
   }
 
   /* Shrinking window, two steps. First the lyrics column gives ground

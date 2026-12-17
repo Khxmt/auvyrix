@@ -18,10 +18,16 @@
     blurb?: string;
     /** Roadmap phase that implements this page; omitted when it works today. */
     phase?: number;
+    /** Lay the children out directly, without the card the rows sit in.
+     *
+     *  For a page whose content carries its own surfaces — the DSP panel is
+     *  blocks of controls, not a list of labelled rows, and nesting those
+     *  inside the rows card draws a border around a border. */
+    bare?: boolean;
     children: Snippet;
   }
 
-  let { title, blurb, phase, children }: Props = $props();
+  let { title, blurb, phase, bare = false, children }: Props = $props();
 
   const planned = $derived(phase !== undefined);
 
@@ -55,7 +61,13 @@
     {/if}
   </header>
 
-  <div class="rows" class:planned aria-disabled={planned ? 'true' : undefined} inert={planned}>
+  <div
+    class="rows"
+    class:planned
+    class:bare
+    aria-disabled={planned ? 'true' : undefined}
+    inert={planned}
+  >
     {@render children()}
   </div>
 </div>
@@ -147,5 +159,22 @@
   /* `inert` already removes interaction; the fade is the visible half. */
   .rows.planned {
     opacity: 0.4;
+  }
+
+  /* No card, and the separators go with it: these children are their own
+     surfaces and draw their own edges. */
+  .rows.bare {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  .rows.bare > :global(* + *) {
+    border-top: 0;
   }
 </style>

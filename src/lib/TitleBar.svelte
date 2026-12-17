@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './icons/Icon.svelte';
   import Menu, { type MenuItem } from './Menu.svelte';
+  import PulseMark from './PulseMark.svelte';
   import { ipc, IpcUnavailableError, type MiniModeId } from './ipc';
   import { settings } from './stores/settings.svelte';
   import { inTauri } from './tauri';
@@ -90,7 +91,7 @@
      so Tauri's walk stops at them and a click is still a click. -->
 <header class="titlebar" data-tauri-drag-region="deep">
   <div class="brand" title={version ? `Auvyrix ${version}` : 'Auvyrix'}>
-    <Icon name="waveform" size={16} weight={2} />
+    <PulseMark size={18} breathing={settings.pulseBreathing} />
     <span>Auvyrix</span>
     {#if version}<span class="version">{version}</span>{/if}
   </div>
@@ -159,10 +160,6 @@
     letter-spacing: 0.02em;
     color: var(--text-muted);
     pointer-events: none; /* let the drag region own the whole strip */
-  }
-
-  .brand :global(svg) {
-    color: var(--accent);
   }
 
   .version {

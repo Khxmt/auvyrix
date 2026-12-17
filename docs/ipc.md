@@ -120,6 +120,25 @@ dialog the app never asked for.
 gapless transition, not a queue — the engine pre-opens that file's decoder and forgets it at
 the boundary. The real queue is phase 6.
 
+### `set_dsp_settings`
+
+```ts
+ipc.setDspSettings(dsp: DspSettings): Promise<void>
+```
+
+Replaces the DSP chain's settings: persisted to the settings file, and applied inside the
+running stream. No reopen and no flush — the chain lives *inside* the stream, not around it —
+and the engine ramps its filter coefficients over about 20 ms so a change arrives smoothly.
+
+The one command on this surface that is sent **while a control is moving**, which shapes both
+ends of it. The store (`stores/dsp.svelte.ts`) batches to one send per 50 ms, leading edge
+first, so the first movement is immediate and only the stream behind it is throttled; the
+handler compares against what is stored and returns early when nothing changed, so a knob
+reporting the value it already has costs neither a file write nor a disturbance to the chain.
+
+The payload mirrors `audio::dsp::DspConfig` field for field — see `docs/settings.md` for the
+ranges. Every value is clamped on arrival.
+
 ## Window modes
 
 The four `window_*` commands are the whole of the webview's reach over the windows. Nothing
