@@ -2,6 +2,10 @@
 
 Each phase ends with something that runs. Nothing is merged half-wired.
 
+The current build is **1.7.0**. The README's status table is this file at a glance. A phase is
+ticked here when its *done when* line is true and not before, which is why 4 and 6 carry a
+sentence instead of a tick: both are mostly built, and the sentence says which part is not.
+
 ## Phase 0 — Scaffold ✅
 
 Tauri 2 + Svelte 5 project, design token system, app shell (custom titlebar, nav rail,
@@ -47,7 +51,7 @@ resampler is linear and audibly imperfect on large ratios; phase 5 replaces it.
 Headless: the null test renders i16/i24/i32 sources through the full engine path and hashes
 identically to the source, gapless crosses a track boundary with no sample gap, a rate change
 reopens the stream rather than stopping, and `bit_perfect_active` is asserted against each of
-its three conditions independently. The Audio section drives real settings — device, exclusive
+its conditions independently. The Audio section drives real settings — device, exclusive
 toggle, buffer size — and the status line reports what the engine actually opened.
 
 Hardware (2026-12-16, this machine's default endpoint, Headphones (ERAZER X5)): an
@@ -99,7 +103,8 @@ to a path.
 *Done when:* a 50k-track library scrolls at 60 fps.
 
 **Half met, and the half that is met was measured rather than asserted.** Every bullet exists
-and the gates are green — `npm run check` is clean and the Rust suite passes 174 tests. The
+and the gates are green — `npm run check` is clean and the Rust suite passes 202 tests (3 more
+are ignored: the 10k/50k measurements and the real-directory tag probe). The
 "done when" is a frame-rate claim, and the frame rate is still **not** measured: that needs a
 window, and no frame graph has been watched. The phase stays unticked until one is.
 
@@ -158,7 +163,7 @@ why the debug figures above are quoted at all rather than dismissed as an artifa
 Artists, genres and stats still build a temp B-tree for `COUNT(DISTINCT)`, which is inherent to
 the aggregate rather than a missing index. They run once per browse, not once per frame.
 
-To measure the frame rate: `npm run tauri dev`, open the `bench` panel at the bottom right,
+To measure the frame rate: `npm run tauri dev`, press Ctrl+Shift+B for the bench panel,
 seed 50k, then press Measure on Albums and Artists. It drives the list at 600, 2000 and
 6000 px/s and reports p50/p95/p99, worst frame and dropped frames. It records
 `requestAnimationFrame` intervals, which is main-thread frame delivery — the right target,
@@ -209,6 +214,13 @@ What is built:
   (reopening mid-fade reverses cleanly), and reduced motion collapses the wait to 1ms.
   Neighbours rest at 70% opacity: at 45% they read as haze over the blurred backdrop
   rather than as covers.
+- **Right click is the app's, in both documents.** `src/lib/contextmenu.ts` cancels the
+  webview's own menu: Reload throws away the session the window is holding, Save as offers to
+  write the page to disk, and the menu is the one thing that gives away that the window is a
+  browser. It cancels the *default* menu only — the event still reaches the app, so an element
+  that wants a menu of its own gets one, and the listener is in the capture phase so a handler
+  that keeps the event to itself still loses the native menu. `data-native-menu` opts a subtree
+  back in, for a text field where the platform's cut and paste is worth more than the quiet.
 - **The shared-element transition**, as a chain rather than one jump: an album tile grows into
   the detail screen's cover, and that cover grows into the player's hero. Both are FLIPs on
   `transform` alone, with the duration read from `--t-slow` at run time so the reduced-motion
@@ -376,6 +388,69 @@ bug in the shuffle.
 - SMTC now-playing (Windows media overlay)
 - Global media keys, tray icon, single instance, file associations
 
+**The window half is in; the rest is not, and the phase stays unticked.** Three of the bullets
+above are built — tray icon, single instance, and the background playback that the tray exists
+to make reachable — together with a mini player that was not on the list. SMTC, global media
+keys, file associations and the queue itself are untouched.
+
+What is built:
+
+- **A mini player in four sizes**, chosen from a button left of minimize or from the tray:
+  220x220 and 320x320 squares, a 420x96 strip, and a 280x72 strip that is the cover and the
+  three transport keys and nothing else. It is a **second window** — borderless, transparent,
+  always on top, off the taskbar — built the first time it is asked for and then hidden and
+  reshown rather than rebuilt, so switching sizes does not pay a webview's startup. The main
+  window hides while it is up. Its size and its position on screen are remembered, and a
+  position on a monitor that is no longer attached is forgotten rather than restored to
+  coordinates nothing draws.
+- **It is dragged by its whole surface**, which is one attribute: `data-tauri-drag-region="deep"`.
+  Bare, Tauri drags only when the element carrying the attribute is itself what was clicked —
+  and here the cover fills the window with the panel over its foot, so every click landed on a
+  child and the window did not move at all. Tauri's walk stops at the first clickable element
+  it meets, which is what keeps the transport keys, the chrome chips and the seek bar clickable
+  inside the region, and the cover is `draggable="false"` so a press-and-move tears off no
+  ghost image. The small square shows the cover alone and reveals its panel on hover, the way
+  the chrome chips already did; the other three sizes keep their controls on screen.
+- **Opening it happens off the main thread**, and that is a correctness rule rather than a
+  preference. Building a webview blocks until the event loop has created it, so asking for one
+  from the thread that runs that loop deadlocks WebView2 and the whole app with it (wry#583) —
+  which is what picking a mini size did, the first time in every session. `window_enter_mini`
+  is `#[tauri::command(async)]` so Tauri runs it on a worker, the tray's menu handler hands the
+  switch to a thread of its own because a menu handler cannot be made `async`, and a mutex in
+  `os::window` serializes the two so the second pick finds the window the first built instead
+  of racing it to build a second.
+- **Closing keeps playing.** The close button hides every window and leaves Auvyrix in the
+  notification area. This is intercepted in Rust on `CloseRequested`, not in the title bar, so
+  Alt+F4 and a close from the taskbar behave the same way — the webview never sees those.
+  `ui.close_action` switches it back to a plain quit, and a tray that failed to build switches
+  it back regardless of the setting: hiding the last window with no icon to bring it back
+  leaves a process the user can hear and cannot reach.
+- **The tray menu**: the playing track as a disabled label, Play/Pause, Previous, Next, Show
+  Auvyrix, the four mini sizes as a submenu, and Quit. The label and the Play/Pause text follow
+  the state pump, which already skips an unchanged snapshot, so the menu costs nothing while
+  the engine is idle.
+- **One instance per machine**, via `tauri-plugin-single-instance`. Not decoration: with the
+  close button hiding to the tray, launching the shortcut again is the normal way back, and a
+  second process would fight the first for the exclusive WASAPI endpoint and write into the same
+  SQLite WAL.
+
+Three limitations, stated rather than discovered:
+
+- **Previous and Next are relayed to the main window**, from both the tray and the mini player.
+  What follows the current track is the frontend's stand-in playlist, and each webview has its
+  own copy of it — the mini player's is empty. So those two are an event addressed to the window
+  holding the list, rather than a command to the engine. Play, pause, seek and volume are not
+  relayed; they go straight to the engine, which knows what they mean. The queue is what moves
+  that answer into Rust, and it is still this phase's to build.
+- **Auto-advance past the armed track still needs the main window's webview.** The engine's
+  gapless hint is one track deep, so the track after the current one plays whatever the webview
+  is doing; the one after *that* needs the webview to have re-armed the hint. A hidden WebView2
+  window keeps receiving events, so in practice it does, but this is a consequence of the queue
+  living in the frontend and it goes away with the queue.
+- **Ctrl+Q is in-window only.** It quits past a close button set to hide, and it is the keyboard
+  equivalent of the tray's Quit. A hotkey that works with no window focused is the global
+  media-key work, which is not done.
+
 ## Phase 7 — Streaming
 
 All sources behind one `StreamSource` trait, surfaced in the same library UI.
@@ -388,6 +463,11 @@ All sources behind one `StreamSource` trait, surfaced in the same library UI.
 ## Phase 8 — Release
 
 NSIS and MSI installers, signed builds, release notes, screenshots, user documentation.
+
+The version number does not wait for this phase: **1.7.0** names the build, not a published
+release. `npm run tauri build` already produces an NSIS and an MSI installer, because that is
+configured in `tauri.conf.json` — what phase 8 adds is the signing, the release notes, the
+screenshots and the user documentation that turn a build into something to hand to someone.
 
 ## Explicitly out of scope
 

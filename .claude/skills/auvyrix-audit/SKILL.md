@@ -94,9 +94,11 @@ The claim is load-bearing for this project's credibility. Verify:
 
 - `bitPerfect` in `src/lib/stores/player.svelte.ts` is written **only** from an engine event.
   Grep `src/` for any TS that computes it from exclusive-mode state or a format comparison.
-- The engine reports it active only when all three conditions hold: exclusive engaged, DSP
-  chain fully bypassed (EQ, tone, ReplayGain, balance, resample — **all** of them), and
-  `IsFormatSupported` accepted the exact source rate and depth.
+- The engine reports it active only when all four conditions hold (see `architecture.md`):
+  exclusive engaged, DSP chain fully bypassed (EQ, tone, ReplayGain, balance, resample —
+  **all** of them), `IsFormatSupported` accepted the exact source rate and depth, and the
+  volume is at unity. The shipped default is 75%, so the badge staying dark out of the box
+  is the engine being honest, not a bug.
 - No `F32` path can report bit-perfect. `SampleFormat::is_integer()` must gate it.
 - Adding a DSP stage means adding it to the bypass check. A new stage that isn't in that
   check is a silent false "bit-perfect" — high severity.

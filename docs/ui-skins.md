@@ -71,11 +71,23 @@ is a bug, not a feature — it will look right in dark mode and wrong in light.
 | Motion | `--t-fast` `--t-med` `--t-slow` `--ease-out` `--ease-in-out` `--ease-spring` |
 | Layout | `--titlebar-h` `--nowplaying-h` `--rail-w` `--rail-w-min` |
 | Controls | `--ctl-size` `--ctl-size-sm` `--ctl-size-primary` `--ctl-radius` `--press-scale` |
+| Control depth | `--ctl-depth` `--ctl-face` `--ctl-rim` `--ctl-lift` |
 | Rows | `--row-h` |
 | Density | the same tokens again, under `[data-skin="x"][data-density="compact"]` |
 | Artwork | `--art-size-bar` `--art-radius` `--art-tile-min` |
 | Slider | `--slider-h` `--slider-thumb` |
 | Composed | `--skin-ctl-bg` `--skin-ctl-bg-active` |
+
+The control-depth group is how a transport key is raised and how far it sinks when pressed:
+`--ctl-depth` is both the travel and the height of the key's edge, `--ctl-face` is its surface,
+`--ctl-rim` the inset highlight and shade, and `--ctl-lift` the drop shadow under the edge. They
+are composed from `--text` and from `--shadow-color`/`--shadow-strength` rather than from literals,
+so one set of numbers is right in both themes — bar the rim's top highlight, which is white in both
+because a raised key is lit from above however light the surface under it is. `mono` sets the four
+to `none`/`0`, which is what makes
+its transport flat; `deck` only deepens the travel. The play/pause key's own dark face
+(`--ctl-primary-bg`, `--ctl-primary-face`, `--ctl-primary-rim`, `--ctl-primary-fg`) is a *colour*
+and therefore belongs to the theme — it is deliberately dark in both, and a skin may not touch it.
 
 Two tokens sit outside the contract because they belong to other axes, and a skin overriding
 either would fight them: `--surface-gradient` (gradient axis, `gradient.css`) and `--bg-window`

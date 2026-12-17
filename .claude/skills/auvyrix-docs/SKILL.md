@@ -12,6 +12,9 @@ description: Write or update Auvyrix documentation — README.md, docs/architect
 | `README.md` | what it is, status table, planned features, build instructions | the roadmap's phase states |
 | `docs/architecture.md` | shape, threading model, output backends, bit-perfect conditions, module map, testing | the actual module tree |
 | `docs/roadmap.md` | phases 0–8 with "done when" criteria, and explicit out-of-scope | reality — don't tick a phase early |
+| `docs/ipc.md` | command surface, events, and the rules for adding to either | `commands/mod.rs`, `lib.rs` handler list, `src/lib/ipc.ts` |
+| `docs/settings.md` | settings file shape, defaults, versioning | `src-tauri/src/settings.rs` |
+| `docs/ui-skins.md` | the six appearance axes, the skin token contract | `tokens.css`, the skin sheets, `settings.rs` enums |
 | `CONTRIBUTING.md` | clean-room requirement, dev setup, audio-path rules, style, commits | the real check commands |
 | Code comments | why, not what | the code next to them |
 
@@ -42,8 +45,8 @@ Diagrams are hand-drawn ASCII in fenced blocks, as in `architecture.md`. Keep th
 These are non-negotiable, because the project's credibility rests on them:
 
 - **Never overclaim bit-perfect.** Exclusive mode alone is not bit-perfect. Any mention
-  restates or links the three conditions: exclusive engaged, DSP fully bypassed, device
-  accepted the exact source rate and depth.
+  restates or links the four conditions in `architecture.md`: exclusive engaged, DSP fully
+  bypassed, device accepted the exact source rate and depth, and volume at unity.
 - **Never mark a phase done early.** A phase is done when its "done when" line is true. If
   half of it works, say which half.
 - **Keep the unsupported list accurate.** DSD/DSF, WavPack, APE and Musepack (no decoder in

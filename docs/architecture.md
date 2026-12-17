@@ -12,7 +12,7 @@ Two halves with a deliberately narrow seam.
                 │ commands (request)         │ events (coalesced, ~60Hz)
 ┌───────────────▼────────────────────────────┴───────────────────┐
 │                          Rust (Tauri)                           │
-│  audio engine · library · streaming sources · OS integration    │
+│  audio engine · library · OS integration                          │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -73,9 +73,16 @@ Reported as active only when **all** of these hold:
 1. Exclusive mode is engaged.
 2. The DSP chain is fully bypassed — EQ, tone, ReplayGain, balance, and resampling all off.
 3. `IsFormatSupported` accepted the source's exact sample rate and bit depth.
+4. The volume is at unity. Scaling a sample is modifying it, whatever the control is called.
 
 Then samples travel an integer path (i16/i24/i32) with no float round-trip. Exclusive mode *alone*
 does not imply bit-perfect, and Auvyrix does not claim it does.
+
+Condition 4 is worth saying out loud, because the player **starts at 75%**: out of the box, nothing
+is bit-perfect until the volume knob is turned to 100%, and the badge stays dark until it is. That
+is the engine being honest rather than the feature being broken — `bit_perfect_active` checks the
+level alongside the other three — but it does mean the shipped default and the headline feature
+pull against each other. The null test asks for unity explicitly for the same reason.
 
 ## Testing the audio path
 
@@ -182,7 +189,12 @@ src-tauri/src/
   stream/        radio, podcast, subsonic, dlna — one StreamSource    (phase 7)
                  trait
   queue.rs       explicit play queue, m3u/pls                         (phase 6)
-  os/            SMTC now-playing, media keys, tray                   (phase 6)
+  os/
+    effects.rs   Mica / Acrylic / blur, and what Windows actually granted
+    picker.rs    IFileOpenDialog folder picker, main thread only
+    window.rs    window modes: full, mini player, hidden in the tray
+    tray.rs      notification-area icon and its menu
+    media.rs     SMTC now-playing, media keys                         (phase 6)
   settings.rs    persisted user settings; atomic write, defaults on a bad file
   commands/      Tauri IPC surface (thin handlers only)
 ```
@@ -191,6 +203,49 @@ Shuffle and repeat are not waiting on `queue.rs`: they are already in, in the fr
 stand-in (`src/lib/stores/playlist.svelte.ts`), acting on whatever list the user last played
 from. What `queue.rs` is still for is the queue itself — an explicit, user-edited list that
 outlives the screen it came from, and the modes moving behind it.
+
+## Two windows
+
+There are two: `main`, declared in `tauri.conf.json`, and `mini`, built at runtime by
+`os::window::enter_mini` the first time a mini size is asked for. Afterwards it is hidden
+and reshown rather than destroyed — rebuilding would pay a webview's startup, and show a
+blank frame, on every switch between sizes.
+
+```
+                 ┌──────────────── Rust: os::window ────────────────┐
+  title bar  ───▶│  enter_mini / exit_mini / hide_to_tray / quit    │
+  tray menu  ───▶│  the only code that shows, hides, sizes or       │
+  CloseRequested │  positions a window                              │
+                 └───────┬──────────────────────────┬───────────────┘
+                         │                          │
+                  ┌──────▼──────┐            ┌──────▼──────┐
+                  │ main window │            │ mini window │
+                  │ index.html  │            │  mini.html  │
+                  │  App.svelte │            │ MiniApp.…   │
+                  └─────────────┘            └─────────────┘
+```
+
+Four things follow from that split, and each is a thing that would otherwise be a bug:
+
+- **The webview never moves a window.** Every transition is a command. That is what keeps
+  the mini window's capability at dragging and close, and the main window's to dragging,
+  close and the title-bar buttons — in neither case `allow-set-size`, `allow-set-always-on-top`
+  or `allow-hide`.
+- **Close is intercepted in Rust**, on `CloseRequested`, not in `TitleBar.svelte`. The
+  webview only ever sees its own button; Alt+F4 and a close from the taskbar never reach it.
+  Handling it there would make the button and the keyboard disagree.
+- **Each webview has its own copy of every store.** Engine state is fine — `player:state` is
+  a broadcast and both windows render the same snapshot from it. The *playlist* is not: only
+  the main window's copy holds the list being listened to, so Previous and Next from the mini
+  player and from the tray are relayed to that window as `player:control` rather than acted
+  on locally. Broadcast, they would advance two playlists and move the track twice.
+- **A window that has just opened has been told nothing.** The pump skips a snapshot
+  identical to the last one it sent, so the mini window seeds itself with `player_snapshot`
+  on mount; without it a window opened while paused renders empty until something changes.
+
+The window *effect* — Mica, Acrylic — stays `main`'s. `os::effects::apply` takes any window,
+but the status it records in managed state describes one of them, and the mini player's
+surface is the cover art, which has nothing to show through a Mica backing.
 
 ## Frontend conventions
 
@@ -205,6 +260,14 @@ outlives the screen it came from, and the modes moving behind it.
   `src-tauri/src/os/effects.rs` asks Windows for Mica or Acrylic behind it. The request can be
   refused, so the screen reports what was granted — never what was asked for.
 - Settings are owned by Rust, not the webview. See [settings.md](settings.md).
+- A window is dragged by `data-tauri-drag-region="deep"`, never the bare attribute. Bare, Tauri
+  drags only when the element carrying it is itself what was clicked — and both drag surfaces
+  here, the title bar and the whole mini player, are covered by children, so bare is a window
+  that does not move. Tauri's walk stops at the first clickable element it meets, which is what
+  keeps the window buttons, the transport keys and the seek bar clickable inside the region.
+- Right click belongs to the app. `src/lib/contextmenu.ts` cancels the webview's own menu in
+  both documents; an element that wants a menu of its own handles `contextmenu` and gets the
+  event either way. `data-native-menu` opts a subtree back into the platform's menu.
 - Only `transform` and `opacity` are animated; everything else drops frames in WebView2.
 - Long lists are virtualized. A 50k-track library must scroll at 60 fps.
 

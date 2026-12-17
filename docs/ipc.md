@@ -21,7 +21,7 @@ This matters most for `player.bitPerfect`, which is written only from an engine 
 derived in TypeScript — not from "exclusive mode is on", not from comparing the device format to
 the source format. Only the engine knows whether `IsFormatSupported` accepted the exact source
 rate and depth and whether the DSP chain was genuinely bypassed. See
-[`architecture.md`](architecture.md) for the three conditions.
+[`architecture.md`](architecture.md) for the four conditions.
 
 ## Command surface
 
@@ -33,6 +33,12 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `window_effect_status` | – | `WindowEffectStatus` | `os/effects.rs` |
 | `set_audio_settings` | `audio: AudioSettings` | `Result<(), String>` | `settings.rs` + engine |
 | `set_last_folder` | `path: String` | `Result<(), String>` | `settings.rs` |
+| `set_window_settings` | `window: WindowSettings` | `Result<(), String>` | `settings.rs` |
+| `window_enter_mini` | `mode: MiniModeId` | `Result<(), String>` | `os/window.rs` |
+| `window_exit_mini` | – | `Result<(), String>` | `os/window.rs` |
+| `window_quit` | – | – | `os/window.rs` |
+| `tray_available` | – | `bool` | `os/tray.rs` |
+| `player_relay` | `action: PlayerControl` | – | `lib.rs` |
 | `player_load` | `path: String`, `play: Option<bool>` | `Result<(), String>` | `audio/engine.rs` |
 | `player_play` | – | `Result<(), String>` | `audio/engine.rs` |
 | `player_pause` | – | `Result<(), String>` | `audio/engine.rs` |
@@ -43,6 +49,9 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `player_set_next` | `path: Option<String>` | `Result<(), String>` | `audio/engine.rs` |
 | `player_snapshot` | – | `EngineSnapshot` | `audio/engine.rs` |
 | `list_folder` | `path: String` | `Result<FolderListing, String>` | `library/mod.rs` |
+| `list_folder_places` | – | `Vec<FolderPlace>` | `library/mod.rs` |
+| `pick_folder` | `start` | `Result<Option<String>, String>` | `os/picker.rs` |
+| `folder_picker_available` | – | `bool` | `os/picker.rs` |
 | `list_output_devices` | – | `Result<Vec<DeviceInfo>, String>` | `audio/output` |
 | `library_stats` | – | `Result<LibraryStats, String>` | `library/db.rs` |
 | `library_scan` | – | `Result<(), String>` | `library/scanner.rs` |
@@ -53,7 +62,7 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `library_albums` | `limit`, `offset` | `Result<Vec<Album>, String>` | `library/db.rs` |
 | `library_artists` | `limit`, `offset` | `Result<Vec<NamedGroup>, String>` | `library/db.rs` |
 | `library_genres` | `limit`, `offset` | `Result<Vec<NamedGroup>, String>` | `library/db.rs` |
-| `library_tracks` | `sort`, `desc`, `limit`, `offset` | `Result<Vec<Track>, String>` | `library/db.rs` (`TrackSort`) |
+| `library_tracks` | `sort`, `desc`, `genre`, `quality`, `limit`, `offset` | `Result<Vec<Track>, String>` | `library/db.rs` (`TrackSort`, `TrackFilter`) |
 | `library_random_tracks` | `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_album_tracks` | `album`, `artist`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_artist_albums` | `artist: String`, `limit` | `Result<Vec<Album>, String>` | `library/db.rs` |
@@ -75,15 +84,74 @@ is not an aggregate and an offset resumes it exactly; `sort` names one of `db::T
 orders (`title`, `artist`, `album`, `added`, `duration`) and an unknown sort is an error rather
 than a silent fall back to the default.
 
+`library_tracks` also carries the Songs screen's filters, for the same reason it carries the
+sort: the list can be the whole library, so narrowing it in the webview would mean paging 50k
+rows across the bridge to show 300 of them. `genre` is matched against the whole tag in the
+collation the genre browse groups in — null or empty means every genre — and `quality` names
+one of `db::TrackQuality`'s bands (`any`, `lossless`, `hires`, `lossy`), decided from the
+recorded bit depth and sample rate rather than from a list of codec names. An unknown band is
+an error on the same grounds as an unknown sort: a screen that silently showed everything
+while saying it was filtered is worse than one that reports a failure.
+
 `library_random_tracks` takes no `offset` at all, which is the third way a read can relate to
 paging. It is what "shuffle category" plays: a run drawn at random from the whole library. A
 random order has no page two — an offset would re-roll the order and hand back rows the first
 page already showed — so it is one bounded request clamped to the same `MAX_ROWS`. Two thousand
 tracks is several days of music, which is longer than a sitting.
 
+`pick_folder` is the one handler that is **synchronous on purpose**. Tauri runs sync handlers
+on the main thread and async ones on the runtime's pool, and `IFileOpenDialog::Show` runs a
+nested modal message loop that belongs on the thread owning the window — making it `async`
+would be a hang. `Ok(None)` is a cancelled dialog, which the view treats as an outcome rather
+than an error. It grants nothing: the result is a string, and it becomes readable only if the
+page then calls `library_add_folder`, which is the one command that widens the asset-protocol
+scope.
+
+`list_folder_places` is what makes the Folders view navigable without a path typed into it —
+the configured library folders, the per-user locations (`Music`, `Downloads`, `Desktop`), and
+the drives. The drives come from `GetLogicalDrives`, not from probing each letter: probing an
+optical drive with no disc can block for seconds and pop a "There is no disk in the drive"
+dialog the app never asked for.
+
 `player_set_next` is a hint for the
 gapless transition, not a queue — the engine pre-opens that file's decoder and forgets it at
 the boundary. The real queue is phase 6.
+
+## Window modes
+
+The four `window_*` commands are the whole of the webview's reach over the windows. Nothing
+in `src/` shows, hides, sizes or positions one; `os::window` does all of it. That is what
+keeps the mini window's capability down to `allow-start-dragging` and `allow-close`; the
+main window's adds the title-bar buttons (`allow-minimize`, `allow-toggle-maximize`,
+`allow-is-maximized`), but neither window can show, hide, size or position itself.
+
+They are **synchronous on purpose**, like `pick_folder` and for the same reason: Tauri runs a
+sync handler on the main thread, and Win32 window manipulation belongs on the thread that owns
+the window.
+
+`window_enter_mini` is the one exception, and it is the opposite case: it may have to *build*
+the mini window, and `WebviewWindowBuilder::build` blocks until the event loop has created the
+webview — which on the event loop's own thread is a deadlock, not a wait (wry#583). It is
+therefore `#[tauri::command(async)]`: the body stays synchronous, Tauri runs it on a worker.
+The tray menu reaches the same switch through `os::window::choose_mini_detached`, which spawns
+a thread for it, because a menu handler runs on the main thread and cannot be made `async`.
+Moving or resizing a window that already exists has no such problem, so `window_exit_mini`,
+`window_quit` and the rest stay sync.
+
+There is deliberately **no** `window_hide_to_tray`. The title bar's close button keeps calling
+`window.close()`, which raises `CloseRequested`, which Rust answers — hiding every window or
+letting the close through. Hiding from the webview instead would leave Alt+F4 and a close from
+the taskbar doing something different, because the webview never sees those.
+
+`window_quit` is the one real-exit path. It goes through `app.exit`, so `RunEvent::Exit` still
+runs and the library's write-ahead log is still checkpointed; closing the windows instead would
+be caught by the close-to-tray handler and merely hide them.
+
+`tray_available` reports capability *and* outcome — the platform supports a tray icon **and**
+one was actually created at startup. The settings screen offers close-to-tray only while it is
+true, and the Rust side enforces the same condition regardless of what is stored: a close
+button that hides the last window with no icon to bring it back leaves a process the user can
+hear and cannot reach. Same rule as `window_effect_status` — report what was granted.
 
 Two further commands exist only in debug builds and are deliberately absent from the table:
 `dev_seed_library` and `dev_clear_seeded_library` fill the library with synthetic bench rows
@@ -151,6 +219,31 @@ is the one to copy.
 | Event | Payload | Emitted by |
 |---|---|---|
 | `player:state` | `EngineSnapshot` | the state pump in `lib.rs` |
+| `player:control` | `PlayerControl` | the tray menu and `player_relay` |
+| `window:mini-mode` | `MiniModeId` | `os/window.rs` |
+
+`player:state` is a **broadcast**: every webview receives it, so the mini-player window renders
+engine state with nothing added to the backend. Two consequences worth knowing. The pump skips
+a snapshot identical to the last one it sent, so a window that has just opened has been told
+nothing — the mini window seeds itself with `player_snapshot` on mount, or it would render
+empty until something changed. And an emit that fails is logged and carried on rather than
+stopping the pump: hidden to the tray there may be no webview listening at that instant, and a
+pump that stopped for good would leave the UI frozen on the next reshow, with the music still
+playing behind it.
+
+`window:mini-mode` is addressed to the **mini** window, and subscribed only there. Switching
+sizes resizes that window rather than rebuilding it, so its document is not reloaded and has
+to be told which size it now is; a window built fresh reads the mode from the settings
+instead.
+
+`player:control` is the opposite — addressed to **one** window, `main`, and subscribed only
+there. It carries `previous` or `next` from the tray menu or from the mini player's arrows.
+Play, pause, seek and volume are not on it: those go straight to the engine, which knows what
+they mean. What follows the current track does not live in the engine — it is the frontend's
+stand-in playlist (`src/lib/stores/playlist.svelte.ts`) — and each webview has its own copy of
+that store, of which only the main window's holds the list being listened to. Broadcast, the
+mini player would advance a second, empty playlist and the track would move twice. Phase 6's
+queue is what moves the answer into Rust and makes this event unnecessary.
 
 Engine state arrives as **one coalesced event at approximately 60 Hz**, not as per-frame IPC and
 not as one event per field.

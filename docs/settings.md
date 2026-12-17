@@ -26,6 +26,11 @@ created on first write.
     "gradient": "soft",
     "transparency": "off",
     "art_backdrop": "blend",
+    "art_cover_bg": false,
+    "art_hide_carousel": false,
+    "seek_style": "default",
+    "footer_art_disc": false,
+    "icon_colors": false,
     "accent": null
   },
   "audio": {
@@ -36,6 +41,12 @@ created on first write.
   "library": {
     "last_folder": "C:\Users\you\Music",
     "folders": ["C:\Users\you\Music"]
+  },
+  "window": {
+    "close_action": "tray",
+    "mini_mode": "square-md",
+    "mini_x": null,
+    "mini_y": null
   }
 }
 ```
@@ -49,12 +60,21 @@ created on first write.
 | `ui.gradient` | `off`, `soft`, `vivid` | `soft` |
 | `ui.transparency` | `off`, `subtle`, `strong` | `off` |
 | `ui.art_backdrop` | `blend`, `default` | `blend` |
+| `ui.art_cover_bg` | `true`, `false` | `false` |
+| `ui.art_hide_carousel` | `true`, `false` | `false` |
+| `ui.seek_style` | `default`, `line`, `pulse` | `default` |
+| `ui.footer_art_disc` | `true`, `false` | `false` |
+| `ui.icon_colors` | `true`, `false` | `false` |
 | `ui.accent` | `#rrggbb`, or `null` for the theme's accent | `null` |
 | `audio.device_id` | WASAPI endpoint ID, or `null` for the system default | `null` |
 | `audio.exclusive` | `true`, `false` | `false` |
 | `audio.buffer_ms` | 5–1000, clamped on load | `20` |
 | `library.last_folder` | any path, or `null` | `null` |
 | `library.folders` | up to 64 paths, deduplicated | `[]` |
+| `window.close_action` | `tray`, `quit` | `tray` |
+| `window.mini_mode` | `square-sm`, `square-md`, `footer`, `footer-sm` | `square-md` |
+| `window.mini_x` | screen x of the mini window, or `null` | `null` |
+| `window.mini_y` | screen y of the mini window, or `null` | `null` |
 
 `last_folder` is the directory the Folders view reopens on launch. `folders` are the roots the
 library scanner indexes and watches. Neither is validated on load: a folder can be renamed,
@@ -83,6 +103,91 @@ asked for.
 `ui.art_backdrop` spells the plain presentation `default`, matching the label on the screen. Note
 that it is deliberately *not* the serde default: the player ships with the blurred bleed, and a
 settings file written before this field existed must keep it.
+
+`ui.art_cover_bg` is the stronger presentation of the same thing. Where `blend` gives the player one
+blurred wash of the cover, this gives it three bands down the screen: the cover itself, unblurred
+and edge-to-edge behind the artwork; a fade out of it across the band where the title sits; and
+below that the cover's own colours alone, carrying the transport. It is two copies of one decoded
+image — a sharp one under a static mask over a heavily blurred one — so the whole background
+composites once. The now-playing bar takes the same colours, blurred past recognition because at
+86px tall the cover crops to a band across its middle anyway.
+
+It reaches the window, not the player: the shell mounts it behind everything and the title bar and
+the nav rail wear a scrim of the window backing instead of painting it, so the art runs edge to
+edge with no dark frame down two sides. That is also why the player goes transparent and the
+screen behind it fades out while it is up — with nothing opaque between the art and the window's
+corners, a track list would otherwise show through the artwork.
+
+The two keys are one choice in two parts — `art_backdrop` is whether the cover reaches the
+background at all, this is how far it goes — so it does nothing while `art_backdrop` is `default`.
+Off by default, unlike the backdrop: it tints two surfaces at once from whatever is playing, which
+is a strong look to hand someone who did not ask for it.
+
+`ui.art_hide_carousel` drops the player's row of covers, leaving the background to be the artwork.
+It is named for hiding rather than showing so that an absent field means the shipped behaviour, as
+every other key here does. It needs `art_cover_bg`, and is ignored without it: a player with
+neither the carousel nor a cover behind it would have no artwork on the screen at all. The pager
+keeps its space in the layout when hidden, so the controls stay where they were, and it keeps its
+drag, so the background still changes track under the pointer.
+
+`ui.seek_style` is presentation only — all three are the same control, with the same drag, the same
+keyboard and the same ARIA, and all three keep the handle hidden until the pointer is over the bar
+or the bar is being dragged. `default` is the rail with a round handle. `line` swaps that handle
+for a thin marker standing across the rail. `pulse` draws the played part as an ECG trace that
+scrolls one beat per cycle while the track plays and freezes when it pauses; its duration cannot be
+a motion token, since a token collapsed to 1ms would spin it rather than stop it, so it honours
+`prefers-reduced-motion` and `data-motion="reduced"` with rules of its own. Its beats are not a
+tiling: fourteen different ones are generated from a fixed seed and drawn twice, and the scroll
+travels exactly one of those periods, which is how an irregular trace still loops without a seam.
+
+`ui.footer_art_disc` draws the now-playing bar's cover as a disc that turns while the track plays
+and stops where it was when it pauses — paused, not removed, so it picks the turn back up rather
+than snapping to the top. The turning element is inside the one the shared-element transition
+measures, because the bounding box of a rotating square changes size as it goes round. It carries
+the same hand-written reduced-motion rules as the pulse seek bar, for the same reason.
+
+`ui.icon_colors` gives each icon in the nav rail and on the Settings screens a colour of its own
+instead of the colour of the text beside it. The colour is not random per render: the hue is a
+hash of the icon's name (`src/lib/icons/colors.ts`), so an icon keeps its colour between renders,
+skins and runs — a hue drawn fresh each time would flicker as the rail re-rendered and two screens
+would disagree about what colour Albums is. Only the hue comes from the name; lightness and chroma
+are `--icon-tint-l` and `--icon-tint-c`, theme tokens the light theme restates, which is what keeps
+every hue the hash can land on readable on the surface it sits on. Off by default: the shipped rail
+is monochrome but for the accent.
+
+`window` is its own section rather than four more `ui` fields, for two reasons. `close_action`
+is behaviour, not appearance — it decides whether the app keeps running, which is a different
+kind of question from what colour it is. And `set_ui_settings` carries an OS side effect: it
+re-applies Mica or Acrylic to the calling window and returns what the compositor granted. A
+write of a mini-player size has no business asking Windows for a backdrop, so it goes through
+`set_window_settings`, which only saves. Adding a section does **not** bump `version`; see
+[Versioning](#versioning).
+
+`window.close_action` is a request the tray has to be able to honour. If no icon could be put in
+the notification area, closing quits whatever this says, and the settings screen reports that
+instead of offering the choice — the same rule as `ui.transparency`. Hiding the last window with
+no icon to bring it back leaves a process the user can hear and cannot reach, which is worse
+than a close button that closes.
+
+`window.mini_mode` names a size; the pixels live in `os::window::mini_size` and in the mode's
+CSS. The two are separate on purpose: a size may be tuned, and tuning it must not change what is
+in anyone's settings file. Both the title bar's menu and the tray's submenu write this field, so
+each shows the size the other last chose.
+
+`window.mini_x` / `mini_y` are the only values in this file the **webview does not own**. Rust
+writes them when the mini window is hidden — on the way back to the full window, on the way to
+the tray, and on quit — rather than on every `Moved` event, because the file is rewritten
+atomically on each save and a drag across the screen would otherwise rewrite it a few hundred
+times. The settings screen echoes back whatever it loaded, so a write from there cannot forget a
+position the user has just dragged to.
+
+They are also the one field validated against the *world* rather than against a range. A stored
+position is dropped when it lands on no currently attached monitor: restored to coordinates
+nothing draws, a borderless always-on-top window is running, invisible, and impossible to drag
+back. The check runs in `os::window` at placement time rather than in `settings::load`, which is
+deliberately pure and has no app handle to ask about monitors — and the monitors can change
+between launch and the moment the window opens. An empty monitor list means enumeration failed,
+which is not evidence the position is bad, so the position is kept.
 
 `audio.buffer_ms` is the exclusive-mode device period. Shared mode ignores it — there the
 Windows mixer owns the period. An out-of-range value is clamped rather than rejected, the
@@ -118,8 +223,10 @@ silently resets every preference — the failure mode this is here to prevent.
 `version` is the schema version, currently `1`. It exists so a future incompatible change has
 somewhere to branch:
 
-- A **compatible** change — a new field, a new enum variant — does not bump `version`.
-  `#[serde(default)]` already handles it.
+- A **compatible** change — a new field, a new enum variant, a whole new *section* — does not
+  bump `version`. `#[serde(default)]` already handles it, section included: `window` was added
+  this way, and a file written before it existed loads with the shipped behaviour in every one
+  of its fields.
 - An **incompatible** change — a field's meaning or type changing — bumps `version` and adds a
   migration step in `load` that reads the old shape and writes the new one.
 
@@ -128,15 +235,15 @@ defaults. Do not guess at a schema from the future.
 
 ## Sections
 
-The settings screen is honest about what is not built. Only Appearance does anything today;
-everything else renders disabled with its phase number.
+The settings screen is honest about what is not built. Look and Feel, Audio and Library
+work today; Playback renders disabled with its phase number.
 
 The screen is a root list of categories, each drilling into its own page. Every root row carries
 the values currently in force, so the list reads as a status page as much as a menu.
 
 | Category | Contents | State |
 |---|---|---|
-| Look and Feel | skin, theme, accent, UI gradients, density, motion, app transparency, album art | works |
+| Look and Feel | skin, theme, accent, UI gradients, density, motion, app transparency, album art, window | works |
 | Audio | output device, exclusive mode, buffer size, output status | works |
 | Library | music folders, rescan, index status | works |
 | Playback | equalizer, ReplayGain, crossfade | phase 5 |

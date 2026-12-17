@@ -19,8 +19,19 @@ modern, animated Svelte front end.
 
 ## Status
 
-Early development. See [`docs/roadmap.md`](docs/roadmap.md) for the phase plan, and
-[`docs/architecture.md`](docs/architecture.md) for how the halves fit together.
+**Version 1.7.0.** Phases 0 to 3 are done and verified on hardware. Phase 4 is built and its
+browse queries are measured; its one remaining gate is a frame-rate figure nobody has watched
+yet, so the phase stays unticked. Phase 6's window half — mini player, tray, background
+playback — is in, and the queue it belongs with is not. DSP (5), streaming (7) and release
+engineering (8) are outstanding, which is the honest shape of this build: a player that browses
+a 50k-track library and renders bit-perfect when all four conditions hold — exclusive engaged,
+the DSP chain bypassed, the device accepting the source's exact rate and depth, and the volume
+at unity, which the shipped 75% default is not
+([the conditions in full](docs/architecture.md#the-bit-perfect-conditions)) — with no equalizer
+and no streaming sources.
+
+See [`docs/roadmap.md`](docs/roadmap.md) for each phase's "done when" and what is deliberately
+carried, and [`docs/architecture.md`](docs/architecture.md) for how the halves fit together.
 
 | Phase | Area | State |
 |---|---|---|
@@ -30,11 +41,13 @@ Early development. See [`docs/roadmap.md`](docs/roadmap.md) for the phase plan, 
 | 3 | Library: scan, tags, artwork, search | done |
 | 4 | Player and library UI | built; browse queries measured, frame rate not |
 | 5 | DSP: equalizer, tone, ReplayGain | planned |
-| 6 | Queue, playlists, OS integration | planned |
+| 6 | Queue, playlists, OS integration | window half in: mini player, tray, background playback |
 | 7 | Streaming: radio, podcasts, Subsonic, DLNA | planned |
 | 8 | Packaging and release | planned |
 
-## Planned features
+## Features
+
+Built unless a group says otherwise. The roadmap names the phase each one belongs to.
 
 **Playback**
 - Bit-perfect WASAPI exclusive output with automatic sample-rate switching
@@ -42,7 +55,7 @@ Early development. See [`docs/roadmap.md`](docs/roadmap.md) for the phase plan, 
 - FLAC, ALAC, WAV, AIFF, MP3, AAC, Vorbis
 - Real-time-safe engine: no allocation on the audio callback
 
-**Processing**
+**Processing** — phase 5, not built yet
 - 10-band graphic equalizer (31 Hz – 16 kHz) with a direct-manipulation curve
 - Parametric mode, bass/treble shelves, preamp, limiter
 - ReplayGain, crossfade, balance
@@ -56,12 +69,24 @@ Early development. See [`docs/roadmap.md`](docs/roadmap.md) for the phase plan, 
 - Album art as a blurred player backdrop, or the plain cover
 - Reduced-motion preference, independent of the OS setting
 
+**Window**
+- Mini player in four sizes — two squares and two strips — always on top, remembering
+  where you left it. Dragged by its artwork from anywhere on its surface; the small square
+  shows the cover alone and reveals its controls on hover, the medium square keeps them on
+  screen
+- Closing keeps playing: every window hides and Auvyrix stays in the notification area,
+  with transport and the mini sizes on the tray icon's menu. Switchable back to a plain
+  quit in Look and Feel
+- One instance per machine: launching the shortcut again reveals the one already running
+- Right click belongs to the app: the webview's own "Back / Reload / Save as" menu never
+  appears, in either window
+
 **Library**
 - Fast parallel folder scanning with incremental rescan
-- Browse by folder, album, artist, genre, playlist
+- Browse by folder, album, artist, genre and song
 - Full-text search, embedded and folder artwork
 
-**Streaming** — all without an account
+**Streaming** — phase 7, not built yet; all without an account
 - Internet radio via the keyless [Radio Browser](https://api.radio-browser.info) database
 - Podcasts by RSS feed, with offline download
 - Your own Subsonic / Navidrome / Jellyfin server
