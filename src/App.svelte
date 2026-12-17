@@ -10,15 +10,34 @@
   import AlbumsView from './lib/views/AlbumsView.svelte';
   import GroupsView from './lib/views/GroupsView.svelte';
   import PlayerView from './lib/views/PlayerView.svelte';
-  import { ipc, IpcUnavailableError, onPlayerState, type AppInfo } from './lib/ipc';
+  import CoverBackdrop from './lib/player/CoverBackdrop.svelte';
+  import {
+    ipc,
+    IpcUnavailableError,
+    onPlayerControl,
+    onPlayerState,
+    type AppInfo
+  } from './lib/ipc';
   import { player } from './lib/stores/player.svelte';
   import { playlist } from './lib/stores/playlist.svelte';
   import { library } from './lib/stores/library.svelte';
   import { settings } from './lib/stores/settings.svelte';
   import { ui } from './lib/stores/ui.svelte';
   import { tokenMs } from './lib/tokens';
+  import { suppressNativeContextMenu } from './lib/contextmenu';
 
   let info = $state<AppInfo | null>(null);
+
+  /** Whether the playing cover is currently the window's background.
+   *
+   *  Owned here rather than by the player because it reaches past the player:
+   *  under the title bar and under the nav rail, so the window has one
+   *  continuous background and the artwork does not stop against a dark frame
+   *  on two sides. Tied to `playerOpen`, which stays true for the exit, so the
+   *  art leaves with the player rather than a frame before it. */
+  const windowArt = $derived(
+    ui.playerOpen && settings.artBackdrop === 'blend' && settings.artCoverBg
+  );
 
   /** The phase 4 frame-rate harness, in dev builds only.
    *
@@ -56,6 +75,11 @@
   $effect(() => {
     settings.apply();
   });
+
+  // Right click belongs to the app, not to the webview underneath it. One
+  // listener for the document, like the engine subscription below, rather than
+  // a handler per component. See `lib/contextmenu.ts`.
+  $effect(() => suppressNativeContextMenu());
 
   // A drill-down belongs to the screen it was opened from. Leaving it open
   // behind a different screen would show an album's tracks under the Genres
@@ -107,6 +131,48 @@
     };
   });
 
+  // Transport controls relayed from the tray menu or the mini player.
+  //
+  // Only this window subscribes, and the event is addressed to it rather than
+  // broadcast: each webview has its own copy of the playlist store, and only
+  // this one holds the list being listened to. Play and pause are not here —
+  // those go straight to the engine, which knows what they mean. What follows
+  // the current track is the stand-in playlist's answer until phase 6's queue
+  // moves it into Rust.
+  $effect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+
+    onPlayerControl((action) => {
+      if (action === 'next') playlist.next();
+      else playlist.previous();
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((e) => console.error('player:control subscribe failed', e));
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  });
+
+  /** Quit for real, past a close button that may be set to hide to the tray.
+   *
+   *  In-window only: a global hotkey needs the OS to register it, which is
+   *  phase 6's media-key work. This is the keyboard equivalent of the tray
+   *  menu's Quit, for anyone who does not want to reach for the tray to end an
+   *  app they can see. */
+  function onKeyDown(event: KeyboardEvent) {
+    if (!event.ctrlKey || event.key.toLowerCase() !== 'q') return;
+    event.preventDefault();
+    ipc.quit().catch((e) => {
+      if (!(e instanceof IpcUnavailableError)) console.error('window_quit failed', e);
+    });
+  }
+
   // The player's exit animation lifetime. `closePlayer` only *starts* the
   // exit; the player stays mounted (fading/dropping via its `closing`
   // class) for one `--t-med`, then unmounts. Reading the token here means
@@ -119,7 +185,13 @@
   });
 </script>
 
-<div class="shell" class:ready={settings.loaded}>
+<svelte:window onkeydown={onKeyDown} />
+
+<div class="shell" class:ready={settings.loaded} class:art-window={windowArt}>
+  {#if windowArt}
+    <CoverBackdrop closing={ui.playerExiting} />
+  {/if}
+
   <TitleBar version={info?.version ?? null} />
   <div class="body">
     <NavRail />
@@ -146,15 +218,27 @@
         {/if}
       </div>
 
-      <!-- The player covers the content area but not the rail or the bar, so
-           the transport stays where it was and the shared-element transition
-           has somewhere to start from. -->
+      <!-- The player covers the content area but not the rail, so navigating
+           out of it is still possible; the bar below is hidden for as long as
+           it is up (see below). -->
       {#if ui.playerOpen}
         <PlayerView closing={ui.playerExiting} />
       {/if}
     </main>
   </div>
-  <NowPlayingBar />
+
+  <!-- Hidden while the player is up: the player carries the same transport, and
+       two live sets of prev/play/next for one track is one too many.
+       Gated on `playerOpen` rather than on `playerExiting`, so the bar comes
+       back on the same flush the player unmounts — remounting it when the exit
+       *starts* would grow the content area and resize the player's artwork
+       half-way through its fade. On the way in it unmounts in the same flush
+       the player mounts, so the hero's destination is already at its final
+       size when `playSharedArt` measures it, and the origin captured from the
+       bar's thumbnail is still the rectangle the cover was visibly in. -->
+  {#if !ui.playerOpen}
+    <NowPlayingBar />
+  {/if}
 
   {#if Bench}
     <Bench />
@@ -179,6 +263,33 @@
 
   .shell.ready {
     opacity: 1;
+  }
+
+  /* The cover reaching the window's edges.
+     The shell stops painting the window backing and hands it to the surfaces
+     above the art as a scrim instead: enough of it for the rail's labels and
+     the title bar's controls to stay readable, little enough that the art is
+     plainly behind them. One scrim, not two, which is why the shell's own
+     background goes rather than being painted under theirs.
+     `isolation` because the backdrop is a negative-z child: without a
+     stacking context here it would paint behind the window's background and
+     never be seen. */
+  .shell.art-window {
+    background: transparent;
+    isolation: isolate;
+    --bg-window: color-mix(in oklab, var(--bg-base) 62%, transparent);
+  }
+
+  .shell.art-window main {
+    background: transparent;
+  }
+
+  /* The player above it is transparent now, so the screen it covers has to go
+     — otherwise a track list shows through the artwork. It fades rather than
+     vanishing, over the same `--t-med` the player takes to arrive and leave,
+     so closing the player brings the browse screen back with it. */
+  .shell.art-window .view {
+    opacity: 0;
   }
 
   .body {
@@ -211,5 +322,6 @@
   .view {
     height: 100%;
     overflow-y: auto;
+    transition: opacity var(--t-med) var(--ease-out);
   }
 </style>

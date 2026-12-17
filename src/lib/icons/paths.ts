@@ -73,11 +73,43 @@ export const icons = {
   waveform: {
     d: ['M3 12h2', 'M7.5 8v8', 'M12 4.5v15', 'M16.5 8v8', 'M21 12h-2']
   },
+  /** Look and Feel: a palette with its thumb hole and four wells. */
+  palette: {
+    d: [
+      'M12 3.3a8.7 8.7 0 1 0 0 17.4c1.05 0 1.9-.85 1.9-1.9 0-.5-.2-.95-.52-1.28a1.8 1.8 0 0 1 1.28-3.07h2.04A4.6 4.6 0 0 0 20.7 9.7C19.9 6 16.3 3.3 12 3.3Z'
+    ],
+    circles: [
+      { cx: 7.5, cy: 12.2, r: 1.15, fill: true },
+      { cx: 9.3, cy: 7.9, r: 1.15, fill: true },
+      { cx: 14.2, cy: 7.6, r: 1.15, fill: true },
+      { cx: 17.4, cy: 11, r: 1.15, fill: true }
+    ]
+  },
+  /** Audio: a cabinet with a woofer and a tweeter. */
+  speaker: {
+    d: ['M6.2 3.6h11.6a1.6 1.6 0 0 1 1.6 1.6v13.6a1.6 1.6 0 0 1-1.6 1.6H6.2a1.6 1.6 0 0 1-1.6-1.6V5.2a1.6 1.6 0 0 1 1.6-1.6Z'],
+    circles: [
+      { cx: 12, cy: 14.6, r: 3.3 },
+      { cx: 12, cy: 7.6, r: 1.3 }
+    ]
+  },
 
   // --- library ---
   search: { d: ['M20 20l-3.6-3.6'], circles: [{ cx: 11, cy: 11, r: 6.4 }] },
   folder: { d: ['M3.5 7.2a1.7 1.7 0 0 1 1.7-1.7h3.3l2 2.4h8.3a1.7 1.7 0 0 1 1.7 1.7v7.9a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7Z'] },
-  album: { d: [], circles: [{ cx: 12, cy: 12, r: 8.2 }, { cx: 12, cy: 12, r: 2.4 }] },
+  album: {
+    d: [],
+    circles: [
+      { cx: 12, cy: 12, r: 8.2 },
+      { cx: 12, cy: 12, r: 4.7 },
+      { cx: 12, cy: 12, r: 1.4, fill: true }
+    ]
+  },
+  // A shelf of spines, one of them leaning. Reads as a collection at 19px,
+  // where a stack of discs reads as one disc.
+  library: {
+    d: ['M4 5.2h3v13.6H4Z', 'M8.6 5.2h3v13.6h-3Z', 'M14.3 6.1 17.2 5.4l3 13.2-2.9.7Z']
+  },
   artist: {
     d: ['M12 3.8a3 3 0 0 1 3 3v4.4a3 3 0 1 1-6 0V6.8a3 3 0 0 1 3-3Z', 'M6 11a6 6 0 0 0 12 0', 'M12 17.2V20.5', 'M8.8 20.5h6.4']
   },
@@ -96,7 +128,11 @@ export const icons = {
     circles: [{ cx: 12, cy: 17.5, r: 2.6 }]
   },
   server: {
-    d: ['M4 5.5h16v5H4Z', 'M4 13.5h16v5H4Z', 'M7 8h.01', 'M7 16h.01']
+    d: ['M4 5.5h16v5H4Z', 'M4 13.5h16v5H4Z', 'M14.6 8h2.6', 'M14.6 16h2.6'],
+    circles: [
+      { cx: 7.2, cy: 8, r: 1, fill: true },
+      { cx: 7.2, cy: 16, r: 1, fill: true }
+    ]
   },
   network: {
     d: ['M12 14.5V9.5', 'M4.2 18.5h4.6v2.6H4.2Z', 'M15.2 18.5h4.6v2.6h-4.6Z', 'M6.5 18.5v-2.2h11v2.2'],
@@ -124,7 +160,15 @@ export const icons = {
   winMinimize: { d: ['M5 12h14'] },
   winMaximize: { d: ['M5.5 5.5h13v13h-13Z'] },
   winRestore: { d: ['M8 8V5.5h10.5V16H16', 'M5.5 8H16v10.5H5.5Z'] },
-  winClose: { d: ['M6.5 6.5 17.5 17.5', 'M17.5 6.5 6.5 17.5'] }
+  winClose: { d: ['M6.5 6.5 17.5 17.5', 'M17.5 6.5 6.5 17.5'] },
+  // A window with a smaller one nested in its lower-right corner: shrink to the
+  // mini player. The inner square shares that corner rather than floating
+  // inside, which is what keeps it from reading as four cells of a grid at
+  // 16px, and what distinguishes it from `winRestore`'s two offset squares.
+  winMini: { d: ['M4.5 5.5h15v13h-15Z', 'M12.5 12h7v6.5h-7Z'] },
+  // The mini player's own control, the same idea reversed: the small window
+  // with a diagonal leaving it for the far corner — back to full size.
+  winExpand: { d: ['M10.5 13h8.5v6h-8.5Z', 'M5 11.5V5h6.5', 'M5 5l7 7'] }
 } satisfies Record<string, IconDef>;
 
 export type IconName = keyof typeof icons;

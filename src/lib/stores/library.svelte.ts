@@ -63,9 +63,20 @@ export type BrowseList = 'albums' | 'artists' | 'genres' | 'songs';
  *  which owns the actual `ORDER BY`; this is only the name sent over. */
 export type SongSort = 'title' | 'artist' | 'album' | 'added' | 'duration';
 
-/** What the user has drilled into, if anything. */
+/** Audio-format band the Songs list can be narrowed to. Mirrors
+ *  `db::TrackQuality`, which owns the predicates — `hires` in particular is
+ *  the engine's definition of beyond-CD, not one restated here. */
+export type SongQuality = 'any' | 'lossless' | 'hires' | 'lossy';
+
+/** What the user has drilled into, if anything.
+ *
+ *  An album carries the cover its tile was showing. The detail screen derives
+ *  the cover from the tracks once they arrive — so the same album looks the
+ *  same however it was reached — but that is a query away, and the shared
+ *  element flying out of the tile has to land on a picture rather than on a
+ *  placeholder that swaps a frame later. */
 export type Selection =
-  | { kind: 'album'; album: string; artist: string }
+  | { kind: 'album'; album: string; artist: string; artworkId?: string | null }
   | { kind: 'artist'; name: string }
   | { kind: 'genre'; name: string };
 
@@ -95,8 +106,15 @@ class LibraryState {
   songs = $state<LibraryTrack[]>([]);
   songSort = $state<SongSort>('title');
   songsDesc = $state(false);
+  /** Genre the Songs list is narrowed to; the empty string is every genre. */
+  songGenre = $state('');
+  /** Format band the Songs list is narrowed to. */
+  songQuality = $state<SongQuality>('any');
   /** True when Songs stopped at [`MAX_SONG_ROWS`] rather than at the end. */
   songsTruncated = $state(false);
+  /** Whether Songs is showing less than the whole library, so a view can tell
+   *  "no songs match" apart from "no songs indexed". */
+  readonly songsFiltered = $derived(this.songGenre !== '' || this.songQuality !== 'any');
 
   /** Per-list load state, genuinely per list.
    *
@@ -135,6 +153,29 @@ class LibraryState {
 
   /** The album, artist or genre whose tracks are open. */
   selection = $state<Selection | null>(null);
+  /** Selections behind the open one, innermost last.
+   *
+   *  An artist's screen drills into one of its records, and that record
+   *  replaces the detail in place rather than stacking a second screen on top
+   *  of it. Without a trail, Back from there landed on the Artists list and the
+   *  artist it was reached through was gone.
+   *
+   *  A plain field, not `$state`: nothing renders it, so pushing to it must not
+   *  invalidate anything. */
+  private trail: Selection[] = [];
+  /** Bumped on every selection change, so a track list that arrives late can
+   *  tell whether it is still wanted.
+   *
+   *  A counter rather than a comparison against `selection` itself. `$state`
+   *  wraps an object in a proxy on assignment, so the value read back is never
+   *  reference-equal to the object that was handed in: `this.selection !==
+   *  selection` was true even on the *first* and only selection, and the guard
+   *  threw away the very answer it was waiting for. A detail screen opened on
+   *  an album then said "Loading…" for ever, because nothing ever cleared
+   *  `tracksLoading` either. The same mistake cannot be made with a number.
+   *
+   *  Plain field, not `$state`: nothing renders it. */
+  private selectionSeq = 0;
   tracks = $state<LibraryTrack[]>([]);
   tracksLoading = $state(false);
   /** True when a track list hit the bridge's row cap, so the view can say so
@@ -175,13 +216,20 @@ class LibraryState {
 
   // --- status --------------------------------------------------------------
 
-  /** Refresh the counts and the scan state. Cheap; both are single queries. */
-  async refreshStatus() {
+  /** Refresh the counts and the scan state. Cheap; both are single queries.
+   *
+   *  Hands the scan progress back rather than only storing it, so a caller can
+   *  branch on it without reading `scan` out of the store again. [`watchScan`]
+   *  depends on that — see the note there. */
+  async refreshStatus(): Promise<ScanProgress | null> {
     try {
       this.stats = await ipc.libraryStats();
-      this.scan = await ipc.scanProgress();
+      const scan = await ipc.scanProgress();
+      this.scan = scan;
+      return scan;
     } catch (e) {
       ignoreOutsideTauri('library status')(e);
+      return null;
     }
   }
 
@@ -198,13 +246,24 @@ class LibraryState {
   watchScan(): () => void {
     let timer: ReturnType<typeof setInterval> | null = null;
     let stopped = false;
+    /** Whether the previous tick saw a scan, as a plain local.
+     *
+     *  Every caller invokes this from an `$effect`, and the first tick runs
+     *  synchronously inside it — so anything read from the store here becomes
+     *  a dependency of that effect. Reading `scan`, which `refreshStatus`
+     *  then writes, made the effect invalidate itself: teardown, re-run,
+     *  another pair of queries, forever. Every library screen sat in a
+     *  continuous `library_stats` + `library_scan_progress` loop, which is
+     *  why they felt sluggish and why a scan's progress appeared to flicker.
+     *  Nothing in this function may read reactive state before its first
+     *  `await`. */
+    let wasRunning = false;
 
     const tick = async () => {
-      const wasRunning = this.scan?.running === true;
-      await this.refreshStatus();
+      const progress = await this.refreshStatus();
       if (stopped) return;
 
-      const running = this.scan?.running === true;
+      const running = progress?.running === true;
       if (running && timer === null) {
         timer = setInterval(() => void tick(), SCAN_POLL_MS);
       } else if (!running && timer !== null) {
@@ -212,6 +271,7 @@ class LibraryState {
         timer = null;
       }
       if (wasRunning && !running) this.invalidate();
+      wasRunning = running;
     };
 
     void tick();
@@ -241,7 +301,9 @@ class LibraryState {
     if (this.requested.has('artists')) void this.ensureArtists(true);
     if (this.requested.has('genres')) void this.ensureGenres(true);
     if (this.requested.has('songs')) void this.ensureSongs(true);
-    if (this.selection) void this.openSelection(this.selection);
+    // `loadSelection`, not `openSelection`: a reload is not a navigation and
+    // must leave the trail that Back walks alone.
+    if (this.selection) void this.loadSelection(this.selection);
     if (this.folderPath !== null) void this.loadFolder(this.folderPath);
 
     // Last, so a view's reset runs against the reload rather than ahead of it.
@@ -288,13 +350,20 @@ class LibraryState {
     if (!this.claim('songs', force)) return;
     const sort = this.songSort;
     const desc = this.songsDesc;
+    const genre = this.songGenre;
+    const quality = this.songQuality;
     this.songsTruncated = false;
     await this.load(
       'songs',
-      (limit, offset) => ipc.tracksPage(sort, desc, limit, offset),
+      (limit, offset) => ipc.tracksPage({ sort, desc, genre, quality, limit, offset }),
       (rows) => {
-        // A sort change while this was in flight owns the list now.
-        if (this.songSort !== sort || this.songsDesc !== desc) return;
+        // A sort or filter change while this was in flight owns the list now.
+        const stale =
+          this.songSort !== sort ||
+          this.songsDesc !== desc ||
+          this.songGenre !== genre ||
+          this.songQuality !== quality;
+        if (stale) return;
         this.songs = rows;
         this.songsTruncated = rows.length >= MAX_SONG_ROWS;
       },
@@ -319,11 +388,39 @@ class LibraryState {
     this.reloadSongs();
   }
 
-  /** Drop the list and fetch it again under the current sort.
+  /** Narrow Songs to one genre, or to all of them with the empty string.
+   *
+   *  Narrowing is a query, not a pass over the rows already on screen: Songs
+   *  can be the whole library, and filtering it here would mean paging fifty
+   *  thousand rows across the bridge to show three hundred of them. */
+  setSongGenre(genre: string) {
+    if (this.songGenre === genre) return;
+    this.songGenre = genre;
+    this.reloadSongs();
+  }
+
+  /** Narrow Songs to one audio-format band. */
+  setSongQuality(quality: SongQuality) {
+    if (this.songQuality === quality) return;
+    this.songQuality = quality;
+    this.reloadSongs();
+  }
+
+  /** Drop every Songs filter. The sort is a view of the list rather than a
+   *  narrowing of it, so it is left alone. */
+  clearSongFilters() {
+    if (!this.songsFiltered) return;
+    this.songGenre = '';
+    this.songQuality = 'any';
+    this.reloadSongs();
+  }
+
+  /** Drop the list and fetch it again under the current sort and filters.
    *
    *  Emptied first rather than replaced on arrival: the rows on screen are in
-   *  the old order, and leaving them there under a heading that says the new
-   *  one is worse than an empty list for the moment it takes to answer. */
+   *  the old order, or from outside the new filter, and leaving them there
+   *  under a heading that says otherwise is worse than an empty list for the
+   *  moment it takes to answer. */
   private reloadSongs() {
     this.songs = [];
     this.generation += 1;
@@ -399,27 +496,54 @@ class LibraryState {
 
   // --- drill-down -----------------------------------------------------------
 
-  /** Open an album, artist or genre and load its tracks. */
+  /** Open an album, artist or genre from a browse list. Back leaves the
+   *  detail screen, because a browse list is where it came from. */
   async openSelection(selection: Selection) {
+    this.trail = [];
+    await this.loadSelection(selection);
+  }
+
+  /** Open `selection` from inside the one already open — an album reached
+   *  through its artist — so Back returns there rather than to the browse
+   *  list two screens up. */
+  async drillInto(selection: Selection) {
+    if (this.selection) this.trail.push(this.selection);
+    await this.loadSelection(selection);
+  }
+
+  /** Back one step: to whatever the open selection was reached through, or out
+   *  of the detail screen entirely. */
+  back() {
+    const previous = this.trail.pop();
+    if (previous) void this.loadSelection(previous);
+    else this.closeSelection();
+  }
+
+  /** Point the detail screen at `selection` and fetch its tracks. */
+  private async loadSelection(selection: Selection) {
+    const seq = ++this.selectionSeq;
     this.selection = selection;
     this.tracksLoading = true;
     this.tracksTruncated = false;
-    // The discography belongs to the artist that was open, not to this one.
-    // Left in place it paints the previous artist's records under the new
-    // artist's name until the query answers.
+    // The rows belong to the record that was open, not to this one. Left in
+    // place they are painted under the new record's name — and summed into its
+    // running time — until the query answers. An empty list for that moment is
+    // honest; another album's tracks are not.
+    this.tracks = [];
+    // Same for the discography, which belongs to the artist that was open.
     this.artistAlbums = [];
     try {
       const rows = await this.fetchTracks(selection);
       // A later selection may have landed while this one was in flight; the
       // newest click wins, and a stale answer is dropped rather than painted.
-      if (this.selection !== selection) return;
+      if (seq !== this.selectionSeq) return;
       this.tracks = rows;
       this.tracksTruncated = rows.length >= TRACK_CAP;
     } catch (e) {
-      if (this.selection === selection) this.tracks = [];
+      if (seq === this.selectionSeq) this.tracks = [];
       ignoreOutsideTauri('library tracks')(e);
     } finally {
-      if (this.selection === selection) this.tracksLoading = false;
+      if (seq === this.selectionSeq) this.tracksLoading = false;
     }
   }
 
@@ -435,9 +559,12 @@ class LibraryState {
   }
 
   closeSelection() {
+    this.selectionSeq += 1;
     this.selection = null;
+    this.trail = [];
     this.tracks = [];
     this.tracksTruncated = false;
+    this.tracksLoading = false;
     this.artistAlbums = [];
   }
 

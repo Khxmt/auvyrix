@@ -50,7 +50,14 @@
     ui.detailArtOrigin = captureOrigin(
       (event.currentTarget as HTMLElement).querySelector('[data-artwork]')
     );
-    void library.openSelection({ kind: 'album', album: album.album, artist: album.artist });
+    // The tile's own cover travels with the selection, so the detail screen's
+    // hero has a picture to land on while its track list is still in flight.
+    void library.openSelection({
+      kind: 'album',
+      album: album.album,
+      artist: album.artist,
+      artworkId: album.artwork_id
+    });
   }
 </script>
 

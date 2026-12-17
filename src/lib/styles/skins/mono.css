@@ -39,6 +39,14 @@
   --skin-ctl-bg: transparent;
   --skin-ctl-bg-active: var(--bg-press);
 
+  /* No raised keys. Elevation here is hairlines, and a 3D transport would be
+     the one loud thing in a skin whose point is that nothing is. The press is
+     still felt, through `--press-scale` above. */
+  --ctl-depth: 0px;
+  --ctl-face: none;
+  --ctl-rim: none;
+  --ctl-lift: none;
+
   --row-h: 28px;
   --art-size-bar: 42px;
   --art-radius: var(--r-xs);

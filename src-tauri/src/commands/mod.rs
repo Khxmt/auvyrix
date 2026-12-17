@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde::Serialize;
+use tauri::Manager;
 
 use crate::audio::engine::{Engine, EngineCommand, EngineSnapshot, OutputConfig};
 use crate::audio::output::{self as output, DeviceInfo};
@@ -13,7 +14,9 @@ use crate::library::db::{Album, LibraryStats, NamedGroup, Track};
 use crate::library::scanner::ScanProgress;
 use crate::library::{self, artwork, db, FolderListing, Library};
 use crate::os::effects::{self, WindowEffectStatus};
-use crate::settings::{self, AudioSettings, Settings, UiSettings};
+use crate::os::{self, picker, tray};
+use crate::settings::{self, AudioSettings, MiniModeId, Settings, UiSettings, WindowSettings};
+use crate::PlayerControl;
 
 /// Rows one library *track* query may return. The UI pages; nothing needs 50k
 /// rows in one IPC payload, and serialising that many would jank the bridge.
@@ -147,6 +150,88 @@ pub fn set_last_folder(
     settings::save(&app, &snapshot).map_err(|e| e.to_string())
 }
 
+// --- window modes ---------------------------------------------------------
+//
+// These are deliberately synchronous, with one deliberate exception. Tauri runs
+// a sync handler on the main thread, which is where Win32 window manipulation
+// belongs — the same argument `pick_folder` makes below about a COM modal
+// dialog. The exception is `window_enter_mini`, which may have to *create* a
+// window rather than move one: that blocks until the event loop has built the
+// webview, so on the event loop's own thread it hangs. They are also the whole
+// of the webview's reach over the windows: nothing in `src/` shows, hides,
+// sizes or positions anything, which is what keeps `capabilities/` down to
+// dragging and close.
+
+/// Replace the window settings and persist them.
+#[tauri::command]
+pub fn set_window_settings(
+    window: WindowSettings,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<(), String> {
+    let snapshot = {
+        let mut settings = state.lock();
+        // The webview does not own the mini window's position — Rust records it
+        // when the window is hidden — so a write from the screen keeps whatever
+        // is already stored rather than carrying a stale copy back.
+        let (x, y) = (settings.window.mini_x, settings.window.mini_y);
+        settings.window = WindowSettings { mini_x: x, mini_y: y, ..window };
+        settings.clone()
+    };
+
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())
+}
+
+/// Shrink to the mini player at `mode`, remembering the choice.
+///
+/// `async` where its neighbours are sync, and that is a fix rather than a
+/// style: the first call builds the mini window, `WebviewWindowBuilder` blocks
+/// until the event loop has built it, and a synchronous handler *is* on the
+/// event loop's thread — so picking a mini size froze the app outright
+/// (wry#583). `#[tauri::command(async)]` leaves the body synchronous and runs it
+/// on a worker, which is what Tauri's own documentation prescribes for creating
+/// a window from a command.
+#[tauri::command(async)]
+pub fn window_enter_mini(mode: MiniModeId, app: tauri::AppHandle) -> Result<(), String> {
+    os::window::choose_mini(&app, mode)
+}
+
+/// Back to the full window.
+#[tauri::command]
+pub fn window_exit_mini(app: tauri::AppHandle) -> Result<(), String> {
+    os::window::exit_mini(&app)
+}
+
+/// Quit for real, whatever the close button is set to do.
+#[tauri::command]
+pub fn window_quit(app: tauri::AppHandle) {
+    os::window::quit(&app);
+}
+
+/// Whether an icon can be put in the notification area.
+///
+/// Capability *and* outcome: `supported` answers for the platform, the managed
+/// [`TrayHandles`] for whether the icon was actually created at startup. The
+/// settings screen offers close-to-tray only while this is true, rather than
+/// letting the user choose a close button that hides the app somewhere they
+/// cannot reach — the same rule as `folder_picker_available`.
+#[tauri::command]
+pub fn tray_available(app: tauri::AppHandle) -> bool {
+    tray::supported() && app.try_state::<tray::TrayHandles>().is_some()
+}
+
+/// Ask the main window to move to another track.
+///
+/// The mini player has its own webview and therefore its own copy of the
+/// frontend's playlist, which is empty — the list being listened to lives in
+/// the main window. So Previous and Next from the mini player are relayed to
+/// that window rather than acted on locally. Play, pause, seek and volume are
+/// not: those go straight to the engine, which knows what they mean.
+#[tauri::command]
+pub fn player_relay(action: PlayerControl, app: tauri::AppHandle) {
+    crate::relay_player_control(&app, action);
+}
+
 // --- playback -------------------------------------------------------------
 //
 // Handlers stay thin: each turns a request into one `EngineCommand` and
@@ -219,6 +304,54 @@ pub fn player_snapshot(engine: tauri::State<'_, Engine>) -> EngineSnapshot {
 #[tauri::command]
 pub fn list_folder(path: String) -> Result<FolderListing, String> {
     library::list_folder(Path::new(&path)).map_err(|e| e.to_string())
+}
+
+/// Starting points for the Folders view: the configured library folders, the
+/// usual per-user music locations, and the drives.
+///
+/// What makes the screen navigable without a path typed into it. The library
+/// folders come from settings so the list stays in step with what is actually
+/// indexed; see [`library::folder_places`] for why the drives come from a
+/// bitmask rather than from probing each letter.
+#[tauri::command]
+pub fn list_folder_places(
+    settings: tauri::State<'_, Mutex<Settings>>,
+) -> Vec<library::FolderPlace> {
+    let roots = settings.lock().library.folders.clone();
+    library::folder_places(&roots)
+}
+
+/// Show the shell's folder picker and return what was chosen.
+///
+/// `Ok(None)` is a cancelled dialog — an outcome, not a failure, so the view
+/// shows nothing rather than an error banner.
+///
+/// Deliberately **synchronous**: Tauri runs sync handlers on the main thread,
+/// which is where a COM modal dialog belongs. Making this `async` would move it
+/// to the runtime's pool and hang. See [`crate::os::picker`].
+#[tauri::command]
+pub fn pick_folder(
+    start: Option<String>,
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, String> {
+    // Owning the dialog to the app window is what stops it appearing behind
+    // one. A window with no HWND is not a case that happens on Windows, and an
+    // unowned dialog is still better than no dialog.
+    #[cfg(windows)]
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = &window;
+        None
+    };
+    picker::pick_folder(start.as_deref(), owner)
+}
+
+/// Whether this build has a folder picker, so the UI can hide a button that
+/// would only ever report a failure.
+#[tauri::command]
+pub fn folder_picker_available() -> bool {
+    picker::available()
 }
 
 /// Output devices the system reports. Plain data, safe from any thread.
@@ -376,18 +509,33 @@ pub fn library_genres(
 /// [`db::TrackSort`]; nothing from here reaches the SQL. An unknown sort is an
 /// error rather than a silent fall back to the default, which would show a
 /// list that looks almost right.
+///
+/// `genre` and `quality` narrow the list the same way: `quality` chooses
+/// between predicates written in [`db::TrackQuality`], and `genre` is bound as
+/// a parameter. An unknown quality band is refused for the same reason an
+/// unknown sort is — a filter that silently did nothing would be a screen
+/// claiming to be filtered.
 #[tauri::command]
 pub fn library_tracks(
     sort: String,
     desc: Option<bool>,
+    genre: Option<String>,
+    quality: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
     library: tauri::State<'_, Arc<Library>>,
 ) -> Result<Vec<Track>, String> {
     let sort = db::TrackSort::parse(&sort).ok_or_else(|| format!("unknown track sort: {sort}"))?;
+    let quality = match quality.as_deref() {
+        None => db::TrackQuality::Any,
+        Some(name) => {
+            db::TrackQuality::parse(name).ok_or_else(|| format!("unknown track quality: {name}"))?
+        }
+    };
+    let filter = db::TrackFilter { genre, quality };
     let (limit, offset) = page(limit, offset);
     library
-        .query(|conn| db::tracks(conn, sort, desc.unwrap_or(false), limit, offset))
+        .query(|conn| db::tracks(conn, sort, desc.unwrap_or(false), &filter, limit, offset))
         .map_err(|e| e.to_string())
 }
 

@@ -1,10 +1,10 @@
 [package]
 name = "auvyrix"
-version = "0.1.0"
+version = "1.7.0"
 description = "Bit-perfect lossless music player for Windows"
 authors = ["Auvyrix contributors"]
 license = "GPL-3.0-or-later"
-repository = "https://github.com/auvyrix/auvyrix"
+repository = "https://github.com/Khxmt/auvyrix"
 edition = "2021"
 rust-version = "1.85"
 
@@ -25,7 +25,16 @@ crate-type = ["rlib"]
 tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
-tauri = { version = "2.13.1", features = ["protocol-asset"] }
+# `tray-icon` is what makes `TrayIconBuilder` and `muda` menus compile; both
+# crates are already in the lock graph as optional deps of tauri, so this adds
+# no new dependency, only the code paths. `image-png` is for the tray icon
+# itself — `default_window_icon()` hands back the bundled PNG.
+tauri = { version = "2.13.1", features = ["protocol-asset", "tray-icon", "image-png"] }
+# One running Auvyrix per machine. Not optional once the close button hides to
+# the tray: launching the shortcut again while the window is hidden would
+# otherwise start a second process that fights the first for the exclusive
+# WASAPI endpoint and writes into the same SQLite WAL. MIT/Apache-2.0.
+tauri-plugin-single-instance = "2.5.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0.105"
@@ -64,7 +73,7 @@ wasapi = "0.28.0"
 # exclusive hot path, bypassing the wasapi crate's staging-copy helper.
 # Same version wasapi itself uses, so this adds no new crate to the tree.
 # MIT/Apache-2.0.
-windows = { version = "0.62.2", features = ["Win32_Media_Audio"] }
+windows = { version = "0.62.2", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Foundation"] }
 
 [dev-dependencies]
 # Temp directories for the settings round-trip tests. MIT/Apache-2.0.

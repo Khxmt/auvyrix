@@ -105,7 +105,11 @@
   style:--radius={radius}
 >
   {#if url}
-    <img src={url} alt="" loading="lazy" decoding="async" />
+    <!-- `draggable="false"` because an <img> is draggable by default, and the
+         cover is a surface here rather than a file: in the mini player it is
+         the window's drag handle, and in a grid a ghost image torn off a tile
+         is the one thing a press-and-move there must not produce. -->
+    <img src={url} alt="" loading="lazy" decoding="async" draggable="false" />
   {:else}
     <span class="empty">
       <Icon name={fallback} size={Math.round(size * 0.34)} weight={1.3} />

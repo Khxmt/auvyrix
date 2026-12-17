@@ -34,6 +34,14 @@ export type TransparencyId = 'off' | 'subtle' | 'strong';
 /** How album art backs the full-screen player. `default` is the plain cover on
  *  the app surface; `blend` bleeds it into the background. */
 export type ArtBackdropId = 'blend' | 'default';
+export type SeekStyleId = 'default' | 'line' | 'pulse';
+/** Which mini-player size the mini window opens at. The pixel sizes live in
+ *  Rust (`os::window::mini_size`) and in the mode's CSS; these names are the
+ *  stored value, which must not change when a size is tuned. */
+export type MiniModeId = 'square-sm' | 'square-md' | 'footer' | 'footer-sm';
+/** What the window's close button does. `tray` hides every window and keeps
+ *  playing; `quit` ends the app. */
+export type CloseActionId = 'tray' | 'quit';
 
 /** The appearance axes, as the Rust side stores them.
  *
@@ -48,6 +56,11 @@ export interface UiSettings {
   gradient: GradientId;
   transparency: TransparencyId;
   art_backdrop: ArtBackdropId;
+  art_cover_bg: boolean;
+  art_hide_carousel: boolean;
+  seek_style: SeekStyleId;
+  footer_art_disc: boolean;
+  icon_colors: boolean;
   accent: string | null;
 }
 
@@ -146,12 +159,44 @@ export interface NamedGroup {
   album_count: number;
 }
 
+/** What the Songs list is asking for: an order, and how it is narrowed.
+ *
+ *  `sort` is one of the names `db::TrackSort::parse` accepts and `quality` one
+ *  of `db::TrackQuality::parse`'s; an unknown name is an error rather than a
+ *  silent default, so a screen can never claim to be filtered while showing
+ *  everything. `genre` is matched against the whole tag in the same collation
+ *  the genre browse groups in — null or empty means every genre. */
+export interface TrackPageQuery {
+  sort: string;
+  desc?: boolean;
+  genre?: string | null;
+  quality?: string;
+  limit?: number;
+  offset?: number;
+}
+
 /** Root of the settings file. `version` is the schema version, for migration. */
+/** Window and mini-player settings, as the Rust side stores them.
+ *
+ *  `mini_x` / `mini_y` are the mini window's top-left in physical screen
+ *  coordinates, written by Rust when that window is hidden. The webview does
+ *  not own them: it sends back whatever it last loaded, so a write from the
+ *  settings screen cannot undo a position the user just dragged to. They are
+ *  null until the window has been placed once, and are dropped on load when the
+ *  monitor they name is no longer attached. */
+export interface WindowSettings {
+  close_action: CloseActionId;
+  mini_mode: MiniModeId;
+  mini_x: number | null;
+  mini_y: number | null;
+}
+
 export interface Settings {
   version: number;
   ui: UiSettings;
   audio: AudioSettings;
   library: LibrarySettings;
+  window: WindowSettings;
 }
 
 /** Playback state as reported by the engine. Never inferred in the UI. */
@@ -222,6 +267,18 @@ export interface FolderListing {
   truncated: boolean;
 }
 
+/** A starting point the Folders view offers instead of a typed path.
+ *
+ *  `kind` is `library` for a folder that is already indexed, `known` for a
+ *  per-user location such as Music or Downloads, and `drive` for a drive root.
+ *  The view marks the first kind differently — those are the folders whose tags
+ *  and artwork have been read. */
+export interface FolderPlace {
+  path: string;
+  name: string;
+  kind: 'library' | 'known' | 'drive';
+}
+
 export interface DeviceInfo {
   id: string;
   name: string;
@@ -237,6 +294,18 @@ interface Commands {
   window_effect_status: { args: void; returns: WindowEffectStatus };
   set_audio_settings: { args: { audio: AudioSettings }; returns: void };
   set_last_folder: { args: { path: string }; returns: void };
+  set_window_settings: { args: { window: WindowSettings }; returns: void };
+  /** Shrink to the mini player. Rust owns the transition: it builds or reuses
+   *  the mini window, sizes and places it, and hides the main window. */
+  window_enter_mini: { args: { mode: MiniModeId }; returns: void };
+  window_exit_mini: { args: void; returns: void };
+  /** Quit for real, whatever the close button is set to do. */
+  window_quit: { args: void; returns: void };
+  /** Whether an icon could actually be put in the notification area at
+   *  startup — capability and outcome, not a request. */
+  tray_available: { args: void; returns: boolean };
+  /** Ask the main window to change track. See {@link PlayerControl}. */
+  player_relay: { args: { action: PlayerControl }; returns: void };
   player_load: { args: { path: string; play?: boolean }; returns: void };
   player_play: { args: void; returns: void };
   player_pause: { args: void; returns: void };
@@ -247,6 +316,11 @@ interface Commands {
   player_set_next: { args: { path: string | null }; returns: void };
   player_snapshot: { args: void; returns: EngineSnapshot };
   list_folder: { args: { path: string }; returns: FolderListing };
+  list_folder_places: { args: void; returns: FolderPlace[] };
+  /** Show the shell's folder picker. Null is a cancelled dialog, which is an
+   *  outcome rather than an error. */
+  pick_folder: { args: { start?: string | null }; returns: string | null };
+  folder_picker_available: { args: void; returns: boolean };
   list_output_devices: { args: void; returns: DeviceInfo[] };
 
   library_stats: { args: void; returns: LibraryStats };
@@ -258,12 +332,8 @@ interface Commands {
   library_albums: { args: { limit?: number; offset?: number }; returns: Album[] };
   library_artists: { args: { limit?: number; offset?: number }; returns: NamedGroup[] };
   library_genres: { args: { limit?: number; offset?: number }; returns: NamedGroup[] };
-  /** Every track, paged. `sort` is one of the names `db::TrackSort::parse`
-   *  accepts; an unknown one is an error rather than a silent default. */
-  library_tracks: {
-    args: { sort: string; desc?: boolean; limit?: number; offset?: number };
-    returns: LibraryTrack[];
-  };
+  /** Every track, paged and optionally narrowed. See {@link TrackPageQuery}. */
+  library_tracks: { args: TrackPageQuery; returns: LibraryTrack[] };
   /** A random run of tracks from the whole library, for "shuffle category".
    *  No offset: a random order has no page two to resume. */
   library_random_tracks: { args: { limit?: number }; returns: LibraryTrack[] };
@@ -322,6 +392,13 @@ export const ipc = {
   windowEffectStatus: () => call('window_effect_status'),
   setAudioSettings: (audio: AudioSettings) => call('set_audio_settings', { audio }),
   setLastFolder: (path: string) => call('set_last_folder', { path }),
+  setWindowSettings: (window: WindowSettings) => call('set_window_settings', { window }),
+
+  enterMini: (mode: MiniModeId) => call('window_enter_mini', { mode }),
+  exitMini: () => call('window_exit_mini'),
+  quit: () => call('window_quit'),
+  trayAvailable: () => call('tray_available'),
+  relay: (action: PlayerControl) => call('player_relay', { action }),
 
   load: (path: string, play = true) => call('player_load', { path, play }),
   play: () => call('player_play'),
@@ -334,6 +411,9 @@ export const ipc = {
   snapshot: () => call('player_snapshot'),
 
   listFolder: (path: string) => call('list_folder', { path }),
+  folderPlaces: () => call('list_folder_places'),
+  pickFolder: (start?: string | null) => call('pick_folder', { start }),
+  folderPickerAvailable: () => call('folder_picker_available'),
   listOutputDevices: () => call('list_output_devices'),
 
   libraryStats: () => call('library_stats'),
@@ -345,8 +425,7 @@ export const ipc = {
   albums: (limit?: number, offset?: number) => call('library_albums', { limit, offset }),
   artists: (limit?: number, offset?: number) => call('library_artists', { limit, offset }),
   genres: (limit?: number, offset?: number) => call('library_genres', { limit, offset }),
-  tracksPage: (sort: string, desc?: boolean, limit?: number, offset?: number) =>
-    call('library_tracks', { sort, desc, limit, offset }),
+  tracksPage: (query: TrackPageQuery) => call('library_tracks', query),
   randomTracks: (limit?: number) => call('library_random_tracks', { limit }),
   albumTracks: (album: string, artist: string, limit?: number) =>
     call('library_album_tracks', { album, artist, limit }),
@@ -388,6 +467,21 @@ export const devIpc = {
 /** Name of the one event the engine emits. */
 export const PLAYER_STATE_EVENT = 'player:state';
 
+/** Name of the event the tray and the mini player send to the main window. */
+export const PLAYER_CONTROL_EVENT = 'player:control';
+
+/** Name of the event telling the mini window which size it is now. */
+export const MINI_MODE_EVENT = 'window:mini-mode';
+
+/** A transport action that only the webview can carry out.
+ *
+ *  Play, pause, seek and volume go straight to the engine, which knows what
+ *  they mean. What follows the current track does not live in the engine — it
+ *  is the frontend's stand-in playlist — so previous and next arrive here
+ *  instead, addressed to the main window, which is the one holding the list
+ *  being listened to. Phase 6's queue is what moves this into Rust. */
+export type PlayerControl = 'previous' | 'next';
+
 /** Function returned by {@link onPlayerState}; call it to stop listening. */
 export type Unlisten = () => void;
 
@@ -408,4 +502,35 @@ export async function onPlayerState(
   const { listen } = await import('@tauri-apps/api/event');
   const unlisten = await listen<EngineSnapshot>(PLAYER_STATE_EVENT, (e) => handler(e.payload));
   return unlisten;
+}
+
+/**
+ * Subscribe to transport controls relayed from the tray or the mini player.
+ *
+ * Subscribed by the **main window only** — `App.svelte`. The event is addressed
+ * to that window rather than broadcast, because each webview has its own copy
+ * of the playlist store and only this one holds the list being listened to; a
+ * broadcast would advance two playlists and move the track twice.
+ *
+ * Outside Tauri this resolves to a no-op, like {@link onPlayerState}.
+ */
+export async function onPlayerControl(
+  handler: (action: PlayerControl) => void
+): Promise<Unlisten> {
+  if (!inTauri) return () => {};
+  const { listen } = await import('@tauri-apps/api/event');
+  return listen<PlayerControl>(PLAYER_CONTROL_EVENT, (e) => handler(e.payload));
+}
+
+/**
+ * Subscribe to the mini window's size changing under it.
+ *
+ * Switching sizes resizes that window rather than rebuilding it, so its document
+ * is not reloaded and has to be told. Subscribed by the mini window only; a
+ * window that has just been built reads the mode from the settings instead.
+ */
+export async function onMiniMode(handler: (mode: MiniModeId) => void): Promise<Unlisten> {
+  if (!inTauri) return () => {};
+  const { listen } = await import('@tauri-apps/api/event');
+  return listen<MiniModeId>(MINI_MODE_EVENT, (e) => handler(e.payload));
 }

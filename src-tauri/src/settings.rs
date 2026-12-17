@@ -22,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use serde::de::{Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -126,6 +127,25 @@ pub enum ArtBackdropId {
     Plain,
 }
 
+/// How the seek bar is drawn.
+///
+/// `Plain` is spelled `default` in the file and labelled "Default" on the
+/// screen, the same arrangement [`ArtBackdropId`] uses and for the same
+/// reason; here it *is* the serde default as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeekStyleId {
+    /// A rail with a round handle, shown on hover.
+    #[default]
+    #[serde(rename = "default")]
+    Plain,
+    /// The same rail with a thin vertical marker for a handle.
+    Line,
+    /// An ECG trace across the played part of the rail, scrolling while the
+    /// track plays.
+    Pulse,
+}
+
 /// The appearance axes, as stored. Each field decodes leniently: a value this
 /// build does not recognise becomes the default rather than failing the parse
 /// and discarding the fields the user *did* set.
@@ -149,6 +169,43 @@ pub struct UiSettings {
     pub transparency: TransparencyId,
     #[serde(default, deserialize_with = "lenient")]
     pub art_backdrop: ArtBackdropId,
+    /// Whether the playing cover bleeds edge-to-edge into the background of the
+    /// player *and* of the now-playing bar, instead of only backing the player
+    /// with a blurred wash of itself.
+    ///
+    /// Off by default: it tints two surfaces at once from whatever is playing,
+    /// which is a strong look to hand someone without asking. Only has an
+    /// effect under [`ArtBackdropId::Blend`] — `Plain` means "no cover in the
+    /// background", and this says how the cover gets there, not whether it
+    /// does.
+    #[serde(default)]
+    pub art_cover_bg: bool,
+    /// Whether the player hides its artwork carousel, leaving the cover in the
+    /// background to be the artwork on the screen.
+    ///
+    /// Named for hiding rather than showing so that absent means the shipped
+    /// behaviour, the way every other field here does: `Default` gives `false`
+    /// and `false` is the carousel. Only has an effect with
+    /// [`art_cover_bg`](Self::art_cover_bg) on — with no cover in the
+    /// background, hiding the carousel would leave the screen with no artwork
+    /// at all.
+    #[serde(default)]
+    pub art_hide_carousel: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    pub seek_style: SeekStyleId,
+    /// Whether the now-playing bar's cover is drawn as a disc that turns while
+    /// the track plays. Off by default; the square cover is what ships.
+    #[serde(default)]
+    pub footer_art_disc: bool,
+    /// Whether each icon in the nav rail and on the Settings screens takes a
+    /// colour of its own rather than following the text around it.
+    ///
+    /// Off by default: the shipped rail is monochrome, and handing someone a
+    /// dozen hues they did not ask for is the same class of decision as the
+    /// edge-to-edge cover. The colours themselves are the webview's business —
+    /// this is only whether they are drawn.
+    #[serde(default)]
+    pub icon_colors: bool,
     /// Accent override as `#rrggbb`, lowercase, or `None` for the theme's own
     /// accent. Validated by [`UiSettings::sanitized`].
     #[serde(default)]
@@ -211,6 +268,100 @@ impl AudioSettings {
     /// same field-level recovery as the appearance enums.
     pub fn sanitized(mut self) -> Self {
         self.buffer_ms = self.buffer_ms.clamp(5, 1000);
+        self
+    }
+}
+
+/// Which mini-player size the mini window opens at.
+///
+/// The variants are spelled out rather than derived from the pixel sizes,
+/// because the sizes are a presentation detail that may be tuned and the stored
+/// value must not change when they are. The sizes themselves live in
+/// `os::window::MiniMode::size`, which is the one place they exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MiniModeId {
+    /// 320x320 — cover, title, transport and a seek bar. The default: the
+    /// smallest size that still carries everything the now-playing bar does.
+    #[default]
+    SquareMd,
+    /// 220x220 — the cover, with the title and transport over its lower third.
+    SquareSm,
+    /// 420x96 — a horizontal strip: cover, title, transport, seek.
+    Footer,
+    /// 280x72 — the cover and the three transport keys, nothing else.
+    FooterSm,
+}
+
+/// What the window's close button does.
+///
+/// `Tray` is the default and the shipped behaviour: closing hides the window
+/// and the music keeps playing, which is what a close button on a music player
+/// is usually expected to do. `Quit` restores the plain meaning for anyone who
+/// would rather not have a process they cannot see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseActionId {
+    /// Hide every window; the tray icon is the way back.
+    #[default]
+    Tray,
+    /// Exit the application.
+    Quit,
+}
+
+/// Window and mini-player settings.
+///
+/// Its own section rather than more `ui` fields, for two reasons: `close_action`
+/// is behaviour rather than appearance, and `set_ui_settings` carries an OS side
+/// effect — it re-applies Mica or Acrylic to the calling window — that a write
+/// of these values has no business triggering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WindowSettings {
+    #[serde(default, deserialize_with = "lenient")]
+    pub close_action: CloseActionId,
+    #[serde(default, deserialize_with = "lenient")]
+    pub mini_mode: MiniModeId,
+    /// Top-left of the mini window in physical screen coordinates, or `None`
+    /// until it has been placed once.
+    ///
+    /// Written by Rust when the mini window is hidden, never by the webview:
+    /// the webview has no business knowing where the window is, and a position
+    /// round-tripped through it would be a frame behind.
+    #[serde(default)]
+    pub mini_x: Option<i32>,
+    #[serde(default)]
+    pub mini_y: Option<i32>,
+}
+
+impl WindowSettings {
+    /// Drop a stored position that is no longer on any attached monitor.
+    ///
+    /// `monitors` are the work areas currently available, as
+    /// `(x, y, width, height)`. Unplugging the second screen a mini player was
+    /// parked on would otherwise restore it to coordinates nothing draws,
+    /// leaving a window that is running, on top, and invisible. An empty list
+    /// means the monitors could not be enumerated, which is not evidence the
+    /// position is bad, so the position is kept.
+    pub fn sanitized_for(mut self, monitors: &[(i32, i32, u32, u32)]) -> Self {
+        let (Some(x), Some(y)) = (self.mini_x, self.mini_y) else { return self };
+        if monitors.is_empty() {
+            return self;
+        }
+        // The *title* strip has to be reachable, so the test is whether the
+        // top-left corner lands inside a monitor, not whether the window
+        // overlaps one at all: a window hanging off the bottom of the screen by
+        // all but one pixel is not recoverable by dragging.
+        let visible = monitors.iter().any(|&(mx, my, mw, mh)| {
+            x >= mx
+                && y >= my
+                && x < mx.saturating_add(mw as i32)
+                && y < my.saturating_add(mh as i32)
+        });
+        if !visible {
+            tracing::info!(x, y, "stored mini-player position is off-screen; forgetting it");
+            self.mini_x = None;
+            self.mini_y = None;
+        }
         self
     }
 }
@@ -281,6 +432,8 @@ pub struct Settings {
     pub library: LibrarySettings,
     #[serde(default)]
     pub audio: AudioSettings,
+    #[serde(default)]
+    pub window: WindowSettings,
 }
 
 impl Default for Settings {
@@ -290,6 +443,7 @@ impl Default for Settings {
             ui: UiSettings::default(),
             library: LibrarySettings::default(),
             audio: AudioSettings::default(),
+            window: WindowSettings::default(),
         }
     }
 }
@@ -400,6 +554,31 @@ pub fn save(app: &AppHandle, settings: &Settings) -> Result<()> {
     save_to(&path(app)?, settings)
 }
 
+/// Record the mini-player size the user just chose.
+///
+/// Here rather than in a command because the tray menu chooses a size too, and
+/// a tray click has no webview round trip to carry the new value back through.
+/// Both paths write the same field, so the title bar's menu shows the size the
+/// tray last opened and the tray opens the size the title bar last chose.
+///
+/// Follows the same locking discipline as every settings-writing handler: take
+/// a clone under the lock, release it, then touch the filesystem.
+pub fn store_mini_mode(app: &AppHandle, mode: MiniModeId) {
+    let snapshot = {
+        let state = app.state::<Mutex<Settings>>();
+        let mut settings = state.lock();
+        if settings.window.mini_mode == mode {
+            return;
+        }
+        settings.window.mini_mode = mode;
+        settings.clone()
+    };
+
+    if let Err(e) = save(app, &snapshot) {
+        tracing::warn!(error = %e, "could not persist the mini-player size");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +611,11 @@ mod tests {
                 gradient: GradientId::Vivid,
                 transparency: TransparencyId::Subtle,
                 art_backdrop: ArtBackdropId::Plain,
+                art_cover_bg: true,
+                art_hide_carousel: true,
+                seek_style: SeekStyleId::Pulse,
+                footer_art_disc: true,
+                icon_colors: true,
                 accent: Some("#ff8800".to_string()),
             },
             library: LibrarySettings {
@@ -439,6 +623,12 @@ mod tests {
                 folders: vec!["C:/Music".to_string()],
             },
             audio: AudioSettings::default(),
+            window: WindowSettings {
+                close_action: CloseActionId::Quit,
+                mini_mode: MiniModeId::FooterSm,
+                mini_x: Some(-1920),
+                mini_y: Some(64),
+            },
         };
 
         save_to(&path, &written).expect("saving");
@@ -526,6 +716,11 @@ mod tests {
             ArtBackdropId::Blend,
             "the player ships with the blurred bleed"
         );
+        assert!(!loaded.ui.art_cover_bg, "the edge-to-edge cover is opt-in");
+        assert!(!loaded.ui.art_hide_carousel, "the carousel is what the player ships with");
+        assert_eq!(loaded.ui.seek_style, SeekStyleId::Plain, "the plain seek bar is the default");
+        assert!(!loaded.ui.footer_art_disc, "the square cover is what the bar ships with");
+        assert!(!loaded.ui.icon_colors, "the rail ships monochrome");
         assert_eq!(loaded.ui.accent, None);
     }
 
@@ -653,5 +848,92 @@ mod library_settings_tests {
         save_to(&path, &written).expect("saving");
 
         assert_eq!(load_from(&path).library.last_folder, written.library.last_folder);
+    }
+}
+
+#[cfg(test)]
+mod window_settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_section_defaults_to_the_shipped_behaviour() {
+        // An absent section must mean what the app ships with — closing keeps
+        // playing — the same rule every other field here follows.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, r#"{"version":1,"ui":{"skin":"mono"}}"#).expect("writing");
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.window.close_action, CloseActionId::Tray);
+        assert_eq!(loaded.window.mini_mode, MiniModeId::SquareMd);
+        assert_eq!(loaded.window.mini_x, None);
+        assert_eq!(loaded.window.mini_y, None);
+        assert_eq!(loaded.ui.skin, SkinId::Mono, "a sibling section must survive");
+    }
+
+    #[test]
+    fn an_unknown_window_enum_falls_back_without_losing_the_file() {
+        // A hand-edited or newer-build value must cost that one field, not the
+        // position beside it and not the sections around it.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        fs::write(
+            &path,
+            r#"{"version":1,"ui":{"skin":"deck"},
+                "window":{"close_action":"explode","mini_mode":"enormous","mini_x":12,"mini_y":34}}"#,
+        )
+        .expect("writing");
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.window.close_action, CloseActionId::Tray);
+        assert_eq!(loaded.window.mini_mode, MiniModeId::SquareMd);
+        assert_eq!(loaded.window.mini_x, Some(12), "a valid sibling must survive");
+        assert_eq!(loaded.ui.skin, SkinId::Deck, "a sibling section must survive");
+    }
+
+    #[test]
+    fn an_off_screen_mini_position_is_forgotten() {
+        // The monitor the mini player was parked on has been unplugged. Restored
+        // to those coordinates the window would be running, on top, and
+        // invisible, with no way to drag it back.
+        let monitors = [(0, 0, 1920u32, 1080u32)];
+        let parked =
+            WindowSettings { mini_x: Some(-1900), mini_y: Some(400), ..Default::default() };
+        let recovered = parked.sanitized_for(&monitors);
+        assert_eq!(recovered.mini_x, None);
+        assert_eq!(recovered.mini_y, None);
+    }
+
+    #[test]
+    fn a_position_on_any_attached_monitor_is_kept() {
+        // Including a monitor left of the primary, where the coordinates are
+        // negative but perfectly real.
+        let monitors = [(0, 0, 1920u32, 1080u32), (-1920, 0, 1920, 1080)];
+        let on_second =
+            WindowSettings { mini_x: Some(-1000), mini_y: Some(50), ..Default::default() };
+        assert_eq!(on_second.sanitized_for(&monitors).mini_x, Some(-1000));
+
+        // And a position is never discarded on no evidence: an empty list means
+        // enumeration failed, not that there are no monitors.
+        assert_eq!(on_second.sanitized_for(&[]).mini_x, Some(-1000));
+    }
+
+    #[test]
+    fn the_mini_modes_keep_their_stored_spelling() {
+        // The slug is what sits in the settings file and what the tray menu's
+        // item ids are built from. Renaming a variant must not silently reset
+        // every user's chosen size to the default.
+        for (mode, slug) in [
+            (MiniModeId::SquareSm, "\"square-sm\""),
+            (MiniModeId::SquareMd, "\"square-md\""),
+            (MiniModeId::Footer, "\"footer\""),
+            (MiniModeId::FooterSm, "\"footer-sm\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).expect("serialising"), slug);
+        }
+        for (action, slug) in [(CloseActionId::Tray, "\"tray\""), (CloseActionId::Quit, "\"quit\"")]
+        {
+            assert_eq!(serde_json::to_string(&action).expect("serialising"), slug);
+        }
     }
 }

@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 
@@ -17,6 +18,15 @@ export default defineConfig({
     target: 'chrome120',
     outDir: 'dist',
     emptyOutDir: true,
-    sourcemap: !!process.env.TAURI_ENV_DEBUG
+    sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    // Two windows, two documents. `mini.html` is what `os::window::build_mini`
+    // opens; naming both inputs is what stops Rollup from treating it as dead
+    // weight and dropping it from the build.
+    rollupOptions: {
+      input: {
+        main: resolve(import.meta.dirname, 'index.html'),
+        mini: resolve(import.meta.dirname, 'mini.html')
+      }
+    }
   }
 });

@@ -26,21 +26,33 @@
   /** An album's cover is its first track's. Taken from the tracks rather than
    *  from the grid row that was clicked, so the same album shows the same
    *  cover whether it was reached from Albums, from an artist, or from a
-   *  search hit. */
+   *  search hit.
+   *
+   *  Until those tracks arrive the cover the tile was showing stands in. The
+   *  shared-element transition is flying that exact picture here, and without
+   *  the stand-in it landed on a placeholder and swapped to the art a frame
+   *  later — which is the one moment on this screen anybody is watching. */
   const artworkId = $derived(
-    library.tracks.find((t) => t.artwork_id !== null)?.artwork_id ?? null
+    library.tracks.find((t) => t.artwork_id !== null)?.artwork_id ??
+      (selection.kind === 'album' ? (selection.artworkId ?? null) : null)
   );
 
   const totalSeconds = $derived(library.tracks.reduce((sum, t) => sum + t.duration, 0));
 
-  /** Second line under the heading: who it is by, how much there is. */
+  /** Second line under the heading: who it is by, how much there is.
+   *
+   *  While the query is in flight there is nothing truthful to count — the
+   *  rows are deliberately cleared so the previous record's tracks are not
+   *  shown under this one's name — so it says so rather than claiming zero. */
   const subtitle = $derived.by(() => {
-    const count = library.tracks.length;
-    const tracks = `${count} ${count === 1 ? 'track' : 'tracks'}`;
-    const length = totalSeconds > 0 ? formatTime(totalSeconds) : null;
     const parts = selection.kind === 'album' ? [selection.artist] : [];
-    parts.push(tracks);
-    if (length) parts.push(length);
+    if (library.tracksLoading && library.tracks.length === 0) {
+      parts.push('Loading…');
+    } else {
+      const count = library.tracks.length;
+      parts.push(`${count} ${count === 1 ? 'track' : 'tracks'}`);
+      if (totalSeconds > 0) parts.push(formatTime(totalSeconds));
+    }
     return parts.filter(Boolean).join(' · ');
   });
 
@@ -73,7 +85,28 @@
     ui.detailArtOrigin = captureOrigin(
       (event.currentTarget as HTMLElement).querySelector('[data-artwork]')
     );
-    void library.openSelection({ kind: 'album', album: album.album, artist: album.artist });
+    // `drillInto`, not `openSelection`: this record replaces the artist's
+    // screen in place, and Back has to return to the artist rather than to the
+    // browse list the artist was reached from.
+    void library.drillInto({
+      kind: 'album',
+      album: album.album,
+      artist: album.artist,
+      artworkId: album.artwork_id
+    });
+  }
+
+  /** Escape goes back one step, the same as the control in the header.
+   *
+   *  A window listener, following `SettingsPage`: this screen is not a focus
+   *  trap, so a keypress with the track list focused still has to reach it. The
+   *  player is modal and owns Escape while it is open — `inert` does not stop a
+   *  window listener firing, so without the guard one press would close the
+   *  player *and* drop out of the record behind it. */
+  function onKeyDown(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || ui.playerOpen) return;
+    library.back();
+    e.preventDefault();
   }
 
   /** Grow this cover out of the tile that opened it. Reads `selection` so it
@@ -86,9 +119,11 @@
   });
 </script>
 
+<svelte:window onkeydown={onKeyDown} />
+
 <div class="detail">
   <header class="head">
-    <button class="back" onclick={() => library.closeSelection()} aria-label="Back">
+    <button class="back" onclick={() => library.back()} aria-label="Back">
       <Icon name="chevronLeft" size={18} />
     </button>
 
@@ -135,7 +170,8 @@
 
   {#if library.tracksTruncated}
     <p class="note">
-      This selection holds more tracks than one query returns; only the first 2000 are listed.
+      This selection holds more tracks than one query returns; only the first
+      {library.tracks.length} are listed.
     </p>
   {/if}
 
@@ -149,6 +185,7 @@
       source={selectionTitle(selection)}
       showArtwork={selection.kind !== 'album'}
       showArtist={selection.kind !== 'album'}
+      showAlbum={selection.kind !== 'album'}
       label="{selectionTitle(selection)} tracks"
     />
   {/if}

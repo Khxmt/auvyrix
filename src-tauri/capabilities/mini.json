@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "mini",
+  "description": "The mini player. Deliberately narrower than the main window's set: every window transition it needs — size, position, always-on-top, show, hide — is carried out in Rust by os::window, so the webview asks for none of them. What is left is dragging the window by its artwork and asking to be closed, which os::window turns into a hide.",
+  "windows": ["mini"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close"
+  ]
+}

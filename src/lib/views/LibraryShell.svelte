@@ -28,12 +28,16 @@
     count: number;
     /** Plural noun for the count line — "albums", "artists", "genres". */
     noun: string;
-    /** Optional controls beside the search box, such as a sort picker. */
+    /** Optional controls beside the search box — a sort picker, filters. */
     controls?: Snippet;
+    /** What to say when the browse list is empty for a reason this screen
+     *  knows and the shell does not, such as filters that match nothing.
+     *  Null falls back to the shell's own reading of an empty list. */
+    emptyNote?: string | null;
     browse: Snippet;
   }
 
-  let { title, list, count, noun, controls, browse }: Props = $props();
+  let { title, list, count, noun, controls, emptyNote = null, browse }: Props = $props();
 
   const loading = $derived(library.isLoading(list));
   const error = $derived(library.errorOf(list));
@@ -52,6 +56,12 @@
         : list === 'albums'
           ? 'an album tag'
           : null
+  );
+
+  /** The sentence for an empty browse list, or null when an empty list needs
+   *  no explaining and the view's own rendering of nothing will do. */
+  const emptyMessage = $derived(
+    emptyNote ?? (dimension !== null ? `Nothing here — no indexed file carries ${dimension}.` : null)
   );
 
   const query = $derived(ui.query.trim());
@@ -79,10 +89,11 @@
   const summary = $derived.by(() => {
     if (query) {
       const hits = library.hits.length;
-      const count = `${hits} ${hits === 1 ? 'result' : 'results'}`;
       // "2000 results" with nothing else said reads as "all of them".
-      const capped = library.hitsTruncated ? ' (first ' + hits + ')' : '';
-      return `${count}${capped} for “${query}”`;
+      const count = library.hitsTruncated
+        ? `First ${hits} results`
+        : `${hits} ${hits === 1 ? 'result' : 'results'}`;
+      return `${count} for “${query}”`;
     }
     return `${count} ${count === 1 ? noun.replace(/s$/, '') : noun}`;
   });
@@ -99,26 +110,32 @@
 
     <ScanStatus />
 
-    <div class="search">
-      <Icon name="search" size={15} />
-      <input
-        type="text"
-        bind:value={ui.query}
-        placeholder="Search titles, artists, albums, genres"
-        spellcheck="false"
-        autocomplete="off"
-        aria-label="Search the library"
-      />
-      {#if ui.query !== ''}
-        <button class="clear" onclick={() => (ui.query = '')} aria-label="Clear search">
-          <Icon name="close" size={14} />
-        </button>
+    <div class="toolbar">
+      <div class="search">
+        <Icon name="search" size={15} />
+        <input
+          type="text"
+          bind:value={ui.query}
+          placeholder="Search titles, artists, albums, genres"
+          spellcheck="false"
+          autocomplete="off"
+          aria-label="Search the library"
+        />
+        {#if ui.query !== ''}
+          <button class="clear" onclick={() => (ui.query = '')} aria-label="Clear search">
+            <Icon name="close" size={14} />
+          </button>
+        {/if}
+      </div>
+
+      <!-- Opposite the search box rather than stacked under it. The two narrow
+           the same list and belong on one line; stacked they cost a row of
+           height on every browse screen, and the search box stretched to the
+           window's full width to fill the line it had to itself. -->
+      {#if controls}
+        <div class="controls">{@render controls()}</div>
       {/if}
     </div>
-
-    {#if controls}
-      <div class="controls">{@render controls()}</div>
-    {/if}
 
     {#if error}
       <p class="error" role="alert">{error}</p>
@@ -130,6 +147,7 @@
           tracks={library.hits}
           source="Search: {query}"
           showArtwork
+          showAlbum
           label="Search results"
         />
       {:else}
@@ -151,10 +169,10 @@
         <Icon name="waveform" size={36} weight={1.4} />
         <p>Loading…</p>
       </div>
-    {:else if count === 0 && dimension !== null}
+    {:else if count === 0 && emptyMessage !== null}
       <div class="empty">
         <Icon name="genre" size={36} weight={1.4} />
-        <p>Nothing here — no indexed file carries {dimension}.</p>
+        <p>{emptyMessage}</p>
       </div>
     {:else}
       {@render browse()}
@@ -195,11 +213,26 @@
     flex: none;
   }
 
-  .controls {
+  .toolbar {
     flex: none;
     display: flex;
     align-items: center;
+    gap: 10px;
+    /* Wraps rather than squeezing: a narrow window puts the filters on their
+       own line instead of shrinking every control into illegibility. */
+    flex-wrap: wrap;
+  }
+
+  .controls {
+    /* `auto` is what puts these at the far end of the row, however many of
+       them a screen passes. */
+    margin-left: auto;
+    display: flex;
+    align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    min-width: 0;
   }
 
   h1 {
@@ -217,7 +250,11 @@
     display: flex;
     align-items: center;
     gap: 9px;
-    flex: none;
+    /* Grows into the row but stops: a search box spanning a 1600px window is a
+       target the eye has to travel the width of the screen to find, for a
+       query that is a word or two. */
+    flex: 1 1 200px;
+    max-width: 340px;
     padding: 0 12px;
     height: calc(var(--ctl-size) + 6px);
     border: 1px solid var(--border);

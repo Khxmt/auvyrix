@@ -17,7 +17,13 @@
   import Icon from '../icons/Icon.svelte';
   import ScanStatus from '../ScanStatus.svelte';
   import TrackList from '../TrackList.svelte';
-  import { ipc, IpcUnavailableError, type FolderDir, type FolderEntry } from '../ipc';
+  import {
+    ipc,
+    IpcUnavailableError,
+    type FolderDir,
+    type FolderEntry,
+    type FolderPlace
+  } from '../ipc';
   import type { LibraryTrack } from '../ipc';
   import { library } from '../stores/library.svelte';
   import { settings } from '../stores/settings.svelte';
@@ -34,6 +40,17 @@
   let truncated = $state(false);
   let adding = $state(false);
   let addError = $state<string | null>(null);
+  let picking = $state(false);
+
+  /** Starting points, so the screen is navigable without a path typed into it:
+   *  the folders already in the library, the usual per-user music locations,
+   *  and the drives. The Rust side builds the list — it is the only side that
+   *  can see the drives and the profile directory. */
+  let places = $state<FolderPlace[]>([]);
+  /** Whether this build has a native folder picker. Read rather than assumed,
+   *  so a platform without one hides the button instead of offering a control
+   *  that can only report a failure. */
+  let pickerAvailable = $state(false);
 
   /** Library rows for this directory, by lowercased path.
    *
@@ -80,12 +97,35 @@
     };
   }
 
+  /** The listing's order, or the record's own where the library knows it.
+   *
+   *  A directory comes back ordered by file name, which for a well-named rip is
+   *  the track order and for a folder named by title is alphabetical nonsense —
+   *  "Age of Consent" above "Blue Monday" above the opener. Once every file
+   *  here has a library row carrying a track number, that number is the better
+   *  answer and is used instead.
+   *
+   *  All or nothing, deliberately: interleaving numbered and unnumbered files
+   *  would put the untagged ones in arbitrary places among the tagged, which is
+   *  worse than either order on its own. A copy, because `rows` is a memo other
+   *  derivations read. */
+  const ordered = $derived.by(() => {
+    const numbered = rows.length > 0 && rows.every((row) => row.id > 0 && row.track_no !== null);
+    if (!numbered) return rows;
+    return [...rows].sort(
+      (a, b) =>
+        (a.disc_no ?? 1) - (b.disc_no ?? 1) ||
+        (a.track_no ?? 0) - (b.track_no ?? 0) ||
+        a.title.localeCompare(b.title)
+    );
+  });
+
   /** Rows matching the search box, which filters on what is shown: a real
    *  title and artist once they exist, the file name before that. */
   const visible = $derived.by(() => {
     const q = ui.query.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(
+    if (!q) return ordered;
+    return ordered.filter(
       (row) =>
         row.title.toLowerCase().includes(q) ||
         row.artist.toLowerCase().includes(q) ||
@@ -182,6 +222,50 @@
     }
   }
 
+  /** Hand the search over to the shell's own dialog.
+   *
+   *  The text field stays — pasting a path is still the fastest way to reach
+   *  one you can spell — but finding a folder is what Explorer's dialog is for,
+   *  and it brings the places sidebar, the recent list and network locations
+   *  with it. A cancelled dialog answers null and changes nothing. */
+  async function browse() {
+    picking = true;
+    error = null;
+    try {
+      const chosen = await ipc.pickFolder(loadedPath ?? path ?? null);
+      if (chosen !== null) await open(chosen);
+    } catch (e) {
+      if (!(e instanceof IpcUnavailableError)) {
+        error = String(e);
+        console.error('pick_folder failed', e);
+      }
+    } finally {
+      picking = false;
+    }
+  }
+
+  // The places are rebuilt when the configured folders change: adding one adds
+  // a chip, and removing one has to take its chip away. Reading
+  // `settings.folders` here is what makes that happen.
+  $effect(() => {
+    void settings.folders;
+    ipc
+      .folderPlaces()
+      .then((found) => (places = found))
+      .catch((e) => {
+        if (!(e instanceof IpcUnavailableError)) console.error('list_folder_places failed', e);
+      });
+  });
+
+  $effect(() => {
+    ipc
+      .folderPickerAvailable()
+      .then((yes) => (pickerAvailable = yes))
+      .catch((e) => {
+        if (!(e instanceof IpcUnavailableError)) console.error('folder_picker_available failed', e);
+      });
+  });
+
   // Restore the last folder on first mount so the app opens where it left off.
   $effect(() => {
     if (loadedPath === null && settings.lastFolder && !loading && !error) {
@@ -260,16 +344,48 @@
       autocomplete="off"
       aria-label="Folder path"
     />
+    {#if pickerAvailable}
+      <button type="button" class="pick" onclick={browse} disabled={picking || loading}>
+        {picking ? 'Choosing…' : 'Browse…'}
+      </button>
+    {/if}
     <button type="submit" class="go" disabled={loading || path.trim() === ''}>
       {loading ? 'Opening…' : 'Open'}
     </button>
   </form>
 
+  {#if places.length > 0}
+    <!-- The map of where music lives on this machine: indexed folders first,
+         then the per-user locations, then the drives. Scrolls sideways rather
+         than wrapping, so a machine with eight drives costs one row of height
+         rather than three. -->
+    <nav class="places" aria-label="Places">
+      {#each places as place (place.path)}
+        <button
+          class="place"
+          class:library={place.kind === 'library'}
+          class:current={place.path === loadedPath}
+          onclick={() => open(place.path)}
+          disabled={loading}
+          title={place.path}
+        >
+          <!-- The record glyph marks the folders whose tags are already read. -->
+          <Icon name={place.kind === 'library' ? 'album' : 'folder'} size={13} />
+          <span class="truncate">{place.name}</span>
+        </button>
+      {/each}
+    </nav>
+  {/if}
+
   {#if error}
     <p class="error" role="alert">{error}</p>
   {/if}
 
-  {#if loadedPath && !library.folderIndexed && !library.folderLoading && entries.length > 0}
+  <!-- Not while a scan is running: `folderIndexed` only turns true once the
+       scanner has written a row for this directory, so the offer would sit
+       there through the whole scan inviting a second add of the folder that is
+       already being read. The scan line below says what is happening. -->
+  {#if loadedPath && !library.folderIndexed && !library.folderLoading && !library.scanning && entries.length > 0}
     <div class="offer">
       <Icon name="album" size={16} />
       <p>
@@ -295,15 +411,32 @@
   {/if}
 
   {#if entries.length > 0}
-    <div class="search">
-      <Icon name="search" size={15} />
-      <input
-        type="text"
-        bind:value={ui.query}
-        placeholder="Filter by title, artist or album"
-        spellcheck="false"
-        aria-label="Filter tracks"
-      />
+    <div class="toolbar">
+      <div class="search">
+        <Icon name="search" size={15} />
+        <input
+          type="text"
+          bind:value={ui.query}
+          placeholder="Filter by title, artist or album"
+          spellcheck="false"
+          autocomplete="off"
+          aria-label="Filter tracks"
+        />
+        {#if ui.query !== ''}
+          <button class="clear" onclick={() => (ui.query = '')} aria-label="Clear the filter">
+            <Icon name="close" size={14} />
+          </button>
+        {/if}
+      </div>
+
+      <!-- The tagged counts are the header's line; this says the one thing the
+           header does not, which is that there is more below the files. -->
+      {#if dirs.length > 0}
+        <p class="counts">
+          {dirs.length}
+          {dirs.length === 1 ? 'subfolder' : 'subfolders'}
+        </p>
+      {/if}
     </div>
   {/if}
 
@@ -446,6 +579,119 @@
     border-radius: var(--r-md);
     background: var(--bg-surface);
     color: var(--text-faint);
+  }
+
+  /* The filter is a word or two about the folder on screen, so it stops where
+     the library's search box stops rather than spanning the window. */
+  .toolbar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .toolbar .search {
+    flex: 1 1 200px;
+    max-width: 340px;
+  }
+
+  .counts {
+    margin: 0 0 0 auto;
+    font-size: 11.5px;
+    color: var(--text-faint);
+    white-space: nowrap;
+  }
+
+  .clear {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--r-full);
+    color: var(--text-faint);
+  }
+
+  .clear:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  /* --- places --- */
+
+  .places {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .place {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 180px;
+    padding: 5px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-full);
+    color: var(--text-muted);
+    font-size: 12px;
+    transition:
+      background var(--t-fast) var(--ease-out),
+      color var(--t-fast) var(--ease-out);
+  }
+
+  .place:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  /* An indexed folder is the one whose tags and artwork are already read, and
+     is worth telling apart from a drive you could go and look in. */
+  .place.library {
+    border-color: color-mix(in oklab, var(--accent) 40%, var(--border));
+    color: var(--text);
+  }
+
+  .place.current {
+    background: var(--bg-selected);
+    color: var(--accent);
+  }
+
+  .pick {
+    flex: none;
+    padding: 0 12px;
+    height: calc(var(--ctl-size) - 6px);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    color: var(--text-muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition:
+      background var(--t-fast) var(--ease-out),
+      color var(--t-fast) var(--ease-out),
+      scale var(--t-fast) var(--ease-spring);
+  }
+
+  .pick:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .pick:active:not(:disabled) {
+    scale: var(--press-scale);
+  }
+
+  .pick:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .picker:focus-within,

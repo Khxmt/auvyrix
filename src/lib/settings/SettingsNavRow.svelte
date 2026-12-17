@@ -11,7 +11,9 @@
    *  as `SettingsSection`: shown and labelled, never hidden and never enabled. */
 
   import Icon from '../icons/Icon.svelte';
+  import { iconTint } from '../icons/colors';
   import type { IconName } from '../icons/paths';
+  import { settings } from '../stores/settings.svelte';
 
   interface Props {
     title: string;
@@ -26,10 +28,14 @@
   let { title, icon, summary, phase, onOpen }: Props = $props();
 
   const planned = $derived(phase !== undefined);
+
+  /** The icon's own colour, or null to leave it on the accent. Same contract as
+   *  the nav rail: Svelte drops the property when this is null. */
+  const tint = $derived(settings.iconColors ? iconTint(icon) : null);
 </script>
 
 <button type="button" class="nav-row" class:planned onclick={onOpen}>
-  <span class="mark"><Icon name={icon} size={17} /></span>
+  <span class="mark" style:--tint={tint}><Icon name={icon} size={17} /></span>
   <span class="text">
     <span class="title">
       {title}
@@ -69,11 +75,24 @@
     scale: var(--press-scale);
   }
 
+  /* A tinted field behind the glyph, the same treatment the nav rail gives
+     its icons, so the two screens read as one set. `--tint` is set per row
+     only when the icon-colours setting is on; without it the icon stays on the
+     accent, which is how the row ships. */
   .mark {
     flex: none;
     display: grid;
     place-items: center;
-    color: var(--accent);
+    width: 34px;
+    height: 34px;
+    border-radius: var(--r-sm);
+    background: color-mix(in oklab, var(--tint, var(--accent)) 14%, transparent);
+    color: var(--tint, var(--accent));
+    transition: scale var(--t-fast) var(--ease-spring);
+  }
+
+  .nav-row:hover .mark {
+    scale: 1.06;
   }
 
   .text {

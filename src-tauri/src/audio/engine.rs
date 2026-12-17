@@ -205,7 +205,11 @@ impl SharedState {
             state: AtomicU8::new(PlayState::Stopped.as_u8()),
             position_ms: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
-            volume_milli: AtomicU32::new(1000),
+            // Three quarters, matching the engine's own starting level
+            // below. Note that this alone means playback is not bit-perfect
+            // until the user turns it up: scaling samples is scaling samples,
+            // and `bit_perfect_active` says so.
+            volume_milli: AtomicU32::new(750),
             bit_perfect: AtomicBool::new(false),
             device_rate: AtomicU32::new(0),
             device_bits: AtomicU32::new(0),
@@ -385,7 +389,7 @@ impl Worker {
             scratch_f32: Vec::new(),
             pending: Vec::new(),
             pending_at: 0,
-            volume: 1.0,
+            volume: 0.75,
             state: PlayState::Stopped,
             eof: false,
             base_seconds: 0.0,
@@ -1476,6 +1480,12 @@ mod null_and_gapless {
             write_pattern_wav(&src, 44_100, 2, bits, frames);
 
             let engine = Engine::spawn_with_file_sink(out_path.clone());
+            // Sample-exactness is a unity-gain property, and the engine no
+            // longer starts at unity: it starts at three quarters, because
+            // that is the level the player ships at. Ask for unity rather
+            // than inheriting it, so this test says what it depends on and a
+            // change to that default cannot quietly weaken the claim.
+            engine.send(EngineCommand::SetVolume(1.0)).expect("sending SetVolume");
             engine
                 .send(EngineCommand::Load { path: src.clone(), play: false })
                 .expect("sending Load");
@@ -1555,6 +1565,9 @@ mod null_and_gapless {
         write_pattern_wav(&b_path, 44_100, 2, 16, b_frames);
 
         let engine = Engine::spawn_with_file_sink(out_path.clone());
+        // Unity gain, explicitly: this test compares rendered bytes against the
+        // source, and the engine's default level is three quarters.
+        engine.send(EngineCommand::SetVolume(1.0)).expect("sending SetVolume");
         let a_shown = a_path.display().to_string();
         let b_shown = b_path.display().to_string();
 
@@ -1666,6 +1679,8 @@ mod null_and_gapless {
         write_pattern_wav(&b_path, 48_000, 2, 16, b_frames);
 
         let engine = Engine::spawn_with_file_sink(out_path.clone());
+        // Unity gain, explicitly: see the gapless test above.
+        engine.send(EngineCommand::SetVolume(1.0)).expect("sending SetVolume");
         let a_shown = a_path.display().to_string();
         let b_shown = b_path.display().to_string();
 

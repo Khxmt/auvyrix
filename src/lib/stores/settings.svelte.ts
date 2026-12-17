@@ -17,14 +17,18 @@ import { ipc, IpcUnavailableError } from '../ipc';
 import type {
   ArtBackdropId,
   AudioSettings,
+  CloseActionId,
   DensityId,
   GradientId,
+  MiniModeId,
   MotionId,
+  SeekStyleId,
   SkinId,
   ThemeId,
   TransparencyId,
   UiSettings,
-  WindowEffectStatus
+  WindowEffectStatus,
+  WindowSettings
 } from '../ipc';
 
 // The axis types are the serde contract, so they are defined alongside the
@@ -33,9 +37,12 @@ import type {
 export type {
   ArtBackdropId,
   AudioSettings,
+  CloseActionId,
   DensityId,
   GradientId,
+  MiniModeId,
   MotionId,
+  SeekStyleId,
   SkinId,
   ThemeId,
   TransparencyId,
@@ -100,6 +107,29 @@ class SettingsState {
   transparency = $state<TransparencyId>('off');
   artBackdrop = $state<ArtBackdropId>('blend');
 
+  /** Whether the playing cover bleeds edge-to-edge into the background of the
+   *  player and of the now-playing bar. Only has an effect while
+   *  `artBackdrop` is `blend`: that choice is whether the cover is in the
+   *  background at all, this one is how it gets there. */
+  artCoverBg = $state(false);
+
+  /** Whether the player drops its artwork carousel and lets the cover in the
+   *  background be the artwork. Only has an effect with `artCoverBg` on:
+   *  without a cover behind it, a player with no carousel has no artwork. */
+  artHideCarousel = $state(false);
+
+  /** How the seek bar is drawn. Presentation only: every variant is the same
+   *  control, with the same drag and the same keyboard. */
+  seekStyle = $state<SeekStyleId>('default');
+
+  /** Whether the now-playing bar draws its cover as a turning disc. */
+  footerArtDisc = $state(false);
+
+  /** Whether the nav rail's and Settings' icons each take a colour of their
+   *  own rather than following the text around them. The colour per icon is
+   *  derived in `src/lib/icons/colors.ts`; this is only whether it is used. */
+  iconColors = $state(false);
+
   /** Accent override as `#rrggbb`, or null for the theme's own accent. */
   accent = $state<string | null>(null);
 
@@ -135,6 +165,31 @@ class SettingsState {
    *  adding a folder also grants the webview read access under it, and the
    *  backend is the only thing allowed to decide that happened. */
   folders = $state<string[]>([]);
+
+  /** What the window's close button does. `tray` keeps playing with every
+   *  window hidden; `quit` ends the app. */
+  closeAction = $state<CloseActionId>('tray');
+
+  /** Which mini-player size the title bar's button and the tray both open.
+   *  Persisted, so the popup shows the size last chosen as the one in
+   *  effect. */
+  miniMode = $state<MiniModeId>('square-md');
+
+  /** Where the mini window was last left, as the Rust side recorded it.
+   *
+   *  Carried rather than used: nothing here reads it, and nothing here may set
+   *  it — Rust writes it when the window is hidden. It is kept so that
+   *  {@link windowSnapshot} sends back what it loaded instead of nulling a
+   *  position the user just dragged to. */
+  private miniPosition: { x: number | null; y: number | null } = { x: null, y: null };
+
+  /** Whether an icon was actually put in the notification area at startup.
+   *
+   *  False outside Tauri and false when the tray failed to build, in which case
+   *  the close button quits whatever `closeAction` says — the settings screen
+   *  reads this and stops offering the choice. The same rule as the window
+   *  effect: report what was granted, never what was asked for. */
+  trayAvailable = $state(false);
 
   /** False until the backend has answered, so the shell can avoid showing a
    *  frame of the default skin before the chosen one arrives. */
@@ -210,6 +265,11 @@ class SettingsState {
       this.gradient = stored.ui.gradient ?? 'soft';
       this.transparency = stored.ui.transparency ?? 'off';
       this.artBackdrop = stored.ui.art_backdrop ?? 'blend';
+      this.artCoverBg = stored.ui.art_cover_bg ?? false;
+      this.artHideCarousel = stored.ui.art_hide_carousel ?? false;
+      this.seekStyle = stored.ui.seek_style ?? 'default';
+      this.footerArtDisc = stored.ui.footer_art_disc ?? false;
+      this.iconColors = stored.ui.icon_colors ?? false;
       this.accent = stored.ui.accent ?? null;
       // Guarded: a backend older than this build has no `audio` or `library`
       // section, and a TypeError here would throw away the appearance settings
@@ -219,10 +279,20 @@ class SettingsState {
       this.bufferMs = stored.audio?.buffer_ms ?? 20;
       this.lastFolder = stored.library?.last_folder ?? null;
       this.folders = stored.library?.folders ?? [];
+      // Guarded the same way, and for the same reason: a file written before
+      // the `window` section existed must keep everything above.
+      this.closeAction = stored.window?.close_action ?? 'tray';
+      this.miniMode = stored.window?.mini_mode ?? 'square-md';
+      this.miniPosition = {
+        x: stored.window?.mini_x ?? null,
+        y: stored.window?.mini_y ?? null
+      };
       // The window effect is applied at startup, from the file, before this
       // runs. Asking what it achieved is a separate read because the answer is
-      // the compositor's, not the settings file's.
+      // the compositor's, not the settings file's. The tray is the same kind of
+      // question: whether the icon exists, not whether one was wanted.
       this.effect = await ipc.windowEffectStatus();
+      this.trayAvailable = await ipc.trayAvailable();
     } catch (e) {
       if (!(e instanceof IpcUnavailableError)) console.error('get_settings failed', e);
     } finally {
@@ -275,6 +345,31 @@ class SettingsState {
     this.persist();
   }
 
+  setArtCoverBg(artCoverBg: boolean) {
+    this.artCoverBg = artCoverBg;
+    this.persist();
+  }
+
+  setArtHideCarousel(artHideCarousel: boolean) {
+    this.artHideCarousel = artHideCarousel;
+    this.persist();
+  }
+
+  setSeekStyle(seekStyle: SeekStyleId) {
+    this.seekStyle = seekStyle;
+    this.persist();
+  }
+
+  setFooterArtDisc(footerArtDisc: boolean) {
+    this.footerArtDisc = footerArtDisc;
+    this.persist();
+  }
+
+  setIconColors(iconColors: boolean) {
+    this.iconColors = iconColors;
+    this.persist();
+  }
+
   /** Null restores the theme's own accent. A malformed value is ignored rather
    *  than stored: the Rust side would drop it anyway, and writing it here first
    *  would put it on `<html>` for one frame. */
@@ -323,6 +418,11 @@ class SettingsState {
       gradient: this.gradient,
       transparency: this.transparency,
       art_backdrop: this.artBackdrop,
+      art_cover_bg: this.artCoverBg,
+      art_hide_carousel: this.artHideCarousel,
+      seek_style: this.seekStyle,
+      footer_art_disc: this.footerArtDisc,
+      icon_colors: this.iconColors,
       accent: this.accent
     };
   }
@@ -359,6 +459,46 @@ class SettingsState {
   private persistAudio() {
     ipc.setAudioSettings(this.audioSnapshot()).catch((e) => {
       if (!(e instanceof IpcUnavailableError)) console.error('set_audio_settings failed', e);
+    });
+  }
+
+  /** What the close button does. */
+  setCloseAction(action: CloseActionId) {
+    if (this.closeAction === action) return;
+    this.closeAction = action;
+    this.persistWindow();
+  }
+
+  /** Remember a mini-player size without opening it.
+   *
+   *  `window_enter_mini` stores the size itself, Rust-side, because the tray
+   *  menu chooses one too and a tray click has no webview round trip to carry
+   *  the value back through. This exists for the case where the mode is set
+   *  without a window change — and it keeps the local copy in step so the
+   *  popup's tick does not wait for the next `load`. */
+  setMiniMode(mode: MiniModeId) {
+    if (this.miniMode === mode) return;
+    this.miniMode = mode;
+    this.persistWindow();
+  }
+
+  /** Current window choices in the shape the Rust side stores them.
+   *
+   *  The position is echoed back rather than sent as null: it belongs to Rust,
+   *  which records it when the mini window is hidden, and a screen that wrote
+   *  null here would forget where the user had put the window. */
+  private windowSnapshot(): WindowSettings {
+    return {
+      close_action: this.closeAction,
+      mini_mode: this.miniMode,
+      mini_x: this.miniPosition.x,
+      mini_y: this.miniPosition.y
+    };
+  }
+
+  private persistWindow() {
+    ipc.setWindowSettings(this.windowSnapshot()).catch((e) => {
+      if (!(e instanceof IpcUnavailableError)) console.error('set_window_settings failed', e);
     });
   }
 }

@@ -298,6 +298,21 @@ pub struct FolderDir {
     pub name: String,
 }
 
+/// A starting point the Folders view offers instead of a typed path.
+///
+/// Three kinds, in the order they are worth offering: the folders already in
+/// the library, the per-user locations music actually lands in, and the drives
+/// themselves for everything else.
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderPlace {
+    pub path: String,
+    /// What to show on the chip — a folder's own name, or `C:` for a drive.
+    pub name: String,
+    /// `"library"`, `"known"` or `"drive"`, so the view can mark the folders
+    /// that are indexed apart from the ones that merely exist.
+    pub kind: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FolderListing {
     pub path: String,
@@ -331,6 +346,129 @@ pub(crate) fn is_audio(path: &Path) -> bool {
         .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.as_str()))
 }
 
+/// Rewrite a path's separators to the platform's own.
+///
+/// Windows accepts `/` in a path and `Path` keeps whatever spelling it was
+/// given, so `C:/Music` and `C:\Music` name one directory in two ways. Every
+/// path this module hands out is also a database key and a breadcrumb step, and
+/// [`db::folder_tracks`] matches `folder` case-insensitively but not
+/// separator-insensitively: a folder reached with forward slashes came back
+/// with no library rows at all, so a folder already in the library showed as
+/// unindexed and the view offered to add it again. One spelling in, one
+/// spelling out.
+fn normalise_separators(dir: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        // `\` is an ordinary filename character everywhere else.
+        return dir.to_path_buf();
+    }
+    match dir.to_str() {
+        Some(text) if text.contains('/') => PathBuf::from(text.replace('/', "\\")),
+        _ => dir.to_path_buf(),
+    }
+}
+
+/// Whether this directory entry is one Windows hides from Explorer.
+///
+/// A drive root is full of them — `$RECYCLE.BIN`, `System Volume Information`,
+/// `Config.Msi` — and none can be listed, so offering them is offering a row
+/// whose only outcome is a permission error. Hidden *and* system, both: a user
+/// may well have hidden their own music folder, and that one should still
+/// appear.
+#[cfg(windows)]
+fn is_hidden_system(entry: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    entry.metadata().is_ok_and(|m| {
+        let attrs = m.file_attributes();
+        attrs & FILE_ATTRIBUTE_HIDDEN != 0 && attrs & FILE_ATTRIBUTE_SYSTEM != 0
+    })
+}
+
+#[cfg(not(windows))]
+fn is_hidden_system(_entry: &std::fs::DirEntry) -> bool {
+    false
+}
+
+/// Per-user locations worth offering, relative to the profile directory.
+///
+/// Not read from the shell's known-folder table: that needs COM on the main
+/// thread, and a redirected Music folder is rare enough that a missing chip is
+/// a smaller cost than a command that cannot be called from a worker. Each is
+/// offered only if it exists.
+const USER_PLACES: [&str; 3] = ["Music", "Downloads", "Desktop"];
+
+/// Starting points for the Folders view: indexed folders, the usual per-user
+/// locations, and the drives.
+///
+/// `roots` is the configured library folders, which come first and are marked
+/// as such — they are the ones whose tags and artwork are already read.
+///
+/// Drives come from the logical-drive bitmask rather than from probing each
+/// letter with `is_dir`. Probing an optical drive with no disc in it can block
+/// for seconds and, on a default Windows configuration, pop a "There is no disk
+/// in the drive" dialog the app never asked for. The bitmask is one call that
+/// touches no media.
+pub fn folder_places(roots: &[String]) -> Vec<FolderPlace> {
+    let mut places: Vec<FolderPlace> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push =
+        |path: String, name: String, kind: &'static str, places: &mut Vec<FolderPlace>| {
+            // Case-insensitively, because these three sources spell the same
+            // directory differently: the settings file keeps what the user chose,
+            // the profile path comes from the environment, and a drive is a letter.
+            if seen.insert(path.to_lowercase()) {
+                places.push(FolderPlace { path, name, kind });
+            }
+        };
+
+    for root in roots {
+        let path = Path::new(root);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| root.clone());
+        push(root.clone(), name, "library", &mut places);
+    }
+
+    let profile =
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    if let Some(profile) = profile {
+        for leaf in USER_PLACES {
+            let candidate = profile.join(leaf);
+            if !candidate.is_dir() {
+                continue;
+            }
+            let Some(text) = candidate.to_str() else { continue };
+            push(text.to_string(), leaf.to_string(), "known", &mut places);
+        }
+    }
+
+    for letter in logical_drives() {
+        push(format!("{letter}:\\"), format!("{letter}:"), "drive", &mut places);
+    }
+
+    places
+}
+
+/// Drive letters the system reports, without touching any media.
+#[cfg(windows)]
+fn logical_drives() -> Vec<char> {
+    // SAFETY: no arguments, no pointers; returns a bitmask by value.
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26u32)
+        .filter(|bit| mask & (1 << bit) != 0)
+        .filter_map(|bit| char::from_u32('A' as u32 + bit))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn logical_drives() -> Vec<char> {
+    Vec::new()
+}
+
 /// List the subdirectories and playable files directly inside `dir`.
 ///
 /// Not recursive: one directory, one listing. The subdirectories are what lets
@@ -343,6 +481,11 @@ pub(crate) fn is_audio(path: &Path) -> bool {
 /// This reads the disk and nothing else. Tags and artwork come from the library
 /// ([`db::folder_tracks`]), keyed by the paths returned here.
 pub fn list_folder(dir: &Path) -> Result<FolderListing, LibraryError> {
+    // One spelling from here down, so the paths this returns match the ones the
+    // scanner stored and the ones the breadcrumb rebuilds.
+    let dir = normalise_separators(dir);
+    let dir = dir.as_path();
+
     if !dir.is_dir() {
         return Err(LibraryError::NotADirectory(dir.display().to_string()));
     }
@@ -367,18 +510,28 @@ pub fn list_folder(dir: &Path) -> Result<FolderListing, LibraryError> {
         // the tree would otherwise offer a loop to descend into.
         let Ok(file_type) = entry.file_type() else { continue };
 
+        // A path that is not valid Unicode cannot be handed to the webview:
+        // `display()` would substitute replacement characters and the string
+        // that came back would name a file that does not exist. Skipping it is
+        // the only honest option — the row would be unplayable either way, and
+        // a lossy one looks like it should work.
+        let Some(path_text) = path.to_str() else { continue };
+
         if file_type.is_dir() {
             if dirs.len() >= MAX_DIRS {
                 truncated = true;
                 continue;
             }
+            // Not counted as truncation: these are not entries the user is
+            // missing, they are entries Explorer does not show either.
+            if is_hidden_system(&entry) {
+                continue;
+            }
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-            // A directory whose name is not valid Unicode has nothing to show
-            // in a list, and its path is already lossy.
             if name.is_empty() {
                 continue;
             }
-            dirs.push(FolderDir { path: path.display().to_string(), name });
+            dirs.push(FolderDir { path: path_text.to_string(), name });
             continue;
         }
 
@@ -396,7 +549,7 @@ pub fn list_folder(dir: &Path) -> Result<FolderListing, LibraryError> {
             path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
 
         entries.push(FolderEntry {
-            path: path.display().to_string(),
+            path: path_text.to_string(),
             name,
             extension,
             size_bytes: entry.metadata().map(|m| m.len()).unwrap_or(0),
@@ -404,9 +557,11 @@ pub fn list_folder(dir: &Path) -> Result<FolderListing, LibraryError> {
     }
 
     // Case-insensitive, so "Zebra" and "apple" sort the way a listener expects
-    // rather than the way ASCII does.
-    entries.sort_by_key(|e| e.name.to_lowercase());
-    dirs.sort_by_key(|d| d.name.to_lowercase());
+    // rather than the way ASCII does. Cached, because `sort_by_key` calls the
+    // key function on every comparison — which at ten thousand entries is a
+    // lowercased copy of every name some fourteen times over.
+    entries.sort_by_cached_key(|e| e.name.to_lowercase());
+    dirs.sort_by_cached_key(|d| d.name.to_lowercase());
 
     Ok(FolderListing {
         path: dir.display().to_string(),
@@ -423,6 +578,158 @@ mod tests {
 
     fn touch(dir: &Path, name: &str) {
         std::fs::write(dir.join(name), b"x").expect("writing the fixture");
+    }
+
+    /// The regression this exists for: Windows accepts `/` in a path, `Path`
+    /// keeps whatever it was given, and `db::folder_tracks` matches `folder`
+    /// case-insensitively but not separator-insensitively. A folder reached
+    /// with forward slashes therefore came back with no library rows, so an
+    /// already-indexed folder showed as unindexed and the view offered to add
+    /// it a second time.
+    #[test]
+    #[cfg(windows)]
+    fn a_path_spelled_with_forward_slashes_answers_in_the_platform_spelling() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let nested = dir.path().join("album");
+        std::fs::create_dir(&nested).expect("creating the subdirectory");
+        touch(&nested, "song.flac");
+
+        let slashed = nested.to_str().expect("utf-8 temp path").replace('\\', "/");
+        let listing = list_folder(Path::new(&slashed)).expect("listing");
+
+        assert!(!listing.path.contains('/'), "answered {:?}", listing.path);
+        assert_eq!(listing.path, nested.to_str().expect("utf-8"));
+        assert_eq!(listing.entries.len(), 1);
+        assert!(
+            !listing.entries[0].path.contains('/'),
+            "a child path keeps the parent's spelling: {:?}",
+            listing.entries[0].path
+        );
+        // The same directory, spelled the way the scanner would have stored it.
+        assert_eq!(
+            listing.parent.as_deref(),
+            dir.path().to_str(),
+            "the breadcrumb's next step up must match too"
+        );
+    }
+
+    /// Every path this hands out is also a database key and a load target, so a
+    /// child's path has to be the parent's path plus a name — not a second
+    /// spelling of the same place.
+    #[test]
+    fn a_child_path_is_the_listed_path_plus_its_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        touch(dir.path(), "song.flac");
+        let nested = dir.path().join("album");
+        std::fs::create_dir(&nested).expect("creating the subdirectory");
+
+        let listing = list_folder(dir.path()).expect("listing");
+        let root = listing.path.trim_end_matches(['\\', '/']).to_string();
+
+        for path in
+            listing.entries.iter().map(|e| &e.path).chain(listing.dirs.iter().map(|d| &d.path))
+        {
+            assert!(path.starts_with(&root), "{path:?} is not inside {root:?}");
+        }
+    }
+
+    /// A drive root is full of directories Explorer hides and nothing can list:
+    /// `$RECYCLE.BIN`, `System Volume Information`. Offering one is offering a
+    /// row whose only outcome is a permission error.
+    #[test]
+    #[cfg(windows)]
+    fn hidden_system_directories_are_left_out_but_merely_hidden_ones_are_not() {
+        use std::os::windows::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["$RECYCLE.BIN", "Private Music"] {
+            std::fs::create_dir(dir.path().join(name)).expect("creating the subdirectory");
+        }
+
+        // `attrib` is the only way to set these without another dependency.
+        // If it is unavailable the test cannot assert anything, so it says so
+        // rather than passing vacuously.
+        let hide = |args: &[&str], name: &str| {
+            std::process::Command::new("attrib")
+                .args(args)
+                .arg(dir.path().join(name))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        assert!(hide(&["+h", "+s"], "$RECYCLE.BIN"), "attrib is required by this test");
+        assert!(hide(&["+h"], "Private Music"), "attrib is required by this test");
+
+        // Confirm the attributes actually took, so a silent `attrib` failure
+        // cannot turn this into a test of nothing.
+        let attrs = |name: &str| {
+            std::fs::metadata(dir.path().join(name)).expect("metadata").file_attributes()
+        };
+        assert_eq!(attrs("$RECYCLE.BIN") & 0x6, 0x6, "hidden and system");
+        assert_eq!(attrs("Private Music") & 0x6, 0x2, "hidden only");
+
+        let names: Vec<String> =
+            list_folder(dir.path()).expect("listing").dirs.into_iter().map(|d| d.name).collect();
+        assert_eq!(
+            names,
+            ["Private Music"],
+            "hidden *and* system is hidden; a user's own hidden folder is not"
+        );
+    }
+
+    /// The drives and the per-user locations are what make the screen navigable
+    /// without a path typed into it, and a configured library folder has to
+    /// come first and be marked — it is the one whose tags are already read.
+    #[test]
+    fn folder_places_lead_with_the_library_and_never_repeat_a_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_str().expect("utf-8 temp path").to_string();
+
+        let places = folder_places(std::slice::from_ref(&root));
+        assert_eq!(places.first().map(|p| p.kind), Some("library"));
+        assert_eq!(places[0].path, root);
+        assert_eq!(
+            places[0].name,
+            dir.path().file_name().and_then(|s| s.to_str()).expect("a name"),
+            "a chip shows the folder's own name, not its whole path"
+        );
+
+        let mut seen: Vec<String> = places.iter().map(|p| p.path.to_lowercase()).collect();
+        let before = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), before, "a place must not be offered twice: {places:#?}");
+
+        for place in &places {
+            assert!(
+                ["library", "known", "drive"].contains(&place.kind),
+                "unknown kind {:?}",
+                place.kind
+            );
+            assert!(!place.name.is_empty(), "a chip with no label: {place:#?}");
+        }
+
+        // The same root, spelled in a different case, must not produce a second
+        // chip beside the drive or user place it already matches.
+        let shouted = folder_places(&[root.to_uppercase()]);
+        assert_eq!(shouted.len(), places.len());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn every_drive_the_system_reports_is_offered_as_a_place() {
+        let places = folder_places(&[]);
+        let drives: Vec<&str> =
+            places.iter().filter(|p| p.kind == "drive").map(|p| p.path.as_str()).collect();
+
+        // There is always at least a system drive, and every drive chip must be
+        // a root rather than a bare letter: `C:` names the current directory on
+        // that drive, `C:\` names its root.
+        assert!(!drives.is_empty(), "no drives reported: {places:#?}");
+        for drive in drives {
+            assert!(drive.ends_with('\\'), "{drive:?} is not a root");
+            assert_eq!(drive.len(), 3, "{drive:?} is not a bare drive root");
+        }
     }
 
     #[test]

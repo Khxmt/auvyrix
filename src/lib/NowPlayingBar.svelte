@@ -3,22 +3,30 @@
   import Slider from './Slider.svelte';
   import Artwork from './Artwork.svelte';
   import TransportModes from './TransportModes.svelte';
+  import TransportButton from './player/TransportButton.svelte';
+  import VolumeKnob from './player/VolumeKnob.svelte';
   import { player, formatTime } from './stores/player.svelte';
   import { playlist } from './stores/playlist.svelte';
   import { library } from './stores/library.svelte';
   import { ui } from './stores/ui.svelte';
+  import { settings } from './stores/settings.svelte';
   import { captureOrigin } from './shared-art';
-  import { preloadArtwork } from './artwork';
+  import { artworkUrl, preloadArtwork } from './artwork';
 
   const hasTrack = $derived(player.hasTrack);
   /** Seeking needs a known length; a stream with no duration cannot be scrubbed. */
   const seekable = $derived(hasTrack && player.duration > 0);
 
-  /** The engine knows a path, not a picture. The cover comes from the
-   *  library's row for that path, or from the list the track was played from
-   *  when the scanner has never seen it. */
+  /** The engine knows a path, not a picture, so the cover comes from the list
+   *  the track was played from, and from the library's row for that path when
+   *  the list has no key for it.
+   *
+   *  That order is deliberate. The library's row is fetched from the engine's
+   *  event, which arrives an event *after* the playlist moves, so reading it
+   *  first showed the previous track's cover for the frames in between — the
+   *  same flash the player's deck had. */
   const artworkId = $derived(
-    library.nowPlaying?.artwork_id ?? playlist.current?.artworkId ?? null
+    playlist.current?.artworkId ?? library.nowPlaying?.artwork_id ?? null
   );
 
   /** Artwork element, measured when the player opens so its hero can grow out
@@ -30,17 +38,56 @@
   $effect(() => {
     preloadArtwork(artworkId, true);
   });
+
+  /** Whether the cover is drawn as a disc rather than a square tile. */
+  const disc = $derived(settings.footerArtDisc);
+
+  /** Whether the cover bleeds into the bar's own background. Both settings
+   *  have to agree: `blend` is whether the cover reaches a background at all,
+   *  the switch is whether it reaches this one too. */
+  const coverBg = $derived(settings.artBackdrop === 'blend' && settings.artCoverBg);
+
+  let backdrop = $state<string | null>(null);
+
+  // The 320px thumbnail, deliberately: the bar is 86px tall and the cover is
+  // blurred past recognition in it, so the larger rendition would buy nothing
+  // and the small one is already resolved for the thumbnail beside it.
+  $effect(() => {
+    const key = coverBg ? artworkId : null;
+    if (!key) {
+      backdrop = null;
+      return;
+    }
+    let current = true;
+    artworkUrl(key).then((url) => {
+      if (current) backdrop = url;
+    });
+    return () => {
+      current = false;
+    };
+  });
 </script>
 
 <footer class="bar">
+  {#if backdrop}
+    <div class="backdrop" aria-hidden="true">
+      <img src={backdrop} alt="" />
+    </div>
+  {/if}
+
   <!-- Track identity: clicking anywhere here opens the full player. -->
   <button
     class="identity"
     onclick={() => ui.openPlayer(captureOrigin(artEl))}
     disabled={!hasTrack}
   >
-    <div bind:this={artEl} class="art">
-      <Artwork {artworkId} size={48} fill />
+    <!-- The measured element is this one, and it never turns: a shared-element
+         transition reads its rect, and the bounding box of a rotating square
+         grows and shrinks as it goes round. The disc inside it turns instead. -->
+    <div bind:this={artEl} class="art" class:disc>
+      <div class="spin" class:running={player.isPlaying}>
+        <Artwork {artworkId} size={48} fill radius={disc ? '50%' : undefined} />
+      </div>
     </div>
     <div class="meta">
       <span class="title truncate">{player.track?.title ?? 'Nothing playing'}</span>
@@ -65,44 +112,34 @@
     <div class="transport">
       <!-- Shuffle and repeat act on the stand-in list, not a real queue: an
            explicit, user-edited queue is still phase 6. See
-           `stores/playlist.svelte.ts`. -->
-      <TransportModes variant="bar" size={16} />
-      <button
-        class="tbtn"
+           `stores/playlist.svelte.ts`.
+           One either side of the row, so play/pause is in the middle of the
+           transport rather than one button right of centre. -->
+      <TransportModes show="shuffle" size={16} />
+      <TransportButton
+        label="Previous track"
         disabled={!hasTrack}
         onclick={() => playlist.previous()}
-        title="Previous"
-        aria-label="Previous track"
       >
         <Icon name="prev" size={19} />
-      </button>
-      <button
-        class="tbtn primary"
+      </TransportButton>
+      <TransportButton
+        label={player.isPlaying ? 'Pause' : 'Play'}
+        tone="primary"
+        size="lg"
         disabled={!hasTrack}
         onclick={() => player.toggle()}
-        title={player.isPlaying ? 'Pause' : 'Play'}
-        aria-label={player.isPlaying ? 'Pause' : 'Play'}
       >
         <Icon name={player.isPlaying ? 'pause' : 'play'} size={20} />
-      </button>
-      <button
-        class="tbtn"
+      </TransportButton>
+      <TransportButton
+        label="Next track"
         disabled={!playlist.hasNext}
         onclick={() => playlist.next()}
-        title="Next"
-        aria-label="Next track"
       >
         <Icon name="next" size={19} />
-      </button>
-      <button
-        class="tbtn small"
-        disabled={!hasTrack}
-        onclick={() => player.stop()}
-        title="Stop"
-        aria-label="Stop"
-      >
-        <Icon name="stop" size={16} />
-      </button>
+      </TransportButton>
+      <TransportModes show="repeat" size={16} />
     </div>
 
     <div class="seek">
@@ -114,6 +151,8 @@
         disabled={!seekable}
         label="Seek"
         size="sm"
+        variant={settings.seekStyle}
+        animated={player.isPlaying}
       />
       <span class="time">{formatTime(player.duration)}</span>
     </div>
@@ -142,22 +181,14 @@
         {/if}
       </span>
     {/if}
-    <button
-      class="tbtn small"
+    <TransportButton
+      label={player.muted ? 'Unmute' : 'Mute'}
+      size="sm"
       onclick={() => player.toggleMute()}
-      title={player.muted ? 'Unmute' : 'Mute'}
-      aria-label={player.muted ? 'Unmute' : 'Mute'}
     >
       <Icon name={player.muted || player.volume === 0 ? 'volumeMute' : 'volume'} size={18} />
-    </button>
-    <div class="vol">
-      <Slider
-        value={player.volume}
-        onInput={(v) => player.setVolume(v)}
-        label="Volume"
-        size="sm"
-      />
-    </div>
+    </TransportButton>
+    <VolumeKnob value={player.volume} onInput={(v) => player.setVolume(v)} size={34} />
   </div>
 </footer>
 
@@ -172,6 +203,52 @@
     padding-inline: 14px;
     background: var(--bg-surface);
     border-top: 1px solid var(--border);
+    /* The blended cover below is a negative-z child, and a negative-z child
+       paints behind its parent's own background unless that parent is a
+       stacking context of its own — so without this the bar's `--bg-surface`
+       would cover it and nothing would ever be seen. `isolation` rather than a
+       z-index, so the bar keeps its place in the shell's painting order and
+       the transport's menus still open over the view above it. */
+    position: relative;
+    isolation: isolate;
+  }
+
+  /* The playing cover, bled into the bar.
+     Blurred far past recognition on purpose: at this height `object-fit:
+     cover` crops the art to a thin band across its middle, and blurring that
+     band is what turns it into a gradient of the cover's own colours rather
+     than a smeared picture fighting the thumbnail beside it. Scaled up
+     because a 26px blur inside an 86px box samples the transparency past its
+     edges and leaves a pale band along the top and bottom. */
+  .backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .backdrop img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    /* Static, never animated. */
+    filter: blur(26px) saturate(1.6);
+    scale: 2.2;
+    opacity: 0.55;
+  }
+
+  /* Back towards the surface colour, so the title, the times and the format
+     badge keep their contrast over whatever happens to be playing. */
+  .backdrop::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in oklab, var(--bg-surface) 72%, transparent),
+      color-mix(in oklab, var(--bg-surface) 52%, transparent)
+    );
   }
 
   /* --- identity --- */
@@ -196,6 +273,7 @@
   }
 
   .art {
+    position: relative;
     width: var(--art-size-bar);
     height: var(--art-size-bar);
     flex: none;
@@ -206,6 +284,68 @@
     color: var(--text-faint);
     overflow: hidden;
     box-shadow: var(--shadow-1);
+  }
+
+  .spin {
+    width: 100%;
+    height: 100%;
+  }
+
+  .art.disc {
+    border-radius: 50%;
+  }
+
+  /* Slow on purpose: a record turns, it does not spin. `rotate` rather than a
+     transform shorthand, so it composites and so nothing else on the element
+     has to be restated to animate it. */
+  .art.disc .spin {
+    animation: disc-turn 14s linear infinite;
+    animation-play-state: paused;
+  }
+
+  /* Paused rather than removed, so the disc stops where it was and picks the
+     turn back up from there instead of snapping to the top. */
+  .art.disc .spin.running {
+    animation-play-state: running;
+  }
+
+  @keyframes disc-turn {
+    from {
+      rotate: 0deg;
+    }
+    to {
+      rotate: 360deg;
+    }
+  }
+
+  /* The spindle hole, which is what makes it read as a disc rather than as a
+     cover someone cropped round. It does not turn — there is nothing about a
+     hole to turn — so it sits outside the turning element. */
+  .art.disc::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 26%;
+    height: 26%;
+    translate: -50% -50%;
+    border-radius: 50%;
+    background: var(--bg-surface);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+    pointer-events: none;
+  }
+
+  /* The turn is counted in seconds rather than in motion tokens — a token
+     collapsed to 1ms would make it a blur, not stop it — so reduced motion is
+     honoured here by hand, in both its halves. */
+  @media (prefers-reduced-motion: reduce) {
+    .art.disc .spin {
+      animation: none;
+    }
+  }
+
+  :global([data-motion="reduced"]) .art.disc .spin {
+    animation: none;
   }
 
   .meta {
@@ -234,56 +374,12 @@
     min-width: 0;
   }
 
+  /* Keys come from `player/TransportButton.svelte`; the gap is wide enough
+     that a pressed key's shadow does not touch its neighbour. */
   .transport {
     display: flex;
     align-items: center;
-    gap: 4px;
-  }
-
-  .tbtn {
-    width: var(--ctl-size);
-    height: var(--ctl-size);
-    display: grid;
-    place-items: center;
-    border-radius: var(--ctl-radius);
-    background: var(--skin-ctl-bg);
-    color: var(--text-muted);
-    transition:
-      background var(--t-fast) var(--ease-out),
-      color var(--t-fast) var(--ease-out),
-      scale var(--t-fast) var(--ease-spring);
-  }
-
-  .tbtn:hover:not(:disabled) {
-    background: var(--skin-ctl-bg-active);
-    color: var(--text);
-  }
-
-  .tbtn:active:not(:disabled) {
-    scale: var(--press-scale);
-  }
-
-  .tbtn:disabled {
-    opacity: 0.35;
-    cursor: default;
-  }
-
-  .tbtn.small {
-    width: var(--ctl-size-sm);
-    height: var(--ctl-size-sm);
-  }
-
-  .tbtn.primary {
-    width: var(--ctl-size-primary);
-    height: var(--ctl-size-primary);
-    background: var(--text);
-    color: var(--bg-base);
-    box-shadow: var(--shadow-1);
-  }
-
-  .tbtn.primary:hover:not(:disabled) {
-    background: var(--accent);
-    color: var(--on-accent);
+    gap: 5px;
   }
 
   .seek {
@@ -348,9 +444,4 @@
     box-shadow: 0 0 6px var(--accent-glow);
   }
 
-  .vol {
-    display: flex;
-    width: 88px;
-    flex: none;
-  }
 </style>

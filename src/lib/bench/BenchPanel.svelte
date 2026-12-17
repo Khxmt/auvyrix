@@ -46,6 +46,10 @@
     { label: 'Flick', velocity: 6_000 }
   ];
 
+  /** Closed until asked for. There is no on-screen affordance to open it:
+   *  the panel used to hang a floating tab over the now-playing bar in every
+   *  dev run, which sat on top of the one corner of the UI being worked on
+   *  most of the time. The shortcut costs a line and nothing is in the way. */
   let open = $state(false);
   let size = $state(50_000);
   let busy = $state<string | null>(null);
@@ -116,6 +120,19 @@
     busy = null;
   }
 
+  /** Ctrl+Shift+B, both ways.
+   *
+   *  Deliberately not Escape, even to close: the Settings page listens for
+   *  Escape on the same window and `preventDefault` does not stop a sibling
+   *  listener, so closing this panel that way would drop out of a settings
+   *  sub-page behind it at the same time. The panel's own × is the other way
+   *  out. */
+  function onKeyDown(e: KeyboardEvent) {
+    if (!e.ctrlKey || !e.shiftKey || e.key.toLowerCase() !== 'b') return;
+    open = !open;
+    e.preventDefault();
+  }
+
   function describe(e: unknown): string {
     if (e instanceof IpcUnavailableError) return 'Needs the desktop app; unavailable in a browser.';
     return String(e);
@@ -151,19 +168,23 @@
   }
 </script>
 
-<!-- Fixed, above everything, and out of the tab order when closed. -->
-<div class="dock">
-  <button class="tab" onclick={() => (open = !open)} aria-expanded={open}>
-    bench
-  </button>
+<svelte:window onkeydown={onKeyDown} />
 
-  {#if open}
+<!-- Fixed, above everything. Nothing is rendered at all while it is closed, so
+     it is out of the tab order and off the screen until Ctrl+Shift+B. -->
+{#if open}
+  <div class="dock">
     <section class="panel" aria-label="Phase 4 frame-rate measurement">
       <header>
-        <h2>Phase 4 — 50k at 60 fps</h2>
+        <div class="bar">
+          <h2>Phase 4 — 50k at 60 fps</h2>
+          <button class="close" onclick={() => (open = false)} aria-label="Close the bench panel">
+            ×
+          </button>
+        </div>
         <p>
           rAF intervals while scrolling the list on screen. Main-thread frame
-          delivery, not the compositor.
+          delivery, not the compositor. Ctrl+Shift+B closes.
         </p>
       </header>
 
@@ -242,8 +263,8 @@
         </article>
       {/each}
     </section>
-  {/if}
-</div>
+  </div>
+{/if}
 
 <style>
   .dock {
@@ -259,16 +280,21 @@
     font-size: 11px;
   }
 
-  .tab {
-    padding: 4px 10px;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--r-full);
-    background: var(--bg-elevated);
-    color: var(--text-muted);
-    letter-spacing: 0.04em;
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
-  .tab:hover {
+  .close {
+    margin-left: auto;
+    padding: 0 4px;
+    color: var(--text-faint);
+    font-size: 15px;
+    line-height: 1;
+  }
+
+  .close:hover {
     color: var(--text);
   }
 

@@ -29,8 +29,44 @@ static ALLOC_AUDIT: audio::alloc_audit::AuditAllocator = audio::alloc_audit::Aud
 /// Event carrying engine state to the webview.
 pub const PLAYER_STATE_EVENT: &str = "player:state";
 
+/// Event asking the main window to move to another track.
+pub const PLAYER_CONTROL_EVENT: &str = "player:control";
+
+/// Event telling the mini window which size it is now.
+///
+/// Switching sizes resizes the existing window rather than rebuilding it — that
+/// is the point, since rebuilding would pay a webview's startup each time — so
+/// its document is not reloaded and would otherwise keep laying itself out for
+/// the size it opened at.
+pub const MINI_MODE_EVENT: &str = "window:mini-mode";
+
 /// Sampling interval for that event — roughly 60 Hz.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
+
+/// A transport action that only the webview can carry out.
+///
+/// Play, pause and seek go straight to the engine, because the engine knows
+/// what they mean. Previous and Next do not: what follows the current track is
+/// decided by the frontend's stand-in playlist, so these are relayed rather
+/// than executed. Phase 6's `queue.rs` is what moves that answer into Rust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayerControl {
+    Previous,
+    Next,
+}
+
+/// Ask the **main** window to act on a transport control.
+///
+/// Addressed to one window on purpose. Each webview has its own copy of the
+/// frontend's playlist state, and only the main window's copy holds the list
+/// the user is listening to; broadcast, the mini player would advance a second,
+/// empty playlist of its own and the track would move twice.
+pub fn relay_player_control(app: &AppHandle, action: PlayerControl) {
+    if let Err(e) = app.emit_to(os::window::MAIN, PLAYER_CONTROL_EVENT, action) {
+        tracing::warn!(error = %e, ?action, "could not relay a transport control");
+    }
+}
 
 /// Build and run the Tauri application.
 pub fn run() {
@@ -44,6 +80,16 @@ pub fn run() {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting Auvyrix");
 
     tauri::Builder::default()
+        // First in the chain, as the plugin requires. One running Auvyrix per
+        // machine: with the close button hiding to the tray, launching the
+        // shortcut again is the normal way someone comes back, and a second
+        // process would fight the first for the exclusive WASAPI endpoint and
+        // write into the same SQLite WAL. Reveal the one already running
+        // instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            tracing::info!("a second launch was asked for; showing the running window");
+            os::window::show_main(app);
+        }))
         .setup(|app| {
             // Loaded once at startup and held in memory; the webview reads this
             // copy rather than the file. A bad file yields defaults instead of
@@ -103,8 +149,37 @@ pub fn run() {
             library.watch_roots(roots);
             app.manage(library);
 
+            // The tray is what makes the close button something other than a
+            // quit, so it is built before anything can be closed. A tray that
+            // will not build is survived rather than fatal — but the settings
+            // screen then stops offering close-to-tray, because a close button
+            // that hides the app with no icon to bring it back is worse than
+            // one that quits.
+            // Which window the user is in. Managed rather than inferred from
+            // visibility; see `os::window::MiniActive`.
+            app.manage(os::window::MiniActive::default());
+
+            match os::tray::build(app.handle()) {
+                Ok(handles) => {
+                    app.manage(handles);
+                }
+                Err(e) => tracing::warn!(error = %e, "no tray icon; closing will quit"),
+            }
+
             spawn_state_pump(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Close is intercepted here rather than in `TitleBar.svelte` so that
+            // Alt+F4 and a close from the taskbar behave the same as the chrome
+            // button — the webview only ever sees its own button.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if close_hides(app) {
+                    api.prevent_close();
+                    os::window::hide_to_tray(app);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
@@ -113,6 +188,12 @@ pub fn run() {
             commands::window_effect_status,
             commands::set_audio_settings,
             commands::set_last_folder,
+            commands::set_window_settings,
+            commands::window_enter_mini,
+            commands::window_exit_mini,
+            commands::window_quit,
+            commands::tray_available,
+            commands::player_relay,
             commands::player_load,
             commands::player_play,
             commands::player_pause,
@@ -123,6 +204,9 @@ pub fn run() {
             commands::player_set_next,
             commands::player_snapshot,
             commands::list_folder,
+            commands::list_folder_places,
+            commands::pick_folder,
+            commands::folder_picker_available,
             commands::list_output_devices,
             commands::library_stats,
             commands::library_scan,
@@ -155,18 +239,48 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to start the Auvyrix window")
-        .run(|app, event| {
+        .run(|app, event| match event {
+            // Tauri exits when the last window closes. With close-to-tray that
+            // is exactly what must not happen: the windows are hidden, nothing
+            // is on screen, and the music is still playing. `os::window::quit`
+            // is the one path that is allowed through, and it reaches `Exit`
+            // below.
+            // `os::window::quit` is allowed through; a close is not. Both arrive
+            // as this one event, and without the first condition Quit would be
+            // refused by the guard meant for the close button.
+            tauri::RunEvent::ExitRequested { api, .. }
+                if !os::window::quit_requested() && close_hides(app) =>
+            {
+                api.prevent_exit();
+            }
             // The write-ahead log only auto-checkpoints on a write commit, so
             // the log left by the last write of a session — a folder added, a
             // scan cancelled — would otherwise stay on disk until something
             // writes again, which may be never. Exit is the one moment nothing
             // more is coming.
-            if let tauri::RunEvent::Exit = event {
+            tauri::RunEvent::Exit => {
                 if let Some(library) = app.try_state::<Arc<Library>>() {
                     library.checkpoint();
                 }
             }
+            _ => {}
         });
+}
+
+/// Whether closing a window should hide the app instead of ending it.
+///
+/// Two conditions, not one. The setting says what the user asked for; the tray
+/// says whether it can be honoured. Hiding the last window with no icon in the
+/// notification area leaves a process the user can hear and cannot reach, so a
+/// failed tray turns the close button back into a quit regardless of the
+/// setting — the same rule as the window effects, where the UI reports what was
+/// granted rather than what was asked for.
+fn close_hides(app: &AppHandle) -> bool {
+    if app.try_state::<os::tray::TrayHandles>().is_none() {
+        return false;
+    }
+    app.try_state::<Mutex<settings::Settings>>()
+        .is_some_and(|s| s.lock().window.close_action == settings::CloseActionId::Tray)
 }
 
 /// Open the library under the app's own data and cache directories.
@@ -236,9 +350,20 @@ fn spawn_state_pump(app: tauri::AppHandle) {
                     continue;
                 }
 
+                // The tray's now-playing line and Play/Pause item follow the
+                // same diff, so they cost nothing while the engine is idle. Ahead
+                // of the emit: the tray is the only surface visible while the
+                // app is hidden, which is exactly when an emit may fail.
+                if last.as_ref().map(tray_facts) != Some(tray_facts(&snapshot)) {
+                    os::tray::update(&app, &snapshot);
+                }
+
+                // Logged and carried on, not fatal. Hidden to the tray there may
+                // be no webview listening at this instant, and a pump that
+                // stopped for good would leave the UI frozen on the next
+                // reshow — with the music still playing behind it.
                 if let Err(e) = app.emit(PLAYER_STATE_EVENT, &snapshot) {
                     tracing::warn!(error = %e, "could not emit player state");
-                    break;
                 }
                 last = Some(snapshot);
             }
@@ -246,4 +371,14 @@ fn spawn_state_pump(app: tauri::AppHandle) {
             tracing::debug!("state pump exiting");
         })
         .expect("spawning the state pump");
+}
+
+/// The part of a snapshot the tray menu shows.
+///
+/// The pump ticks at 60 Hz and the position advances on every one of them; the
+/// tray says what is playing and whether it is playing, which changes once a
+/// track. Comparing only those two is what keeps the menu off the main thread
+/// for the other 59 ticks a second.
+fn tray_facts(snapshot: &EngineSnapshot) -> (Option<&str>, audio::engine::PlayState) {
+    (snapshot.track.as_ref().map(|t| t.path.as_str()), snapshot.state)
 }

@@ -14,9 +14,12 @@
   import { ACCENT_PRESETS, settings } from '../../stores/settings.svelte';
   import type {
     ArtBackdropId,
+    CloseActionId,
     DensityId,
     GradientId,
+    MiniModeId,
     MotionId,
+    SeekStyleId,
     SkinId,
     ThemeId,
     TransparencyId
@@ -72,6 +75,29 @@
     { value: 'default', label: 'Default' },
     { value: 'blend', label: 'Blend' }
   ];
+
+  const seekStyles: { value: SeekStyleId; label: string }[] = [
+    { value: 'default', label: 'Default' },
+    { value: 'line', label: 'Line' },
+    { value: 'pulse', label: 'Pulse' }
+  ];
+
+  const closeActions: { value: CloseActionId; label: string }[] = [
+    { value: 'tray', label: 'Keep playing' },
+    { value: 'quit', label: 'Quit' }
+  ];
+
+  /** The sizes, named as the title bar's menu names them. Reported here rather
+   *  than offered: the size is chosen by opening one, which is also how you see
+   *  what it looks like. */
+  const MINI_LABELS: Record<MiniModeId, string> = {
+    'square-sm': 'Small square · 220 × 220',
+    'square-md': 'Medium square · 320 × 320',
+    footer: 'Footer strip · 420 × 96',
+    'footer-sm': 'Small footer · 280 × 72'
+  };
+
+  const miniModeLabel = $derived(MINI_LABELS[settings.miniMode]);
 
   let skinGroup: HTMLDivElement | undefined = $state();
 
@@ -154,6 +180,21 @@
   </SettingRow>
 
   <SettingRow
+    label="Icon colours"
+    description="Give every icon in the nav rail and on this screen a colour of its own instead of the one the text around it has. The colour is picked from the icon's name, so each one keeps the same colour between runs — the rail does not reshuffle itself every time you open it. Off leaves the whole interface monochrome but for the accent."
+  >
+    <SegmentedControl
+      label="Icon colours"
+      value={settings.iconColors ? 'on' : 'off'}
+      options={[
+        { value: 'off', label: 'Off' },
+        { value: 'on', label: 'On' }
+      ]}
+      onChange={(v) => settings.setIconColors(v === 'on')}
+    />
+  </SettingRow>
+
+  <SettingRow
     label="UI gradients"
     description="How far the accent ramps across fills and surfaces. Off makes every accent fill flat."
   >
@@ -212,6 +253,91 @@
       options={backdrops}
       onChange={(v) => settings.setArtBackdrop(v)}
     />
+  </SettingRow>
+
+  <SettingRow
+    label="Cover background"
+    description="Put the playing cover behind the whole window: edge-to-edge and unblurred behind the artwork, fading across the title into a wash of its own colours under the controls, and running on under the title bar and the nav rail. The now-playing bar takes the same colours. Needs Album art set to Blend — that choice is whether the cover reaches the background at all, this one is how far it goes."
+  >
+    <SegmentedControl
+      label="Cover background"
+      value={settings.artCoverBg ? 'on' : 'off'}
+      options={[
+        { value: 'off', label: 'Off' },
+        { value: 'on', label: 'On' }
+      ]}
+      onChange={(v) => settings.setArtCoverBg(v === 'on')}
+    />
+  </SettingRow>
+
+  <SettingRow
+    label="Artwork carousel"
+    description="The row of covers in the player. Hiding it leaves the cover in the background as the artwork on the screen — the art still changes track when you drag across it. Needs Cover background on; without it there would be no artwork left."
+  >
+    <SegmentedControl
+      label="Artwork carousel"
+      value={settings.artHideCarousel ? 'hide' : 'show'}
+      options={[
+        { value: 'show', label: 'Show' },
+        { value: 'hide', label: 'Hide' }
+      ]}
+      onChange={(v) => settings.setArtHideCarousel(v === 'hide')}
+    />
+  </SettingRow>
+
+  <SettingRow
+    label="Seek bar"
+    description="Default is a rail with a round handle. Line swaps the handle for a thin marker across the rail. Pulse draws the part already played as an ECG trace that scrolls while the track runs. All three hide the handle until you point at them or take hold."
+  >
+    <SegmentedControl
+      label="Seek bar"
+      value={settings.seekStyle}
+      options={seekStyles}
+      onChange={(v) => settings.setSeekStyle(v)}
+    />
+  </SettingRow>
+
+  <SettingRow
+    label="Spinning disc"
+    description="Draw the now-playing bar's cover as a disc that turns slowly while the track plays, and stops where it was when you pause. The player's own artwork is unaffected."
+  >
+    <SegmentedControl
+      label="Spinning disc"
+      value={settings.footerArtDisc ? 'on' : 'off'}
+      options={[
+        { value: 'off', label: 'Off' },
+        { value: 'on', label: 'On' }
+      ]}
+      onChange={(v) => settings.setFooterArtDisc(v === 'on')}
+    />
+  </SettingRow>
+
+  <SettingRow
+    label="Closing the window"
+    description="What the X does. Keep playing hides every window and leaves Auvyrix in the notification area with the music still running; the tray icon is the way back, and its menu has Quit. Ctrl+Q quits either way. This covers Alt+F4 and a close from the taskbar too, not only the button."
+  >
+    {#if settings.trayAvailable}
+      <SegmentedControl
+        label="Closing the window"
+        value={settings.closeAction}
+        options={closeActions}
+        onChange={(v) => settings.setCloseAction(v)}
+      />
+    {:else}
+      <!-- Reported, not offered. Without an icon in the notification area a
+           hidden window is a process the user can hear and cannot reach, so the
+           close button quits whatever the stored setting says — and the Rust
+           side enforces that, not this screen. The same rule as the window
+           effect above: say what was granted. -->
+      <span class="readout">No tray icon — closing quits</span>
+    {/if}
+  </SettingRow>
+
+  <SettingRow
+    label="Mini player"
+    description="The size the title bar's mini-player button opens, and the one its menu shows ticked. Chosen from that menu or from the tray; it is remembered, along with where you leave the window on screen."
+  >
+    <span class="readout">{miniModeLabel}</span>
   </SettingRow>
 </SettingsPage>
 

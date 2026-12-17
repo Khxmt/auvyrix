@@ -26,6 +26,13 @@
     /** Show the per-track artist. Off inside an album, where it would repeat
      *  down the whole list. */
     showArtist?: boolean;
+    /** Show the album the track is from, after the artist.
+     *
+     *  Wanted wherever the list runs across records — an artist's discography
+     *  is ordered album by album and said so nowhere, so four releases read as
+     *  one flat list of titles. Redundant inside one album, where it would
+     *  repeat the heading on every row. */
+    showAlbum?: boolean;
     label?: string;
     /** Index of the first visible row, for an alphabet strip to follow. */
     firstVisible?: number;
@@ -36,6 +43,7 @@
     source,
     showArtwork = false,
     showArtist = true,
+    showAlbum = false,
     label = 'Tracks',
     firstVisible = $bindable(0)
   }: Props = $props();
@@ -83,19 +91,42 @@
   /** Disc and track number as one label, or a dash when the file carries
    *  neither. Blank would leave the column looking broken.
    *
+   *  The disc is prefixed on a multi-disc release and nowhere else. Keyed on
+   *  `disc_total` first: a release of three discs numbers its first disc 1, and
+   *  testing `disc_no > 1` alone left those tracks bare while discs 2 and 3
+   *  were prefixed — which reads as one album with a stray numbering rather
+   *  than as disc 1 of three. `disc_no > 1` is still honoured, for a file that
+   *  declared which disc it is on but not how many there are.
+   *
    *  The total is appended as `2/15` where the file declares one, which is what
    *  says whether a record is complete. A total that is absent, or smaller than
    *  the track number it supposedly counts, is not shown rather than shown
    *  wrong. */
   function trackLabel(track: LibraryTrack): string {
     if (track.track_no === null) return '–';
+    const multiDisc =
+      (track.disc_total !== null && track.disc_total > 1) ||
+      (track.disc_no !== null && track.disc_no > 1);
     const number =
-      track.disc_no !== null && track.disc_no > 1
+      multiDisc && track.disc_no !== null
         ? `${track.disc_no}.${track.track_no}`
         : String(track.track_no);
     return track.track_total !== null && track.track_total >= track.track_no
       ? `${number}/${track.track_total}`
       : number;
+  }
+
+  /** The row's second line: whichever of the artist and the album this list
+   *  is showing, joined.
+   *
+   *  Empty when the file carries neither, so the row collapses to one line
+   *  rather than reserving space for nothing — which is the ordinary case in a
+   *  folder of untagged rips. */
+  function secondary(track: LibraryTrack): string {
+    const parts: string[] = [];
+    if (showArtist && track.artist) parts.push(track.artist);
+    if (showAlbum && track.album) parts.push(track.album);
+    return parts.join(' · ');
   }
 
   /** Lossless depth where the file has one; lossy codecs report 0 bits and get
@@ -125,6 +156,7 @@
 >
   {#snippet row(track: LibraryTrack, index: number)}
     {@const active = player.track?.path === track.path}
+    {@const second = secondary(track)}
     <button class="row" class:active class:art={showArtwork} onclick={() => play(index)}>
       <span class="num">
         {#if active}
@@ -140,8 +172,8 @@
 
       <span class="main">
         <span class="title truncate">{track.title}</span>
-        {#if showArtist && track.artist}
-          <span class="artist truncate">{track.artist}</span>
+        {#if second}
+          <span class="artist truncate">{second}</span>
         {/if}
       </span>
 

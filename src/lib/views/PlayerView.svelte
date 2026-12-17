@@ -15,6 +15,8 @@
   import Artwork from '../Artwork.svelte';
   import Slider from '../Slider.svelte';
   import TransportModes from '../TransportModes.svelte';
+  import TransportButton from '../player/TransportButton.svelte';
+  import VolumeKnob from '../player/VolumeKnob.svelte';
   import { artworkUrl, preloadArtwork } from '../artwork';
   import { player, formatTime } from '../stores/player.svelte';
   import { playlist, type PlaylistItem } from '../stores/playlist.svelte';
@@ -32,27 +34,59 @@
 
   let { closing = false }: Props = $props();
 
-  /** Gap between the pager's covers, in pixels. Part of the slide distance,
-   *  so it lives in script rather than only in CSS. */
-  const GAP = 28;
+  /** How far apart the covers sit, as a fraction of one cover's edge. Below
+   *  1 they overlap, so the hero's neighbours tuck in behind it: that overlap
+   *  is what makes the row read as a stack with a front, rather than as a
+   *  filmstrip of equals. */
+  const STEP_RATIO = 0.55;
 
-  /** Fraction of a slide a drag must cover to count as a track change. Below
-   *  it the cover springs back, which is how a drag says "not that". */
-  const COMMIT_RATIO = 0.35;
+  /** How far each step away from the hero recedes, in pixels of Z against the
+   *  pager's perspective. Apparent size falls out of this instead of being a
+   *  separate scale: one step back is one step smaller, which is the whole
+   *  reason for having a perspective at all. */
+  const DEPTH = 190;
+
+  /** How far an off-centre cover turns to face the middle, in degrees. Held
+   *  at this angle past the first neighbour, so the covers deeper in the
+   *  stack stay parallel instead of folding further away with every step. */
+  const ANGLE = 16;
+
+  /** Covers rendered either side of the current one. Three puts five on
+   *  screen with two more decoded behind the fade, so a committed drag never
+   *  pops a cover in at the edge. */
+  const REACH = 3;
+
+  /** Fraction of a step a drag must cover to count as a track change. Below
+   *  it the cover springs back, which is how a drag says "not that". A
+   *  shorter gesture than it was when every cover had to clear the one beside
+   *  it, because a step is now narrower than a cover. */
+  const COMMIT_RATIO = 0.4;
 
   let pagerW = $state(0);
   let pagerH = $state(0);
 
-  /** Cover edge: half the width, but never taller than the space it has. */
+  /** Hero edge. A smaller fraction of the pager's width than the cover alone
+   *  would want: the covers two steps out have to stay on screen for the
+   *  stack to read as one, and they sit more than a cover's width from the
+   *  centre. Still bounded by the height available, as it always was. */
   const edge = $derived(
-    Math.round(Math.max(150, Math.min(pagerW * 0.52, pagerH - 16, 420)))
+    Math.round(Math.max(150, Math.min(pagerW * 0.4, pagerH - 16, 460)))
   );
-  const slide = $derived(edge + GAP);
+  const step = $derived(edge * STEP_RATIO);
 
-  /** The engine owns the title; the library supplies what the engine cannot
-   *  know — the cover, and the album for a file whose tags it has not read. */
+  /** The cover for whatever is playing.
+   *
+   *  The list's own row first and the library's second, which is not the order
+   *  it reads in and is the point. The engine reports a track one event
+   *  *after* the playlist has moved to it, and `library.nowPlaying` is cleared
+   *  and re-fetched from that event (`stores/library.svelte.ts`), so for the
+   *  frames in between the library still describes the track before this one.
+   *  Reading it first meant every Next flashed the previous album's cover onto
+   *  the incoming cover and then corrected itself. The library stays the
+   *  fallback, for a file the scanner has never seen, whose row carries no
+   *  key of its own. */
   const artworkId = $derived(
-    library.nowPlaying?.artwork_id ?? playlist.current?.artworkId ?? null
+    playlist.current?.artworkId ?? library.nowPlaying?.artwork_id ?? null
   );
   const artist = $derived(
     player.track?.artist || library.nowPlaying?.artist || playlist.current?.subtitle || ''
@@ -69,10 +103,38 @@
   // the thumbnail is not even fetched when it would not be shown.
   const blending = $derived(settings.artBackdrop === 'blend');
 
+  /** The stronger presentation of the same thing: the screen in three bands
+   *  rather than one wash.
+   *
+   *    - the cover itself, unblurred and edge to edge, behind the deck;
+   *    - a fade out of it across the band where the title sits;
+   *    - below that, the cover's own colours and nothing more, carrying the
+   *      controls.
+   *
+   *  Off by default, and meaningless without `blending` — that setting says
+   *  whether the cover reaches the background at all, this one says how far
+   *  it goes. */
+  const coverBg = $derived(blending && settings.artCoverBg);
+
+  /** Whether the deck is on screen at all.
+   *
+   *  Hiding it is only offered with `coverBg` on, and only honoured then: the
+   *  cover in the background is what is left to look at, and a player with
+   *  neither would be a title over a flat surface. The pager keeps its space
+   *  in the column either way, so the controls do not jump up the screen when
+   *  it goes — and it keeps its drag, so the art still changes track under
+   *  the pointer with nothing drawn there. */
+  const showDeck = $derived(!coverBg || !settings.artHideCarousel);
+
   let backdrop = $state<string | null>(null);
 
+  // Only the plain wash is the player's to draw. The edge-to-edge
+  // presentation reaches under the title bar and the nav rail, which are not
+  // inside this view, so the shell mounts it instead
+  // (`player/CoverBackdrop.svelte`); the player goes transparent and lets it
+  // through.
   $effect(() => {
-    const key = blending ? artworkId : null;
+    const key = blending && !coverBg ? artworkId : null;
     if (!key) {
       backdrop = null;
       return;
@@ -94,9 +156,13 @@
   // slides to centre at full scale, and when the index catches up it is
   // already there — no image swap, no snap from 88% scale back to full.
   // (The previous positional-slot pager popped at exactly that moment.)
+  //
+  // The covers sit on a perspective and recede in Z either side of the hero,
+  // overlapping enough to read as a deck: the track playing is at the front
+  // and at full size, and the rest lean back behind it.
 
   let pagerEl = $state<HTMLDivElement | undefined>();
-  /** Drag/settle offset, in slide units: -1 is "next cover centred". */
+  /** Drag/settle offset, in steps: -1 is "next cover centred". */
   let frac = $state(0);
   let dragging = $state(false);
   let animate = $state(true);
@@ -110,14 +176,14 @@
     index: number;
   }
 
-  // The window around the current track. ±2 rather than ±1 so the cover
-  // after the incoming one is already rendered (faded out by distance)
-  // when a drag commits, instead of popping in at the edge.
+  // The window around the current track: REACH either side, so the covers
+  // past the ones on screen are already rendered (faded out by distance) when
+  // a drag commits, instead of popping in at the edge.
   const windowItems = $derived.by<PagerEntry[]>(() => {
     if (playlist.index < 0) return [];
     const out: PagerEntry[] = [];
-    const lo = Math.max(0, playlist.index - 2);
-    const hi = Math.min(playlist.items.length - 1, playlist.index + 2);
+    const lo = Math.max(0, playlist.index - REACH);
+    const hi = Math.min(playlist.items.length - 1, playlist.index + REACH);
     for (let i = lo; i <= hi; i += 1) {
       const item = playlist.items[i];
       if (item) out.push({ item, index: i });
@@ -125,29 +191,49 @@
     return out;
   });
 
-  /** Each window cover with the transform its position implies. Opacity is
-   *  a function of distance from centre, so it interpolates continuously
-   *  through a drag and through the settle after one, and covers past ±1
-   *  fade out entirely by ±2. Neighbours rest at 70% opacity — at 45% they
+  /** Each window cover with the transform its position implies.
+   *
+   *  Position, depth, facing and opacity are every one of them a function of
+   *  distance from centre, so they interpolate continuously through a drag
+   *  and through the settle after one, and a cover has faded out entirely by
+   *  the time it reaches REACH. Neighbours stay fairly opaque — at 45% they
    *  read as haze over the blurred backdrop rather than as covers, and the
-   *  hero's full opacity plus shadow carry the hierarchy on their own.
-   *  Size deliberately is not: every cover slides
-   *  at full size. An earlier version scaled neighbours to 88% and grew
-   *  them as they arrived, which read as the whole art zooming on every
-   *  track change (measured at runtime: computed scaleX animated
-   *  0.88 → 1.0 across a button-driven Next). Sliding, not zooming, is
-   *  the motion a pager asks for. */
+   *  depth now carries the hierarchy opacity used to have to.
+   *
+   *  Size is deliberately not a scale of its own: the covers recede in Z
+   *  against the pager's perspective, so a cover a step further back is a
+   *  cover a step smaller for the same reason a real one would be. An earlier
+   *  pager scaled neighbours to 88% and grew them as they arrived, which read
+   *  as the whole art zooming on every track change (measured at runtime:
+   *  computed scaleX animated 0.88 → 1.0 across a button-driven Next). What
+   *  made that pop was the scale being a function of the *slot* a cover sat
+   *  in rather than of where it is: slot-based, the hero snapped from 0.88
+   *  back to full at the moment the index caught up, and with one cover on
+   *  screen its growth was the only thing moving. Everything here is a
+   *  function of `pos`, so that moment is invisible, and with five covers in
+   *  the deck the change of size reads as the stack turning forward. */
   const covers = $derived(
     windowItems.map((entry) => {
       const pos = entry.index - playlist.index + frac;
       const dist = Math.abs(pos);
-      const near = Math.min(1, dist);
-      const opacity = dist <= 1 ? 1 - 0.3 * near : Math.max(0, 0.7 * (2 - dist));
+      /** Held at one step either side, so the deeper covers stay parallel. */
+      const facing = Math.max(-1, Math.min(1, pos));
+      const depth = Math.min(dist, REACH) * DEPTH;
+      const opacity =
+        dist <= 1
+          ? 1 - 0.18 * dist
+          : dist <= 2
+            ? 0.82 - 0.27 * (dist - 1)
+            : Math.max(0, 0.55 * (REACH - dist));
       return {
         ...entry,
-        transform: `translateX(${pos * slide}px)`,
+        transform:
+          `translateX(${pos * step}px) translateZ(${-depth}px) ` +
+          `rotateY(${facing * ANGLE}deg)`,
         opacity,
-        zIndex: Math.round(10 - dist)
+        // Spread out, so two covers crossing mid-drag cannot trade places on
+        // a rounding difference.
+        zIndex: Math.round(100 - dist * 10)
       };
     })
   );
@@ -166,9 +252,8 @@
     startX = e.clientX;
   }
 
-  function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
-    const raw = (e.clientX - startX) / slide;
+  function applyDrag(clientX: number) {
+    const raw = (clientX - startX) / step;
     // Rubber-band at the ends: dragging towards a track that is not there
     // moves a third as far, which says "nothing that way" without stopping
     // dead under the finger.
@@ -176,8 +261,40 @@
     frac = Math.max(-1.25, Math.min(1.25, blocked ? raw / 3 : raw));
   }
 
+  /** The pointer position waiting for the next frame, and the frame it waits
+   *  for. A precision mouse or touchpad reports faster than the display
+   *  refreshes, and each report would otherwise rewrite seven covers'
+   *  transforms for one painted frame. Coalescing to one write per frame
+   *  gives the compositor the same result for a fraction of the work. */
+  let queuedX: number | null = null;
+  let frame = 0;
+
+  function onPointerMove(e: PointerEvent) {
+    if (!dragging) return;
+    queuedX = e.clientX;
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (queuedX !== null) applyDrag(queuedX);
+    });
+  }
+
+  function dropQueuedDrag() {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    queuedX = null;
+  }
+
+  // A drag interrupted by the player closing must not leave a frame queued
+  // against a component that is gone.
+  $effect(() => dropQueuedDrag);
+
   function onPointerUp(e: PointerEvent) {
     if (!dragging) return;
+    // The last report may still be waiting for a frame, and the decision
+    // below is about where the drag ended, not where it was a frame ago.
+    if (queuedX !== null) applyDrag(queuedX);
+    dropQueuedDrag();
     (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     dragging = false;
     animate = true;
@@ -295,6 +412,7 @@
   bind:this={dialog}
   class="player"
   class:shared={hadSharedOrigin}
+  class:bare={coverBg}
   class:closing
   role="dialog"
   aria-modal="true"
@@ -329,7 +447,7 @@
     role="group"
     aria-label="Artwork — drag to change track"
   >
-    {#if playlist.current}
+    {#if playlist.current && showDeck}
       <div class="stage" style:width="{edge}px" style:height="{edge}px">
         {#each covers as cover (cover.item.path)}
           <div
@@ -342,8 +460,13 @@
             style:opacity={cover.opacity}
             style:z-index={cover.zIndex}
           >
+            <!-- Its own row's key, always: a cover must not change picture
+                 because it became the current one. Only a row with no key at
+                 all defers to the library, and then only the current one,
+                 which is the only row the library has been asked about. -->
             <Artwork
-              artworkId={cover.index === playlist.index ? artworkId : cover.item.artworkId}
+              artworkId={cover.item.artworkId ??
+                (cover.index === playlist.index ? artworkId : null)}
               size={edge}
               large
               radius="var(--r-lg)"
@@ -351,7 +474,7 @@
           </div>
         {/each}
       </div>
-    {:else}
+    {:else if showDeck}
       <Artwork {artworkId} size={edge} large radius="var(--r-lg)" />
     {/if}
   </div>
@@ -371,36 +494,54 @@
       onCommit={(r) => player.seekTo(r)}
       disabled={!seekable}
       label="Seek"
+      variant={settings.seekStyle}
+      animated={player.isPlaying}
     />
     <span class="time">{formatTime(player.duration)}</span>
   </div>
 
+  <!-- Shuffle and repeat sit either side of the row rather than together on
+       the left, so play/pause is in the middle of the transport. -->
   <div class="transport">
-    <TransportModes variant="screen" size={19} />
-    <button
-      class="icon"
+    <TransportModes show="shuffle" size={19} />
+    <TransportButton
+      label="Previous track"
       disabled={!playlist.hasPrevious && player.position <= 3}
       onclick={() => playlist.previous()}
-      aria-label="Previous track"
     >
       <Icon name="prev" size={22} />
-    </button>
-    <button
-      class="icon primary"
+    </TransportButton>
+    <TransportButton
+      label={player.isPlaying ? 'Pause' : 'Play'}
+      tone="primary"
+      size="xl"
       disabled={!player.hasTrack}
       onclick={() => player.toggle()}
-      aria-label={player.isPlaying ? 'Pause' : 'Play'}
     >
       <Icon name={player.isPlaying ? 'pause' : 'play'} size={24} />
-    </button>
-    <button
-      class="icon"
+    </TransportButton>
+    <TransportButton
+      label="Next track"
       disabled={!playlist.hasNext}
       onclick={() => playlist.next()}
-      aria-label="Next track"
     >
       <Icon name="next" size={22} />
-    </button>
+    </TransportButton>
+    <TransportModes show="repeat" size={19} />
+  </div>
+
+  <!-- Volume lives here as well as on the now-playing bar, because the bar is
+       hidden while this screen is up (see App.svelte): without it the only way
+       to change the level would be to close the player. -->
+  <div class="volume">
+    <TransportButton
+      label={player.muted ? 'Unmute' : 'Mute'}
+      size="sm"
+      onclick={() => player.toggleMute()}
+    >
+      <Icon name={player.muted || player.volume === 0 ? 'volumeMute' : 'volume'} size={18} />
+    </TransportButton>
+    <VolumeKnob value={player.volume} onInput={(v) => player.setVolume(v)} size={54} />
   </div>
 
   <div class="badges">
@@ -444,6 +585,13 @@
     transition:
       opacity var(--t-med) var(--ease-out),
       translate var(--t-med) var(--ease-out);
+  }
+
+  /* Nothing of its own to paint: the cover behind the whole window is showing
+     through this view, and the shell has already hidden what was underneath
+     (see `.shell.art-window` in App.svelte). */
+  .player.bare {
+    background: transparent;
   }
 
   /* The entrance `lift`, played in reverse: fade out while dropping
@@ -560,31 +708,68 @@
     width: 100%;
     display: grid;
     place-items: center;
+    /* The depth the covers lean back into. Deep enough that the stack reads
+       as a stack rather than a fisheye: against 1200px, a cover 190px back is
+       86% the size of the one in front of it, and the one behind that 76%. */
+    perspective: 1200px;
     /* The drag owns the pointer; without this a touch scrolls the screen
        instead of moving the cover. */
     touch-action: none;
   }
 
+  /* The covers are grandchildren of the element carrying the perspective, so
+     without this they would be flattened onto the stage and `translateZ`
+     would do nothing at all. */
   .stage {
     position: relative;
     flex: none;
+    transform-style: preserve-3d;
   }
 
   .cover {
     position: absolute;
     inset: 0;
     border-radius: var(--r-lg);
+    /* A turned cover has nothing worth seeing from behind, and leaving the
+       back face drawable flickers along the edge as it crosses the stack. */
+    backface-visibility: hidden;
+    box-shadow: var(--shadow-2);
     will-change: transform, opacity;
   }
 
+  /* The front of the deck carries more weight under it, and the weight has to
+     arrive with the cover rather than with the class. `.current` lands the
+     instant the index changes, half-way through the covers' move, so a
+     `box-shadow` swapped there popped on every track change; on its own
+     element it crosses over by opacity instead, and an outer shadow paints
+     only outside the border box, so this never touches the art. */
+  .cover::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: var(--shadow-3);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--t-med) var(--ease-out);
+  }
+
+  /* Still `--t-med`, and deliberately: the deck is smoother than the
+     filmstrip was at the same duration because a cover now travels about
+     190px on screen instead of a cover's width plus a gap, so the same time
+     buys half the velocity. Lengthening it would also delay the music — the
+     index, and with it the track, commits on this transition ending (see
+     `commitDrag`), so a 380ms settle is 380ms between the swipe and the
+     sound. Both properties share the duration so they finish together: the
+     commit turns transitions off, and a half-finished opacity would jump. */
   .cover.animate {
     transition:
       transform var(--t-med) var(--ease-out),
       opacity var(--t-med) var(--ease-out);
   }
 
-  .cover.current {
-    box-shadow: var(--shadow-3);
+  .cover.current::after {
+    opacity: 1;
   }
 
   /* --- text and controls --- */
@@ -626,11 +811,21 @@
     text-align: right;
   }
 
+  /* Keys come from `player/TransportButton.svelte`. */
   .transport {
     flex: none;
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+
+  /* Sized by the knob rather than by the column: a gauge has a width of its
+     own, unlike the slider it replaced. */
+  .volume {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 12px;
   }
 
   .icon {
@@ -660,18 +855,6 @@
   .icon:disabled {
     opacity: 0.35;
     cursor: default;
-  }
-
-  .primary {
-    width: calc(var(--ctl-size-primary) + 10px);
-    height: calc(var(--ctl-size-primary) + 10px);
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-
-  .primary:hover:not(:disabled) {
-    background: var(--accent);
-    color: var(--on-accent);
   }
 
   /* --- badges --- */

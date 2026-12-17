@@ -55,6 +55,7 @@
       THEME_NAMES[settings.theme] ?? settings.theme
     ];
     if (settings.accent !== null) parts.push('custom accent');
+    if (settings.iconColors) parts.push('coloured icons');
     if (settings.density === 'compact') parts.push('compact');
     if (settings.transparency !== 'off') parts.push('transparent');
     return parts.join(' · ');
@@ -106,19 +107,19 @@
         <nav class="categories" aria-label="Settings categories">
           <SettingsNavRow
             title="Look and Feel"
-            icon="settings"
+            icon="palette"
             summary={lookSummary}
             onOpen={() => ui.openSettingsPage('look')}
           />
           <SettingsNavRow
             title="Audio"
-            icon="waveform"
+            icon="speaker"
             summary={audioSummary}
             onOpen={() => ui.openSettingsPage('audio')}
           />
           <SettingsNavRow
             title="Library"
-            icon="folder"
+            icon="library"
             summary={librarySummary}
             onOpen={() => ui.openSettingsPage('library')}
           />

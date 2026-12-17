@@ -4,3 +4,6 @@
 //! — never about audio. The audio path's OS work lives in `audio::output`.
 
 pub mod effects;
+pub mod picker;
+pub mod tray;
+pub mod window;

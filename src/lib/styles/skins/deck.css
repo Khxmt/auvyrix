@@ -41,6 +41,8 @@
   --ctl-size-primary: 54px;
   --ctl-radius: var(--r-full);
   --press-scale: 0.86;
+  /* Deeper travel to match the bigger keys: deck is the tactile skin. */
+  --ctl-depth: 3px;
 
   /* Every icon button carries a visible surface, not just a hover state. */
   --skin-ctl-bg: color-mix(in oklab, var(--text) 7%, transparent);

@@ -9,21 +9,29 @@
    *
    *  Each button opens a menu rather than cycling: "category" and "this song"
    *  are different enough that a user should not have to press a button twice
-   *  to discover which one they are in. */
+   *  to discover which one they are in.
+   *
+   *  `show` exists because the two modes do not sit together on the transport:
+   *  shuffle goes left of Previous and repeat right of Next, so play/pause
+   *  ends up in the middle of the row rather than off to one side. They stay
+   *  one component anyway — what matters is that the choices and the state
+   *  behind them cannot drift, not that the two buttons are adjacent. */
 
   import Icon from './icons/Icon.svelte';
+  import TransportButton from './player/TransportButton.svelte';
   import Menu, { type MenuItem } from './Menu.svelte';
   import { playlist } from './stores/playlist.svelte';
   import type { RepeatMode } from './stores/player.svelte';
 
   interface Props {
-    /** Which button shape to wear. `bar` matches the now-playing bar's
-     *  `.tbtn`, `screen` the player's larger `.icon`. */
-    variant?: 'bar' | 'screen';
+    /** Which of the two to render. Both surfaces mount this twice, once
+     *  either side of the transport, so each side asks for one. */
+    show?: 'both' | 'shuffle' | 'repeat';
+    /** Glyph size; the key around it is sized by `TransportButton`. */
     size?: number;
   }
 
-  let { variant = 'bar', size = 17 }: Props = $props();
+  let { show = 'both', size = 17 }: Props = $props();
 
   /** Shuffle is two scopes plus off, so it is a mode here even though the
    *  store holds a boolean plus an action: picking `category` replaces the
@@ -75,31 +83,31 @@
   }
 </script>
 
-<button
-  bind:this={repeatButton}
-  class="mode {variant}"
-  class:active={playlist.repeat !== 'off'}
-  aria-haspopup="menu"
-  aria-expanded={open === 'repeat'}
-  aria-label={repeatLabel}
-  title={repeatLabel}
-  onclick={() => (open = open === 'repeat' ? null : 'repeat')}
->
-  <Icon name={playlist.repeat === 'one' ? 'repeatOne' : 'repeat'} {size} />
-</button>
+{#if show !== 'repeat'}
+  <TransportButton
+    bind:element={shuffleButton}
+    label={playlist.shuffle ? 'Shuffle: on' : 'Shuffle: off'}
+    active={playlist.shuffle}
+    popup
+    expanded={open === 'shuffle'}
+    onclick={() => (open = open === 'shuffle' ? null : 'shuffle')}
+  >
+    <Icon name="shuffle" {size} />
+  </TransportButton>
+{/if}
 
-<button
-  bind:this={shuffleButton}
-  class="mode {variant}"
-  class:active={playlist.shuffle}
-  aria-haspopup="menu"
-  aria-expanded={open === 'shuffle'}
-  aria-label={playlist.shuffle ? 'Shuffle: on' : 'Shuffle: off'}
-  title={playlist.shuffle ? 'Shuffle: on' : 'Shuffle: off'}
-  onclick={() => (open = open === 'shuffle' ? null : 'shuffle')}
->
-  <Icon name="shuffle" {size} />
-</button>
+{#if show !== 'shuffle'}
+  <TransportButton
+    bind:element={repeatButton}
+    label={repeatLabel}
+    active={playlist.repeat !== 'off'}
+    popup
+    expanded={open === 'repeat'}
+    onclick={() => (open = open === 'repeat' ? null : 'repeat')}
+  >
+    <Icon name={playlist.repeat === 'one' ? 'repeatOne' : 'repeat'} {size} />
+  </TransportButton>
+{/if}
 
 {#if open === 'repeat'}
   <Menu
@@ -120,53 +128,3 @@
     label="Shuffle mode"
   />
 {/if}
-
-<style>
-  .mode {
-    display: grid;
-    place-items: center;
-    border-radius: var(--ctl-radius);
-    background: transparent;
-    color: var(--text-faint);
-    cursor: pointer;
-    transition:
-      background var(--t-fast) var(--ease-out),
-      color var(--t-fast) var(--ease-out);
-  }
-
-  /* Matching the two transports' own button sizes, so these sit in the row
-     rather than beside it. */
-  .mode.bar {
-    width: var(--ctl-size);
-    height: var(--ctl-size);
-  }
-
-  .mode.screen {
-    width: 42px;
-    height: 42px;
-  }
-
-  .mode:hover {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-
-  /* An engaged mode is the one thing on the transport that is not momentary,
-     so it is the one thing that stays coloured. */
-  .mode.active {
-    color: var(--accent);
-  }
-
-  /* Above the menu's dismiss scrim (80) while the menu is open.
-     The scrim covers the whole window, this button included, so without this
-     a click on an open button would land on the scrim, close the menu, and
-     then re-open it as the click resolved onto the button underneath — the
-     button would look like it did nothing. Raised, the click reaches the
-     button directly and the toggle closes, which is what it looks like it
-     should do. It does not overlap the panel (81), which sits clear of it. */
-  .mode[aria-expanded='true'] {
-    position: relative;
-    z-index: 82;
-    background: var(--bg-hover);
-  }
-</style>

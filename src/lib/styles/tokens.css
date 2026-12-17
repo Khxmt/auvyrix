@@ -48,6 +48,17 @@
   --surface-gradient: none;
   --on-accent: #04100e;
 
+  /* --- the primary transport key --- [theme]
+     The play/pause face is deliberately dark in both themes, with a light
+     glyph: it is the one control that is always in the same place, so it is
+     the one control that should always have the same weight. A colour, so it
+     is declared per theme here rather than composed in a skin.
+     `--ctl-primary-face` is derived from the face colour, which is why one
+     declaration serves both themes. */
+  --ctl-primary-bg: #11151d;
+  --ctl-primary-bg-hover: #1b2130;
+  --ctl-primary-fg: #f2f5fa;
+
   /* --- text --- [theme] */
   --text: #f2f5fa;
   --text-muted: #8a93a6;
@@ -56,6 +67,15 @@
   /* --- lines --- [theme] */
   --border: rgb(255 255 255 / 0.07);
   --border-strong: rgb(255 255 255 / 0.14);
+
+  /* --- icon tints --- [theme]
+     Lightness and chroma for the per-icon colours the "Icon colours" setting
+     turns on (`src/lib/icons/colors.ts`). Only the hue varies per icon, and it
+     comes from the icon's name; these two keep every hue it can land on
+     readable against `--bg-window` and `--bg-surface`. Dark needs the lighter,
+     slightly quieter pair — a saturated mid-tone disappears into the rail. */
+  --icon-tint-l: 79%;
+  --icon-tint-c: 0.125;
 
   /* --- status --- [theme] */
   --danger: #f87171;
@@ -106,6 +126,45 @@
   --ctl-radius: var(--r-full);
   --press-scale: 0.92;
 
+  /* Transport keys stand above their surface and sink into it when pressed.
+     `--ctl-depth` is both the travel and the height of the key's edge; face,
+     rim and lift are composed from theme tokens so one set of numbers is
+     right in dark and light. None of them is ever animated: the press is a
+     translate plus a scale, and the lift fades by opacity on a pseudo-element.
+     See src/lib/player/TransportButton.svelte. */
+  --ctl-depth: 2px;
+  --ctl-face: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--text) 13%, transparent),
+    color-mix(in oklab, var(--text) 6%, transparent)
+  );
+  /* The top rim is literal white in both themes on purpose: a raised key is
+     lit from above whatever colour the surface under it is, and composing this
+     from `--text` put a dark line along the top edge in light mode, which
+     reads as a dent. The underside is composed, because that *is* a shadow
+     cast on the surface. */
+  --ctl-rim:
+    inset 0 1px 0 rgb(255 255 255 / 0.12),
+    inset 0 -1px 0 rgb(var(--shadow-color) / calc(0.4 * var(--shadow-strength)));
+  --ctl-lift:
+    0 var(--ctl-depth) 0 rgb(var(--shadow-color) / calc(0.5 * var(--shadow-strength))),
+    0 calc(var(--ctl-depth) + 2px) 7px
+      rgb(var(--shadow-color) / calc(0.4 * var(--shadow-strength)));
+
+  /* The primary key's own face. Its shade and highlight are literal rather
+     than composed from `--shadow-color`: this face is dark in both themes, so
+     a near-black underside and a white rim are correct in both — the theme
+     composition exists for shadows cast on a surface whose lightness changes,
+     and this one's does not. */
+  --ctl-primary-face: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--ctl-primary-bg) 84%, #ffffff),
+    var(--ctl-primary-bg)
+  );
+  --ctl-primary-rim:
+    inset 0 1px 0 rgb(255 255 255 / 0.16),
+    inset 0 -1px 0 rgb(0 0 0 / 0.5);
+
   /* Control surfaces, composed from theme tokens so a skin never needs a second
      rule for light mode. */
   --skin-ctl-bg: transparent;
@@ -151,9 +210,20 @@
   --accent-glow: color-mix(in oklab, var(--accent) 30%, transparent);
   --on-accent: #ffffff;
 
+  /* Still a dark key with a light glyph: the play/pause button keeps its
+     weight when the rest of the interface goes light. */
+  --ctl-primary-bg: #1b2230;
+  --ctl-primary-bg-hover: #273145;
+  --ctl-primary-fg: #ffffff;
+
   --text: #0f1420;
   --text-muted: #5b6475;
   --text-faint: #8d95a5;
+
+  /* Darker and a touch stronger: the same hue that reads on the dark rail is
+     a pastel on white. */
+  --icon-tint-l: 56%;
+  --icon-tint-c: 0.145;
 
   --border: rgb(10 12 17 / 0.1);
   --border-strong: rgb(10 12 17 / 0.18);

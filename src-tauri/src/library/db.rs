@@ -33,7 +33,8 @@
 
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde::Serialize;
 
 /// Schema migrations, applied in order. Index into this array **is** the
@@ -186,6 +187,21 @@ const TRACK_COLUMNS: &str = "tracks.id, tracks.path, tracks.title, tracks.artist
      tracks.track_total, tracks.disc_no, tracks.disc_total, tracks.duration, \
      tracks.sample_rate, tracks.bit_depth, tracks.channels, tracks.codec, \
      tracks.artwork_id";
+
+/// Disc and track number, with the files that declared neither at the end.
+///
+/// `NULL` sorts before every number in SQLite, so a plain `ORDER BY disc_no,
+/// track_no` puts the untagged files at the *top* of a record — above track 1,
+/// which reads as a scrambled album rather than as missing tags. The `IS NULL`
+/// terms are what move them to the end, where "unnumbered" belongs.
+///
+/// The cost is that `tracks_album_group` and `tracks_folder_group` no longer
+/// serve the whole `ORDER BY`, so SQLite sorts the result in a temp B-tree.
+/// Every query that uses this filters to one album, artist, genre or directory
+/// first and is bounded by the command layer's row cap, so the sort is over a
+/// few dozen rows rather than over the table.
+const DISC_TRACK_ORDER: &str =
+    "tracks.disc_no IS NULL, tracks.disc_no, tracks.track_no IS NULL, tracks.track_no";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -584,7 +600,7 @@ pub fn album_tracks(
         "SELECT {TRACK_COLUMNS} FROM tracks
          WHERE album = ?1 COLLATE NOCASE
            AND {ALBUM_ARTIST} = ?2 COLLATE NOCASE
-         ORDER BY disc_no, track_no, title
+         ORDER BY {DISC_TRACK_ORDER}, tracks.title COLLATE NOCASE, tracks.id
          LIMIT ?3"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -639,12 +655,101 @@ impl TrackSort {
             Self::Duration => format!("tracks.duration{d}, tracks.id"),
             Self::Artist => format!(
                 "{ALBUM_ARTIST} COLLATE NOCASE{d}, tracks.album COLLATE NOCASE, \
-                 tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE, tracks.id"
+                 {DISC_TRACK_ORDER}, tracks.title COLLATE NOCASE, tracks.id"
             ),
             Self::Album => format!(
                 "tracks.album COLLATE NOCASE{d}, {ALBUM_ARTIST} COLLATE NOCASE, \
-                 tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE, tracks.id"
+                 {DISC_TRACK_ORDER}, tracks.title COLLATE NOCASE, tracks.id"
             ),
+        }
+    }
+}
+
+/// How the Songs list is narrowed before it is sorted.
+///
+/// The browse screens are the shape of the library, so narrowing one is a
+/// query, not a pass over rows the webview already holds: the Songs list can be
+/// the whole library, and filtering it in TypeScript would mean paging 50k rows
+/// across the bridge to show 300 of them.
+#[derive(Debug, Clone, Default)]
+pub struct TrackFilter {
+    /// Genre, matched `COLLATE NOCASE` against the whole tag — the same value
+    /// the genre browse groups by, so a filter and a drill-down agree on what
+    /// one genre holds. `None`, and the empty string, mean every genre.
+    pub genre: Option<String>,
+    /// Which audio formats to keep.
+    pub quality: TrackQuality,
+}
+
+impl TrackFilter {
+    /// The `WHERE` terms and their bound values, in parameter order.
+    ///
+    /// Terms are built here rather than interpolated at the call site so that
+    /// the only thing a caller can put into the SQL is a choice between clauses
+    /// written in this file; the genre itself is always bound.
+    fn clauses(&self) -> (Vec<String>, Vec<Value>) {
+        let mut terms: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+
+        if let Some(genre) = self.genre.as_deref().filter(|g| !g.is_empty()) {
+            args.push(Value::Text(genre.to_string()));
+            terms.push(format!("tracks.genre = ?{} COLLATE NOCASE", args.len()));
+        }
+        if let Some(predicate) = self.quality.predicate() {
+            terms.push(format!("({predicate})"));
+        }
+
+        (terms, args)
+    }
+}
+
+/// Audio-format bands the Songs list can be narrowed to.
+///
+/// Decided from what the library already records rather than from the codec
+/// name: `bit_depth` is 0 for every lossy codec and the significant bit count
+/// for every lossless one, which is the one field that answers this without a
+/// list of format names to keep up to date.
+///
+/// A row written before the tag reader recorded a depth reads as lossy. That is
+/// the same staleness the `tag_rev` bump in the v4 migration exists to clear,
+/// and the first scan after an upgrade fixes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackQuality {
+    /// Every format.
+    #[default]
+    Any,
+    /// Anything that decodes to its original samples.
+    Lossless,
+    /// Lossless *and* beyond CD: more than 16 bits, or faster than 48 kHz.
+    HiRes,
+    /// Lossy only.
+    Lossy,
+}
+
+impl TrackQuality {
+    /// Parse the wire form. `None` for anything else, so an unknown band is an
+    /// error rather than a silent fall back to `Any` — which would show the
+    /// whole library under a heading that says it is filtered.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "any" => Some(Self::Any),
+            "lossless" => Some(Self::Lossless),
+            "hires" => Some(Self::HiRes),
+            "lossy" => Some(Self::Lossy),
+            _ => None,
+        }
+    }
+
+    /// The `WHERE` term for this band, or `None` when it keeps everything.
+    fn predicate(self) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::Lossless => Some("tracks.bit_depth > 0"),
+            // Lossless first: a 48 kHz MP3 is not hi-res, and its depth is 0.
+            Self::HiRes => Some(
+                "tracks.bit_depth > 16 OR (tracks.bit_depth > 0 AND tracks.sample_rate > 48000)",
+            ),
+            Self::Lossy => Some("tracks.bit_depth = 0"),
         }
     }
 }
@@ -654,17 +759,37 @@ impl TrackSort {
 /// The Songs screen's query. Unlike the album, artist and genre lists this one
 /// genuinely pages: it is not an aggregate, so an offset can be resumed, and a
 /// 50k-track library would be 10 MB of JSON in one answer.
+///
+/// `filter` narrows before the sort. With a genre set, `tracks_genre_group`
+/// serves the filter and the result is sorted in a temp B-tree — the sort
+/// indexes from v4 cover the unfiltered list, which is the common case, and
+/// a filtered list is a fraction of the rows.
 pub fn tracks(
     conn: &Connection,
     sort: TrackSort,
     desc: bool,
+    filter: &TrackFilter,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Track>, DbError> {
     let order = sort.order_by(desc);
-    let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks ORDER BY {order} LIMIT ?1 OFFSET ?2");
+    let (terms, mut args) = filter.clauses();
+    let where_sql =
+        if terms.is_empty() { String::new() } else { format!(" WHERE {}", terms.join(" AND ")) };
+
+    // The page's own two parameters follow whatever the filter bound, so their
+    // indices depend on it; they are appended rather than numbered by hand.
+    args.push(Value::Integer(limit));
+    let limit_ix = args.len();
+    args.push(Value::Integer(offset));
+    let offset_ix = args.len();
+
+    let sql = format!(
+        "SELECT {TRACK_COLUMNS} FROM tracks{where_sql} \
+         ORDER BY {order} LIMIT ?{limit_ix} OFFSET ?{offset_ix}"
+    );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![limit, offset], track_from_row)?;
+    let rows = stmt.query_map(params_from_iter(args), track_from_row)?;
     Ok(rows.filter_map(Result::ok).collect())
 }
 
@@ -788,7 +913,7 @@ pub fn artist_tracks(conn: &Connection, artist: &str, limit: i64) -> Result<Vec<
         "SELECT {TRACK_COLUMNS} FROM tracks
          WHERE {ALBUM_ARTIST} = ?1 COLLATE NOCASE
          ORDER BY tracks.year IS NULL, tracks.year, tracks.album COLLATE NOCASE,
-                  tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE
+                  {DISC_TRACK_ORDER}, tracks.title COLLATE NOCASE, tracks.id
          LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -802,8 +927,8 @@ pub fn genre_tracks(conn: &Connection, genre: &str, limit: i64) -> Result<Vec<Tr
     let sql = format!(
         "SELECT {TRACK_COLUMNS} FROM tracks
          WHERE tracks.genre = ?1 COLLATE NOCASE
-         ORDER BY {ALBUM_ARTIST} COLLATE NOCASE,
-                  tracks.album COLLATE NOCASE, tracks.disc_no, tracks.track_no
+         ORDER BY {ALBUM_ARTIST} COLLATE NOCASE, tracks.album COLLATE NOCASE,
+                  {DISC_TRACK_ORDER}, tracks.title COLLATE NOCASE, tracks.id
          LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -846,7 +971,7 @@ pub fn folder_tracks(conn: &Connection, folder: &str, limit: i64) -> Result<Vec<
     let sql = format!(
         "SELECT {TRACK_COLUMNS} FROM tracks
          WHERE tracks.folder = ?1 COLLATE NOCASE
-         ORDER BY tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE
+         ORDER BY {DISC_TRACK_ORDER}, tracks.title COLLATE NOCASE, tracks.id
          LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -870,35 +995,54 @@ pub fn folder_is_indexed(conn: &Connection, folder: &str) -> Result<bool, DbErro
     Ok(found.is_some())
 }
 
+/// Distinct albums inside a group, counted the way the album grid counts them.
+///
+/// One tile per (album, album-artist) pair, so a genre holding "Greatest Hits"
+/// by two different artists reports two albums rather than one. SQLite has no
+/// multi-column `COUNT(DISTINCT)`, so the pair is joined with a separator that
+/// cannot occur in a tag, and `lower` stands in for `COLLATE NOCASE` — both are
+/// ASCII-only, so they agree on exactly which names are the same name.
+///
+/// Tracks with no album tag count as no album rather than as one: the grid's
+/// "no album" tile is a place to put them, not a release they are from.
+const ALBUM_PAIRS: &str = "COUNT(DISTINCT CASE WHEN tracks.album <> '' THEN
+                    lower(tracks.album) || CHAR(31)
+                    || lower(COALESCE(NULLIF(tracks.album_artist, ''), tracks.artist)) END)";
+
 /// Artists, by album artist where one is tagged. Compilations therefore list
 /// under their album artist rather than once per featured performer.
+///
+/// The grouping expression is written out through [`ALBUM_ARTIST`] rather than
+/// referred to by the `name` alias. Two reasons, and the module header has the
+/// measurement for the first: an index matches the expression as written, and
+/// `tracks` having no column called `name` is the only thing that made the
+/// alias resolve at all — a `name` column added later would silently retarget
+/// the `WHERE`.
 pub fn artists(conn: &Connection, limit: i64, offset: i64) -> Result<Vec<NamedGroup>, DbError> {
-    group_query(
-        conn,
-        "SELECT COALESCE(NULLIF(album_artist, ''), artist) AS name,
-                COUNT(*), COUNT(DISTINCT NULLIF(album, '') COLLATE NOCASE)
+    let sql = format!(
+        "SELECT {ALBUM_ARTIST} AS name, COUNT(*), {ALBUM_PAIRS}
          FROM tracks
-         WHERE name <> ''
-         GROUP BY name COLLATE NOCASE
-         ORDER BY name COLLATE NOCASE
-         LIMIT ?1 OFFSET ?2",
-        limit,
-        offset,
-    )
+         WHERE {ALBUM_ARTIST} <> ''
+         GROUP BY {ALBUM_ARTIST} COLLATE NOCASE
+         ORDER BY {ALBUM_ARTIST} COLLATE NOCASE
+         LIMIT ?1 OFFSET ?2"
+    );
+    group_query(conn, &sql, limit, offset)
 }
 
+/// Genres, as tagged. A file carrying several genres in one tag is one genre
+/// here, because that is what the tag says and splitting it would invent rows
+/// the drill-down could not then fill.
 pub fn genres(conn: &Connection, limit: i64, offset: i64) -> Result<Vec<NamedGroup>, DbError> {
-    group_query(
-        conn,
-        "SELECT genre AS name, COUNT(*), COUNT(DISTINCT NULLIF(album, '') COLLATE NOCASE)
+    let sql = format!(
+        "SELECT tracks.genre AS name, COUNT(*), {ALBUM_PAIRS}
          FROM tracks
-         WHERE genre <> ''
-         GROUP BY genre COLLATE NOCASE
-         ORDER BY genre COLLATE NOCASE
-         LIMIT ?1 OFFSET ?2",
-        limit,
-        offset,
-    )
+         WHERE tracks.genre <> ''
+         GROUP BY tracks.genre COLLATE NOCASE
+         ORDER BY tracks.genre COLLATE NOCASE
+         LIMIT ?1 OFFSET ?2"
+    );
+    group_query(conn, &sql, limit, offset)
 }
 
 fn group_query(
@@ -1449,15 +1593,21 @@ mod tests {
     }
 
     /// The v2 lesson, re-checked for v3: a `COLLATE NOCASE` filter needs an
-    /// index written in that collation, or SQLite sorts every row through a
-    /// temp B-tree — which is what cost the album grid 178 ms at 50k tracks.
+    /// index written in that collation, or SQLite reads every row in the table
+    /// to find one directory's — which is what cost the album grid 178 ms at
+    /// 50k tracks.
+    ///
+    /// The query sorts untagged files last ([`DISC_TRACK_ORDER`]), which no
+    /// index can serve, so the result is sorted in a temp B-tree on purpose.
+    /// What still has to hold is that the *filter* is an index lookup: the
+    /// sort is over one directory's files, the scan would be over the library.
     #[test]
-    fn folder_tracks_is_served_by_an_index_rather_than_a_temp_b_tree() {
+    fn folder_tracks_finds_its_directory_through_an_index_not_a_table_scan() {
         let conn = discography();
         let sql = format!(
             "SELECT {TRACK_COLUMNS} FROM tracks
              WHERE tracks.folder = ?1 COLLATE NOCASE
-             ORDER BY tracks.disc_no, tracks.track_no, tracks.title COLLATE NOCASE
+             ORDER BY {DISC_TRACK_ORDER}, tracks.title COLLATE NOCASE, tracks.id
              LIMIT ?2"
         );
 
@@ -1472,11 +1622,140 @@ mod tests {
 
         assert!(
             plan.contains("tracks_folder_group"),
-            "the v3 index should serve this query, plan was:\n{plan}"
+            "the v3 index should serve the filter, plan was:\n{plan}"
         );
         assert!(
-            !plan.contains("TEMP B-TREE"),
-            "one index should serve the filter and the order together, plan was:\n{plan}"
+            !plan.contains("SCAN tracks"),
+            "one directory must not read the whole table, plan was:\n{plan}"
+        );
+    }
+
+    /// A release where some files declared a track number and some did not.
+    /// `NULL` sorts before every number in SQLite, so the untagged ones used to
+    /// land above track 1 and the record read as scrambled.
+    #[test]
+    fn untagged_tracks_sort_after_numbered_ones_rather_than_above_them() {
+        let mut conn = open_in_memory().expect("opening the database");
+        let untagged = record(r"C:\M\a\0.flac", "Hidden", "Unit", "Power");
+        let mut first = record(r"C:\M\a\1.flac", "Opener", "Unit", "Power");
+        first.track_no = Some(1);
+        let mut second = record(r"C:\M\a\2.flac", "Closer", "Unit", "Power");
+        second.track_no = Some(2);
+        upsert_batch(&mut conn, &[untagged, second, first]).expect("seeding");
+
+        let order =
+            |rows: Vec<Track>| -> Vec<String> { rows.into_iter().map(|t| t.title).collect() };
+
+        assert_eq!(
+            order(album_tracks(&conn, "Power", "Unit", 2_000).expect("album tracks")),
+            ["Opener", "Closer", "Hidden"]
+        );
+        assert_eq!(
+            order(artist_tracks(&conn, "Unit", 50).expect("artist tracks")),
+            ["Opener", "Closer", "Hidden"]
+        );
+        assert_eq!(
+            order(folder_tracks(&conn, r"C:\M\a", 50).expect("folder tracks")),
+            ["Opener", "Closer", "Hidden"]
+        );
+
+        let by_album =
+            tracks(&conn, TrackSort::Album, false, &TrackFilter::default(), 50, 0).expect("songs");
+        assert_eq!(order(by_album), ["Opener", "Closer", "Hidden"]);
+    }
+
+    /// A genre a track carries, a genre it does not, and a genre nothing
+    /// carries. The filter must agree with the genre browse about which tracks
+    /// belong to a name, including its capitalisation.
+    #[test]
+    fn the_songs_genre_filter_matches_the_genre_browse() {
+        let conn = discography();
+        let count = |genre: &str| -> usize {
+            let filter = TrackFilter { genre: Some(genre.into()), ..TrackFilter::default() };
+            tracks(&conn, TrackSort::Title, false, &filter, 2_000, 0).expect("songs").len()
+        };
+
+        assert_eq!(count("Post-Punk"), 4);
+        assert_eq!(count("POST-PUNK"), 4, "the same collation the browse groups in");
+        assert_eq!(count("Pop"), 1);
+        assert_eq!(count("Jazz"), 0, "a genre nothing carries is empty, not an error");
+
+        // An empty genre is "every genre", not "tracks with no genre tag".
+        let blank = TrackFilter { genre: Some(String::new()), ..TrackFilter::default() };
+        assert_eq!(
+            tracks(&conn, TrackSort::Title, false, &blank, 2_000, 0).expect("songs").len(),
+            5
+        );
+    }
+
+    #[test]
+    fn the_songs_quality_filter_separates_lossless_hi_res_and_lossy() {
+        let mut conn = open_in_memory().expect("opening the database");
+
+        // 16/44.1 FLAC, 24/96 FLAC, 16/96 FLAC, and an MP3 — which reports no
+        // depth at all, the way every lossy codec does.
+        let cd = record(r"C:\M\a\1.flac", "CD", "Unit", "Power");
+        let mut hi_bits = record(r"C:\M\a\2.flac", "Deep", "Unit", "Power");
+        hi_bits.bit_depth = 24;
+        hi_bits.sample_rate = 96_000;
+        let mut hi_rate = record(r"C:\M\a\3.flac", "Fast", "Unit", "Power");
+        hi_rate.sample_rate = 96_000;
+        let mut lossy = record(r"C:\M\a\4.mp3", "Squashed", "Unit", "Power");
+        lossy.bit_depth = 0;
+        lossy.codec = "mp3".into();
+        lossy.sample_rate = 48_000;
+        upsert_batch(&mut conn, &[cd, hi_bits, hi_rate, lossy]).expect("seeding");
+
+        let titles = |quality: TrackQuality| -> Vec<String> {
+            let filter = TrackFilter { quality, ..TrackFilter::default() };
+            tracks(&conn, TrackSort::Title, false, &filter, 2_000, 0)
+                .expect("songs")
+                .into_iter()
+                .map(|t| t.title)
+                .collect()
+        };
+
+        assert_eq!(titles(TrackQuality::Any).len(), 4);
+        assert_eq!(titles(TrackQuality::Lossless), ["CD", "Deep", "Fast"]);
+        assert_eq!(titles(TrackQuality::HiRes), ["Deep", "Fast"], "by depth or by rate");
+        assert_eq!(titles(TrackQuality::Lossy), ["Squashed"], "48 kHz lossy is not hi-res");
+    }
+
+    #[test]
+    fn an_unknown_sort_or_quality_name_is_refused_rather_than_defaulted() {
+        assert_eq!(TrackSort::parse("title"), Some(TrackSort::Title));
+        assert_eq!(TrackSort::parse("Title"), None, "the wire form is exact");
+        assert_eq!(TrackSort::parse("rating"), None);
+
+        assert_eq!(TrackQuality::parse("hires"), Some(TrackQuality::HiRes));
+        assert_eq!(TrackQuality::parse("mp3"), None);
+    }
+
+    /// A genre filter narrows a list that is otherwise the whole table, so the
+    /// filter has to be an index lookup even though the sort cannot be.
+    #[test]
+    fn the_songs_genre_filter_is_an_index_lookup_not_a_table_scan() {
+        let conn = discography();
+        let filter = TrackFilter { genre: Some("Post-Punk".into()), ..TrackFilter::default() };
+        let (terms, _) = filter.clauses();
+        let order = TrackSort::Title.order_by(false);
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks WHERE {} ORDER BY {order} LIMIT 50",
+            terms.join(" AND ")
+        );
+
+        let mut stmt =
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).expect("explaining the plan");
+        let plan: String = stmt
+            .query_map(params!["Post-Punk"], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            plan.contains("tracks_genre_group"),
+            "the v2 genre index should serve the filter, plan was:\n{plan}"
         );
     }
 

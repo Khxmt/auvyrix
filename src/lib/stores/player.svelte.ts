@@ -16,6 +16,18 @@ import type { EngineSnapshot, PlayState, TrackSnapshot } from '../ipc';
 export type { PlayState, TrackSnapshot };
 export type RepeatMode = 'off' | 'all' | 'one';
 
+/** How close the engine has to land to a requested seek for the seek bar to
+ *  start following it again, in seconds. A seek reopens the output device, so
+ *  the first position published afterwards is a fraction of a second past the
+ *  target, never exactly on it. */
+const SEEK_SETTLE_SECONDS = 0.6;
+
+/** How long the bar will hold a requested position before giving up and
+ *  following the engine again. The safety net for a seek the engine refused:
+ *  a failed decoder seek returns early and never moves the position, and
+ *  without this the read-out would sit at a place playback never reached. */
+const SEEK_SETTLE_TIMEOUT_MS = 800;
+
 /** Swallow the one error that means "running in a browser", log anything else. */
 function ignoreOutsideTauri(what: string) {
   return (e: unknown) => {
@@ -28,7 +40,11 @@ class PlayerState {
   track = $state<TrackSnapshot | null>(null);
   /** Playback position in seconds, as the engine reports it. */
   position = $state(0);
-  volume = $state(1);
+  /** Three quarters at startup, which is what the engine starts at too
+   *  (`audio/engine.rs`). Worth knowing: anything below unity scales samples,
+   *  so the engine will not report `bitPerfect` until the level is back at
+   *  100%. */
+  volume = $state(0.75);
   muted = $state(false);
 
   /** True only when the engine confirms the full bit-perfect chain is active:
@@ -52,12 +68,28 @@ class PlayerState {
    *  60Hz do not fight the drag. Null when not scrubbing. */
   scrubbing = $state<number | null>(null);
 
+  /** Position shown after a drag is released, until the engine agrees with it.
+   *
+   *  `player_seek` is handled on the engine thread, which seeks the decoder and
+   *  then tears down and reopens the output device before publishing the new
+   *  position — tens of milliseconds in shared mode. The ~60Hz state event
+   *  keeps reporting the *old* position throughout, so a bar that followed the
+   *  engine would snap back to where the drag started and sit there until the
+   *  device came back. Holding the requested position until the engine reaches
+   *  it is what makes a seek land where it was dropped. */
+  private seekPending = $state<number | null>(null);
+
+  /** When to stop holding `seekPending` regardless. Plain, not `$state`: it is
+   *  only ever read inside `applySnapshot`, which a state event has already
+   *  invalidated. */
+  private seekDeadline = 0;
+
   /** Set while a stop was asked for, so the playlist can tell a user-initiated
    *  stop from a track reaching its end. */
   private stopRequested = false;
 
   readonly duration = $derived(this.track?.duration ?? 0);
-  readonly displayPosition = $derived(this.scrubbing ?? this.position);
+  readonly displayPosition = $derived(this.scrubbing ?? this.seekPending ?? this.position);
   readonly progress = $derived(
     this.duration > 0 ? Math.min(1, this.displayPosition / this.duration) : 0
   );
@@ -83,6 +115,18 @@ class PlayerState {
   applySnapshot(s: EngineSnapshot): { ended: boolean } {
     const wasPlaying = this.state === 'playing' || this.state === 'buffering';
 
+    // Stop holding a requested seek once the engine has acted on it — it
+    // landed near the target, or playback moved on to something else, or it
+    // has had long enough. Before the fields below are overwritten, because
+    // "something else" is judged against the track this event replaces.
+    if (this.seekPending !== null) {
+      const landed = Math.abs(s.position - this.seekPending) < SEEK_SETTLE_SECONDS;
+      const movedOn = s.track?.path !== this.track?.path || s.state === 'stopped';
+      if (landed || movedOn || performance.now() > this.seekDeadline) {
+        this.seekPending = null;
+      }
+    }
+
     this.state = s.state;
     this.track = s.track;
     this.position = s.position;
@@ -101,6 +145,7 @@ class PlayerState {
 
   load(path: string, play = true) {
     this.stopRequested = false;
+    this.seekPending = null;
     ipc.load(path, play).catch(ignoreOutsideTauri('player_load'));
   }
 
@@ -118,6 +163,7 @@ class PlayerState {
 
   stop() {
     this.stopRequested = true;
+    this.seekPending = null;
     ipc.stop().catch(ignoreOutsideTauri('player_stop'));
   }
 
@@ -130,9 +176,12 @@ class PlayerState {
     const seconds = ratio * this.duration;
     this.scrubbing = null;
     if (this.duration <= 0) return;
-    // Show the target immediately; the next event corrects it to where the
-    // engine actually landed.
+    // Show the target and keep showing it until the engine reaches it; see
+    // `seekPending`. The position is set as well so nothing that reads it
+    // directly sees the pre-seek value.
     this.position = seconds;
+    this.seekPending = seconds;
+    this.seekDeadline = performance.now() + SEEK_SETTLE_TIMEOUT_MS;
     ipc.seek(seconds).catch(ignoreOutsideTauri('player_seek'));
   }
 
@@ -153,11 +202,11 @@ class PlayerState {
   }
 
   /** Mute keeps the previous level so unmuting restores it. */
-  private premuteVolume = 1;
+  private premuteVolume = 0.75;
 
   toggleMute() {
     if (this.muted || this.volume === 0) {
-      this.setVolume(this.premuteVolume > 0 ? this.premuteVolume : 0.8);
+      this.setVolume(this.premuteVolume > 0 ? this.premuteVolume : 0.75);
       this.muted = false;
     } else {
       this.premuteVolume = this.volume;
