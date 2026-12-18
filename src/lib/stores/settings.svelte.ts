@@ -26,6 +26,8 @@ import type {
   MotionId,
   SeekStyleId,
   SkinId,
+  SkippedFolder,
+  StreamingSettings,
   ThemeId,
   TransparencyId,
   UiSettings,
@@ -275,6 +277,13 @@ class SettingsState {
   /** Text size in the lyrics viewer. */
   lyricsFontSize = $state<LyricsFontSizeId>('medium');
 
+  /** Streaming pages shown in the sidebar. All off: streaming is phase 7
+   *  and unbuilt, so its pages are placeholders and stay out of the rail
+   *  until the user shows one — which shows the placeholder, nothing more. */
+  streamingShowRadio = $state(false);
+  streamingShowPodcasts = $state(false);
+  streamingShowServers = $state(false);
+
   /** Whether an icon was actually put in the notification area at startup.
    *
    *  False outside Tauri and false when the tray failed to build, in which case
@@ -418,6 +427,12 @@ class SettingsState {
       this.lyricsAutoSearch = stored.lyrics?.auto_search ?? true;
       this.lyricsEmbedFetched = stored.lyrics?.embed_fetched ?? true;
       this.lyricsFontSize = stored.lyrics?.font_size ?? 'medium';
+      // Guarded the same way: a file written before the `streaming` section
+      // existed loads with every streaming page hidden, which is also the
+      // shipped default while streaming is unbuilt.
+      this.streamingShowRadio = stored.streaming?.show_radio ?? false;
+      this.streamingShowPodcasts = stored.streaming?.show_podcasts ?? false;
+      this.streamingShowServers = stored.streaming?.show_servers ?? false;
       // The window effect is applied at startup, from the file, before this
       // runs. Asking what it achieved is a separate read because the answer is
       // the compositor's, not the settings file's. The tray is the same kind of
@@ -571,6 +586,15 @@ class SettingsState {
    *  show, so this one does not swallow them. */
   async addFolder(path: string): Promise<void> {
     this.folders = await ipc.addMusicFolder(path);
+  }
+
+  /** Add several music folders in one gesture. The backend persists them
+   *  together and starts one scan; folders already covered come back in
+   *  `skipped` for the caller to show, rather than failing the batch. */
+  async addFolders(paths: string[]): Promise<{ added: string[]; skipped: SkippedFolder[] }> {
+    const outcome = await ipc.addMusicFolders(paths);
+    this.folders = outcome.folders;
+    return { added: outcome.added, skipped: outcome.skipped };
   }
 
   /** Remove a music folder and forget its tracks. */
@@ -748,6 +772,45 @@ class SettingsState {
   private persistLyrics() {
     ipc.setLyricsSettings(this.lyricsSnapshot()).catch((e) => {
       if (!(e instanceof IpcUnavailableError)) console.error('set_lyrics_settings failed', e);
+    });
+  }
+
+  // --- streaming -----------------------------------------------------------
+  //
+  // Sidebar visibility for the phase 7 placeholder pages. Its own setter for
+  // the same reason the lyrics section has one: this is shell behaviour, not
+  // appearance, and writing it must not re-apply a window effect.
+
+  setStreamingShowRadio(value: boolean) {
+    if (this.streamingShowRadio === value) return;
+    this.streamingShowRadio = value;
+    this.persistStreaming();
+  }
+
+  setStreamingShowPodcasts(value: boolean) {
+    if (this.streamingShowPodcasts === value) return;
+    this.streamingShowPodcasts = value;
+    this.persistStreaming();
+  }
+
+  setStreamingShowServers(value: boolean) {
+    if (this.streamingShowServers === value) return;
+    this.streamingShowServers = value;
+    this.persistStreaming();
+  }
+
+  /** Current streaming visibility in the shape the Rust side stores it. */
+  private streamingSnapshot(): StreamingSettings {
+    return {
+      show_radio: this.streamingShowRadio,
+      show_podcasts: this.streamingShowPodcasts,
+      show_servers: this.streamingShowServers
+    };
+  }
+
+  private persistStreaming() {
+    ipc.setStreamingSettings(this.streamingSnapshot()).catch((e) => {
+      if (!(e instanceof IpcUnavailableError)) console.error('set_streaming_settings failed', e);
     });
   }
 }

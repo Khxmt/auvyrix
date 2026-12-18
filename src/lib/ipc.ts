@@ -121,15 +121,57 @@ export interface LibraryStats {
   duration: number;
 }
 
+/** One line of the scan log. `level` is `'info'`, `'warn'` or `'error'`;
+ *  `seq` increases monotonically within a scan, so a view can tell a line it
+ *  has already rendered from a new one. */
+export interface ScanLogEntry {
+  seq: number;
+  level: string;
+  message: string;
+}
+
 /** Live scan counters. `files_total` is what the walk found; `files_seen` is
  *  how far the tag reads have got, so the two together give "n of m". A scan
- *  that re-reads nothing still reports every file as seen. */
+ *  that re-reads nothing still reports every file as seen.
+ *
+ *  `phase` is `'walking'`, `'checking'`, `'reading'`, `'removing'`, `'done'`,
+ *  `'cancelled'` or `'failed'` (`'idle'` before the first scan). While it is
+ *  `'walking'`, `files_total` is still growing and a progress bar must be
+ *  indeterminate — dividing by a moving total would show a percentage that
+ *  falls as more files are found. `logs` is the tail of the scan log (the
+ *  backend caps it), kept after the scan ends until the next one starts. */
 export interface ScanProgress {
   running: boolean;
+  phase: string;
   files_seen: number;
   files_total: number;
   tracks_written: number;
   tracks_removed: number;
+  dirs_seen: number;
+  unchanged: number;
+  videos_skipped: number;
+  files_skipped: number;
+  dirs_skipped: number;
+  errors: number;
+  roots_total: number;
+  roots_done: number;
+  /** Folder or file currently being scanned; empty between steps. */
+  current_path: string;
+  logs: ScanLogEntry[];
+}
+
+/** One folder a batch add skipped, and why. */
+export interface SkippedFolder {
+  path: string;
+  reason: string;
+}
+
+/** What `library_add_folders` did: the full configured list, what that call
+ *  added, and what it skipped. */
+export interface AddFoldersOutcome {
+  folders: string[];
+  added: string[];
+  skipped: SkippedFolder[];
 }
 
 /** A track as the library stores it. `title` falls back to the file name;
@@ -155,6 +197,13 @@ export interface LibraryTrack {
   channels: number;
   codec: string;
   artwork_id: string | null;
+  /** Declared ReplayGain gains in decibels, or null when the file was never
+   *  measured. A fact about the file — not a claim about what is applied;
+   *  that is `replay_gain_db` on the engine snapshot. */
+  replay_track_gain: number | null;
+  replay_track_peak: number | null;
+  replay_album_gain: number | null;
+  replay_album_peak: number | null;
 }
 
 /** One row of the album browse. `artist` is the album artist where tagged,
@@ -265,6 +314,16 @@ export interface LyricsFetchOutcome {
   retry_after_secs: number | null;
 }
 
+/** Streaming sidebar visibility, as the Rust side stores them. Streaming is
+ *  phase 7 and not built yet, so the Radio, Podcasts and Servers pages are
+ *  placeholders and all three default to hidden. Showing one puts its
+ *  placeholder in the sidebar; it does not make anything stream. */
+export interface StreamingSettings {
+  show_radio: boolean;
+  show_podcasts: boolean;
+  show_servers: boolean;
+}
+
 export interface Settings {
   version: number;
   ui: UiSettings;
@@ -272,6 +331,7 @@ export interface Settings {
   library: LibrarySettings;
   window: WindowSettings;
   lyrics: LyricsSettings;
+  streaming: StreamingSettings;
   dsp: DspSettings;
 }
 
@@ -290,11 +350,24 @@ export interface Settings {
  *  `enabled` is the master switch and gates everything below it. None of this
  *  is a claim about what is *audible*: the engine decides that, and reports
  *  the consequence through `bit_perfect` in the player snapshot. */
+/** Which declared ReplayGain gain the engine applies. `off` is the shipped
+ *  default: ReplayGain moves level by whole decibels, which is a choice. */
+export type ReplayGainMode = 'off' | 'track' | 'album';
+/** Whether the EQ sections sit on the ISO centres at fixed Q (`graphic`, the
+ *  shipped default) or on each band's stored frequency and Q (`parametric`). */
+export type EqMode = 'graphic' | 'parametric';
+
 export interface DspSettings {
   enabled: boolean;
   eq_enabled: boolean;
   preamp_db: number;
   bands_db: number[];
+  eq_mode: EqMode;
+  /** Per-band parametric centres in hertz, ten entries low to high. Stored
+   *  and round-tripped in graphic mode too; only heard in parametric. */
+  bands_freq_hz: number[];
+  /** Per-band parametric Q factors, ten entries. Same storage rule. */
+  bands_q: number[];
   tone_enabled: boolean;
   bass_db: number;
   treble_db: number;
@@ -303,6 +376,14 @@ export interface DspSettings {
   stereo_expand: number;
   tempo: number;
   crossfade_ms: number;
+  /** Which declared gain to apply; see {@link ReplayGainMode}. */
+  replay_gain_mode: ReplayGainMode;
+  /** Listener's offset on top of the declared gain, in decibels (±12). Only
+   *  applied together with a declared gain — an untagged file gets no gain
+   *  at all, this included. */
+  replay_gain_preamp_db: number;
+  /** Cap the applied gain so the declared peak stays under full scale. */
+  replay_gain_prevent_clipping: boolean;
 }
 
 /** Playback state as reported by the engine. Never inferred in the UI. */
@@ -323,6 +404,11 @@ export interface TrackSnapshot {
   /** Significant bits, or 0 for a lossy codec. */
   bit_depth: number;
   codec: string;
+  /** The file's declared ReplayGain gains in decibels, as written, or null
+   *  when undeclared. Reported whether or not ReplayGain mode is on; what is
+   *  applied is `replay_gain_db` on the snapshot. */
+  replay_gain_track_db: number | null;
+  replay_gain_album_db: number | null;
 }
 
 /** One coalesced view of engine state, delivered on `player:state` at ~60Hz. */
@@ -344,6 +430,10 @@ export interface EngineSnapshot {
    *  reports it. Exclusive is not bit-perfect; this only says the mixer
    *  was bypassed. */
   exclusive: boolean;
+  /** ReplayGain actually applied to the track being decoded, in decibels,
+   *  after mode, preamp and the clipping cap — or null when nothing is
+   *  applied. Set by the engine alone; never computed here from the tags. */
+  replay_gain_db: number | null;
   track: TrackSnapshot | null;
 }
 
@@ -402,6 +492,8 @@ interface Commands {
   set_last_folder: { args: { path: string }; returns: void };
   set_window_settings: { args: { window: WindowSettings }; returns: void };
   set_lyrics_settings: { args: { lyrics: LyricsSettings }; returns: void };
+  /** Replace the streaming sidebar-visibility settings. */
+  set_streaming_settings: { args: { streaming: StreamingSettings }; returns: void };
   /** Replace the DSP settings: persisted, and applied inside the running
    *  stream. Sent while a slider is being dragged, so the handler is thin and
    *  a write that changes nothing is dropped on the Rust side. */
@@ -443,6 +535,9 @@ interface Commands {
   library_scan_progress: { args: void; returns: ScanProgress };
   library_cancel_scan: { args: void; returns: void };
   library_add_folder: { args: { path: string }; returns: string[] };
+  /** Add several folders at once: persisted together, one scan. Folders
+   *  already covered are reported in `skipped`, not failed whole. */
+  library_add_folders: { args: { paths: string[] }; returns: AddFoldersOutcome };
   library_remove_folder: { args: { path: string }; returns: string[] };
   library_albums: { args: { limit?: number; offset?: number }; returns: Album[] };
   library_artists: { args: { limit?: number; offset?: number }; returns: NamedGroup[] };
@@ -509,6 +604,8 @@ export const ipc = {
   setLastFolder: (path: string) => call('set_last_folder', { path }),
   setWindowSettings: (window: WindowSettings) => call('set_window_settings', { window }),
   setLyricsSettings: (lyrics: LyricsSettings) => call('set_lyrics_settings', { lyrics }),
+  setStreamingSettings: (streaming: StreamingSettings) =>
+    call('set_streaming_settings', { streaming }),
   setDspSettings: (dsp: DspSettings) => call('set_dsp_settings', { dsp }),
   scanLyrics: (path: string) => call('lyrics_scan', { path }),
   fetchLyrics: (path: string) => call('lyrics_fetch_and_embed', { path }),
@@ -540,6 +637,7 @@ export const ipc = {
   scanProgress: () => call('library_scan_progress'),
   cancelScan: () => call('library_cancel_scan'),
   addMusicFolder: (path: string) => call('library_add_folder', { path }),
+  addMusicFolders: (paths: string[]) => call('library_add_folders', { paths }),
   removeMusicFolder: (path: string) => call('library_remove_folder', { path }),
   albums: (limit?: number, offset?: number) => call('library_albums', { limit, offset }),
   artists: (limit?: number, offset?: number) => call('library_artists', { limit, offset }),

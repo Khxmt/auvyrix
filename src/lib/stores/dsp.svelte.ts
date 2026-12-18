@@ -15,9 +15,15 @@
  *  presentation only — see {@link curvePoints}.
  */
 
-import { ipc, IpcUnavailableError, type DspSettings } from '../ipc';
+import {
+  ipc,
+  IpcUnavailableError,
+  type DspSettings,
+  type EqMode,
+  type ReplayGainMode
+} from '../ipc';
 
-export type { DspSettings };
+export type { DspSettings, EqMode, ReplayGainMode };
 
 /** Band centres in hertz: the ISO octave series, matching `dsp::eq`. */
 export const BAND_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
@@ -25,8 +31,30 @@ export const BAND_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 /** What each fader is labelled. Thousands as `K`, the way every EQ has. */
 export const BAND_LABELS = ['31', '62', '125', '250', '500', '1K', '2K', '4K', '8K', '16K'];
 
-/** Band Q, matching `dsp::eq::BAND_Q`. Only used for drawing the curve. */
-const BAND_Q = 1.41;
+/** Band Q, matching `dsp::eq::BAND_Q`. */
+export const BAND_Q = 1.41;
+
+/** Parametric placement ranges, matching `dsp::eq`. */
+export const MIN_BAND_FREQ_HZ = 20;
+export const MAX_BAND_FREQ_HZ = 20000;
+export const MIN_BAND_Q = 0.2;
+export const MAX_BAND_Q = 18;
+
+/** The EQ modes the panel offers. */
+export const EQ_MODES: { id: EqMode; label: string }[] = [
+  { id: 'graphic', label: 'Graphic' },
+  { id: 'parametric', label: 'Parametric' }
+];
+
+/** A band centre as the panel writes it: `220`, `1.2K`, `16K`. */
+export function formatBandFreq(hz: number): string {
+  if (!Number.isFinite(hz)) return '?';
+  if (hz >= 1000) {
+    const khz = hz / 1000;
+    return `${khz >= 10 ? Math.round(khz) : khz.toFixed(1).replace(/\.0$/, '')}K`;
+  }
+  return `${Math.round(hz)}`;
+}
 
 /** Range of a band, the preamp and each tone knob, in decibels either way. */
 export const MAX_GAIN_DB = 12;
@@ -45,6 +73,17 @@ export const MAX_TEMPO = 2;
  *  not a thing anyone has an opinion about, and a list can be clicked exactly
  *  where a slider has to be aimed. */
 export const CROSSFADE_OPTIONS = [0, 1000, 2000, 4000, 6000, 8000, 12000] as const;
+
+/** ReplayGain preamp range in decibels, matching `dsp::replaygain`. */
+export const MAX_REPLAY_GAIN_PREAMP_DB = 12;
+
+/** The ReplayGain modes the panel offers, in signal terms: off, the track's
+ *  own declared gain, or its album's. */
+export const REPLAY_GAIN_MODES: { id: ReplayGainMode; label: string }[] = [
+  { id: 'off', label: 'Off' },
+  { id: 'track', label: 'Track' },
+  { id: 'album', label: 'Album' }
+];
 
 /** A named curve. The gains are this project's own, chosen by ear against the
  *  band Q above rather than lifted from anywhere: a preset for a 10-band EQ at
@@ -187,6 +226,11 @@ class DspState {
   /** Ten gains in decibels, low to high. Replaced rather than mutated in
    *  place, so a `$derived` over it re-runs. */
   bands = $state<number[]>(new Array(BAND_FREQS.length).fill(0));
+  eqMode = $state<EqMode>('graphic');
+  /** Per-band parametric centres/Q. Replaced rather than mutated, like
+   *  `bands`. Stored in graphic mode too, so switching modes keeps them. */
+  bandsFreqHz = $state<number[]>([...BAND_FREQS]);
+  bandsQ = $state<number[]>(new Array(BAND_FREQS.length).fill(BAND_Q));
 
   toneEnabled = $state(false);
   bassDb = $state(0);
@@ -198,10 +242,29 @@ class DspState {
   tempo = $state(1);
   crossfadeMs = $state(0);
 
-  /** False until the backend has answered. The panel reads it so a fader
-   *  cannot be dragged from the default position before the stored one has
-   *  arrived — which would send the default back as if it were a choice. */
+  replayGainMode = $state<ReplayGainMode>('off');
+  replayGainPreampDb = $state(0);
+  replayGainPreventClipping = $state(true);
+
+  /** False until the backend has answered.
+   *
+   *  {@link send} holds everything back until it is true, because a control
+   *  touched before the stored settings arrive is working against the
+   *  defaults: the snapshot it would send carries a default for every *other*
+   *  field, and writing that to the file replaces a stored curve with a flat
+   *  one. Nothing is lost by holding it — {@link adopt} is about to
+   *  overwrite that control's own value with the stored one anyway.
+   *
+   *  It is set even when the fetch fails, so that outside Tauri, where there
+   *  is nothing to fetch and nothing to persist, every control still works. */
   loaded = $state(false);
+
+  /** The centres actually in use: the placed ones in parametric mode, the
+   *  ISO series in graphic. What fader labels and the drawn curve resolve
+   *  against, so both describe the same sections the engine built. */
+  readonly effectiveBandFreqs = $derived(
+    this.eqMode === 'parametric' ? this.bandsFreqHz : [...BAND_FREQS]
+  );
 
   /** Which preset the current band gains are, or null for a curve of your
    *  own. Compared on the bands alone: the preamp is a headroom decision and
@@ -228,7 +291,11 @@ class DspState {
       this.limiter ||
       this.balance !== 0 ||
       this.stereoExpand !== 0 ||
-      this.tempo !== 1
+      this.tempo !== 1 ||
+      // Settings-side only, like everything else in this derivation: whether
+      // a gain is actually applied depends on the playing file's tags, and
+      // only the engine's snapshot can say that. The panel reads both.
+      this.replayGainMode !== 'off'
     );
   });
 
@@ -242,8 +309,12 @@ class DspState {
     const sections: Section[] = [];
 
     if (this.enabled && this.eqEnabled) {
-      for (const [i, hz] of BAND_FREQS.entries()) {
-        sections.push(peaking(CURVE_RATE, hz, BAND_Q, this.bands[i] ?? 0));
+      // The shape being heard: graphic centres in graphic mode, the placed
+      // ones in parametric — the same resolution the engine applies.
+      const freqs = this.eqMode === 'parametric' ? this.bandsFreqHz : BAND_FREQS;
+      for (const [i, hz] of freqs.entries()) {
+        const q = this.eqMode === 'parametric' ? (this.bandsQ[i] ?? BAND_Q) : BAND_Q;
+        sections.push(peaking(CURVE_RATE, hz, q, this.bands[i] ?? 0));
       }
     }
     if (this.enabled && this.toneEnabled) {
@@ -299,6 +370,9 @@ class DspState {
     this.eqEnabled = dsp.eq_enabled ?? false;
     this.preampDb = dsp.preamp_db ?? 0;
     this.bands = normaliseBands(dsp.bands_db);
+    this.eqMode = dsp.eq_mode ?? 'graphic';
+    this.bandsFreqHz = normaliseFreqs(dsp.bands_freq_hz);
+    this.bandsQ = normaliseQs(dsp.bands_q);
     this.toneEnabled = dsp.tone_enabled ?? false;
     this.bassDb = dsp.bass_db ?? 0;
     this.trebleDb = dsp.treble_db ?? 0;
@@ -307,6 +381,9 @@ class DspState {
     this.stereoExpand = dsp.stereo_expand ?? 0;
     this.tempo = dsp.tempo ?? 1;
     this.crossfadeMs = dsp.crossfade_ms ?? 0;
+    this.replayGainMode = dsp.replay_gain_mode ?? 'off';
+    this.replayGainPreampDb = dsp.replay_gain_preamp_db ?? 0;
+    this.replayGainPreventClipping = dsp.replay_gain_prevent_clipping ?? true;
   }
 
   /** The settings in the shape the Rust side stores them. */
@@ -316,6 +393,9 @@ class DspState {
       eq_enabled: this.eqEnabled,
       preamp_db: this.preampDb,
       bands_db: [...this.bands],
+      eq_mode: this.eqMode,
+      bands_freq_hz: [...this.bandsFreqHz],
+      bands_q: [...this.bandsQ],
       tone_enabled: this.toneEnabled,
       bass_db: this.bassDb,
       treble_db: this.trebleDb,
@@ -323,7 +403,10 @@ class DspState {
       balance: this.balance,
       stereo_expand: this.stereoExpand,
       tempo: this.tempo,
-      crossfade_ms: this.crossfadeMs
+      crossfade_ms: this.crossfadeMs,
+      replay_gain_mode: this.replayGainMode,
+      replay_gain_preamp_db: this.replayGainPreampDb,
+      replay_gain_prevent_clipping: this.replayGainPreventClipping
     };
   }
 
@@ -366,6 +449,31 @@ class DspState {
     this.send();
   }
 
+  setEqMode(mode: EqMode) {
+    this.eqMode = mode;
+    this.send();
+  }
+
+  /** Place one band's centre. Like a fader move, it switches the EQ on:
+   *  nobody drags a control they expect to do nothing. */
+  setBandFreq(index: number, hz: number) {
+    if (index < 0 || index >= BAND_FREQS.length) return;
+    const next = [...this.bandsFreqHz];
+    next[index] = Math.round(clamp(hz, MIN_BAND_FREQ_HZ, MAX_BAND_FREQ_HZ));
+    this.bandsFreqHz = next;
+    if (!this.eqEnabled) this.eqEnabled = true;
+    this.send();
+  }
+
+  setBandQ(index: number, q: number) {
+    if (index < 0 || index >= BAND_FREQS.length) return;
+    const next = [...this.bandsQ];
+    next[index] = Math.round(clamp(q, MIN_BAND_Q, MAX_BAND_Q) * 100) / 100;
+    this.bandsQ = next;
+    if (!this.eqEnabled) this.eqEnabled = true;
+    this.send();
+  }
+
   setBass(db: number) {
     this.bassDb = clampGain(db);
     if (!this.toneEnabled) this.toneEnabled = true;
@@ -405,6 +513,21 @@ class DspState {
     this.send();
   }
 
+  setReplayGainMode(mode: ReplayGainMode) {
+    this.replayGainMode = mode;
+    this.send();
+  }
+
+  setReplayGainPreamp(db: number) {
+    this.replayGainPreampDb = clamp(db, -MAX_REPLAY_GAIN_PREAMP_DB, MAX_REPLAY_GAIN_PREAMP_DB);
+    this.send();
+  }
+
+  setReplayGainPreventClipping(value: boolean) {
+    this.replayGainPreventClipping = value;
+    this.send();
+  }
+
   /** Apply a named preset's curve and its preamp. */
   applyPreset(name: string) {
     const preset = EQ_PRESETS.find((candidate) => candidate.name === name);
@@ -428,6 +551,9 @@ class DspState {
     this.bands = new Array(BAND_FREQS.length).fill(0);
     this.preampDb = 0;
     this.eqEnabled = false;
+    this.eqMode = 'graphic';
+    this.bandsFreqHz = [...BAND_FREQS];
+    this.bandsQ = new Array(BAND_FREQS.length).fill(BAND_Q);
     this.toneEnabled = false;
     this.bassDb = 0;
     this.trebleDb = 0;
@@ -435,6 +561,14 @@ class DspState {
     this.balance = 0;
     this.stereoExpand = 0;
     this.tempo = 1;
+    this.replayGainMode = 'off';
+    this.replayGainPreampDb = 0;
+    this.replayGainPreventClipping = true;
+    // Including the crossfade. It is the one control here that is not in the
+    // sample chain — which is why the master switch and `active` leave it
+    // alone — but it is still a control on this panel, and "the way out of a
+    // setting you cannot find" has to mean all of them.
+    this.crossfadeMs = 0;
     this.send();
   }
 
@@ -445,6 +579,10 @@ class DspState {
    *  dropped. Fire and forget: the UI has already moved, and a failed write
    *  must not drag a fader back under the hand holding it. */
   private send() {
+    // See `loaded`: before the stored settings have arrived, this snapshot is
+    // mostly defaults, and sending it would write them over the file.
+    if (!this.loaded) return;
+
     const now = Date.now();
     const since = now - this.lastSent;
 
@@ -482,6 +620,36 @@ function clamp(value: number, low: number, high: number): number {
 
 function clampGain(db: number): number {
   return clamp(db, -MAX_GAIN_DB, MAX_GAIN_DB);
+}
+
+/** Ten band centres, whatever arrived: a finite value clamps into range, a
+ *  missing or non-finite one falls back to that band's graphic centre —
+ *  the same resolution the Rust side applies, so the two never disagree
+ *  about what a corrupt entry means. */
+function normaliseFreqs(freqs: number[] | undefined): number[] {
+  const out: number[] = [...BAND_FREQS];
+  if (!Array.isArray(freqs)) return out;
+  for (let i = 0; i < out.length; i += 1) {
+    const value = freqs[i];
+    out[i] =
+      typeof value === 'number' && Number.isFinite(value)
+        ? clamp(value, MIN_BAND_FREQ_HZ, MAX_BAND_FREQ_HZ)
+        : BAND_FREQS[i] ?? MIN_BAND_FREQ_HZ;
+  }
+  return out;
+}
+
+function normaliseQs(qs: number[] | undefined): number[] {
+  const out = new Array(BAND_FREQS.length).fill(BAND_Q);
+  if (!Array.isArray(qs)) return out;
+  for (let i = 0; i < out.length; i += 1) {
+    const value = qs[i];
+    out[i] =
+      typeof value === 'number' && Number.isFinite(value)
+        ? clamp(value, MIN_BAND_Q, MAX_BAND_Q)
+        : BAND_Q;
+  }
+  return out;
 }
 
 /** Ten gains, whatever arrived.

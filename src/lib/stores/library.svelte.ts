@@ -50,7 +50,13 @@ const MAX_SONG_ROWS = 100_000;
 
 /** How often a running scan is polled. A scan is the only long operation in
  *  the app, and the timer only exists while one is running. */
-const SCAN_POLL_MS = 500;
+const SCAN_POLL_MS = 250;
+
+/** Idle heartbeat: how often a watcher checks whether a scan has started.
+ *  One cheap progress read per second while no scan is running, so a scan
+ *  started from this very screen (Rescan, adding a folder) or by the
+ *  filesystem watcher is picked up without the screen being reopened. */
+const SCAN_IDLE_POLL_MS = 1000;
 
 /** Debounce on the search box. Long enough that a typed word is one query,
  *  short enough that the results feel live. */
@@ -233,18 +239,46 @@ class LibraryState {
     }
   }
 
-  /** Poll a running scan, and refresh the browse lists when it finishes.
+  /** Refresh only the scan state (progress, phase, log), not the library
+   *  counts. The idle heartbeat in [`watchScan`] uses it: while no scan is
+   *  running there is nothing for the stats query to learn, and skipping it
+   *  keeps a one-second heartbeat to a single cheap read. */
+  async refreshScan(): Promise<ScanProgress | null> {
+    try {
+      const scan = await ipc.scanProgress();
+      this.scan = scan;
+      return scan;
+    } catch (e) {
+      ignoreOutsideTauri('library scan state')(e);
+      return null;
+    }
+  }
+
+  /** Poll the scan state, fast while one runs, and refresh the browse lists
+   *  when it finishes.
    *
    *  Returns a teardown function, for use from an `$effect`. Polling rather
    *  than a second event channel: the scan is the only long operation in the
-   *  app, the timer exists only while one is running, and the alternative is
-   *  another coalesced event stream for something that changes twice a second.
+   *  app, and the alternative is another coalesced event stream for something
+   *  that changes twice a second.
+   *
+   *  The timer never stops, it only slows: while running it ticks every
+   *  250 ms with a full status refresh (so counts move live with the bar);
+   *  while idle it heartbeats every second with a progress-only read. It has
+   *  to keep checking while idle because scans start from places this watcher
+   *  cannot see coming — Rescan or adding a folder on the very screen being
+   *  watched, or the filesystem watcher firing while the user looks at the
+   *  library. A watcher that only polls scans already running at mount time
+   *  (the obvious shape, and the one this replaced) left those screens stale
+   *  for the whole scan and after it.
    *
    *  The reload on completion is the point. A scan that finishes while the
    *  user is looking at an empty Albums screen should fill it, not leave them
-   *  wondering whether to press something. */
+   *  wondering whether to press something — including a scan so fast it
+   *  starts and finishes between two heartbeats, which the signature check
+   *  below catches where `wasRunning` alone would miss it. */
   watchScan(): () => void {
-    let timer: ReturnType<typeof setInterval> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     let stopped = false;
     /** Whether the previous tick saw a scan, as a plain local.
      *
@@ -258,27 +292,48 @@ class LibraryState {
      *  Nothing in this function may read reactive state before its first
      *  `await`. */
     let wasRunning = false;
+    /** The previous tick's progress as one comparable string, so a scan that
+     *  ran entirely between heartbeats still triggers the completion reload. */
+    let prevSignature: string | null = null;
 
     const tick = async () => {
-      const progress = await this.refreshStatus();
+      // Full refresh on the first tick (initial counts) and while running
+      // (counts move with the bar); progress-only on idle heartbeats.
+      const progress =
+        wasRunning || prevSignature === null ? await this.refreshStatus() : await this.refreshScan();
       if (stopped) return;
 
       const running = progress?.running === true;
-      if (running && timer === null) {
-        timer = setInterval(() => void tick(), SCAN_POLL_MS);
-      } else if (!running && timer !== null) {
-        clearInterval(timer);
-        timer = null;
+      const terminal =
+        progress !== null &&
+        !running &&
+        (progress.phase === 'done' || progress.phase === 'cancelled' || progress.phase === 'failed');
+      const signature = progress
+        ? [
+            progress.phase,
+            progress.files_seen,
+            progress.files_total,
+            progress.tracks_written,
+            progress.tracks_removed,
+            progress.logs.length,
+            progress.logs.at(-1)?.seq ?? 0
+          ].join('|')
+        : null;
+
+      if ((wasRunning && !running) || (terminal && prevSignature !== null && signature !== prevSignature)) {
+        this.invalidate();
       }
-      if (wasRunning && !running) this.invalidate();
       wasRunning = running;
+      prevSignature = signature;
+
+      timer = setTimeout(() => void tick(), running ? SCAN_POLL_MS : SCAN_IDLE_POLL_MS);
     };
 
     void tick();
 
     return () => {
       stopped = true;
-      if (timer !== null) clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
     };
   }
 

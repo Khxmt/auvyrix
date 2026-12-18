@@ -175,6 +175,16 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX tracks_added      ON tracks(added_at, id);
     CREATE INDEX tracks_duration   ON tracks(duration, id);
     "#,
+    // v5 — ReplayGain, as declared by the file. Nullable throughout: a file
+    // that was never measured has no gain, which is not the same as a gain of
+    // 0 dB, and the engine's gain maths keeps that distinction. Existing rows
+    // fill in on the next scan, because `TAG_REV` rose with this migration.
+    r#"
+    ALTER TABLE tracks ADD COLUMN replay_track_gain REAL;
+    ALTER TABLE tracks ADD COLUMN replay_track_peak REAL;
+    ALTER TABLE tracks ADD COLUMN replay_album_gain REAL;
+    ALTER TABLE tracks ADD COLUMN replay_album_peak REAL;
+    "#,
 ];
 
 /// Columns every track query selects, in the order [`track_from_row`] reads.
@@ -186,7 +196,8 @@ const TRACK_COLUMNS: &str = "tracks.id, tracks.path, tracks.title, tracks.artist
      tracks.album_artist, tracks.album, tracks.genre, tracks.year, tracks.track_no, \
      tracks.track_total, tracks.disc_no, tracks.disc_total, tracks.duration, \
      tracks.sample_rate, tracks.bit_depth, tracks.channels, tracks.codec, \
-     tracks.artwork_id";
+     tracks.artwork_id, tracks.replay_track_gain, tracks.replay_track_peak, \
+     tracks.replay_album_gain, tracks.replay_album_peak";
 
 /// Disc and track number, with the files that declared neither at the end.
 ///
@@ -241,6 +252,14 @@ pub struct Track {
     pub channels: i64,
     pub codec: String,
     pub artwork_id: Option<String>,
+    /// Declared ReplayGain gains in decibels and peaks as linear magnitudes,
+    /// straight from the file's tags. `None` throughout for a file no tagger
+    /// measured; a stored gain is a fact about the file, never a claim about
+    /// what is being applied — that is the engine snapshot's `replay_gain_db`.
+    pub replay_track_gain: Option<f64>,
+    pub replay_track_peak: Option<f64>,
+    pub replay_album_gain: Option<f64>,
+    pub replay_album_peak: Option<f64>,
 }
 
 /// One row of the album browse: the grouping key plus what the grid shows.
@@ -408,6 +427,11 @@ pub struct TrackRecord {
     pub size_bytes: i64,
     pub mtime: i64,
     pub artwork_id: Option<String>,
+    /// Declared ReplayGain values, as read from the file. See [`Track`].
+    pub replay_track_gain: Option<f32>,
+    pub replay_track_peak: Option<f32>,
+    pub replay_album_gain: Option<f32>,
+    pub replay_album_peak: Option<f32>,
     /// Revision of the tag reader that produced this row. See
     /// [`super::tags::TAG_REV`].
     pub tag_rev: i64,
@@ -428,10 +452,12 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                  path, folder, title, artist, album_artist, album, genre, year,
                  track_no, track_total, disc_no, disc_total, duration,
                  sample_rate, bit_depth, channels, codec, size_bytes, mtime,
-                 artwork_id, tag_rev, added_at
+                 artwork_id, tag_rev,
+                 replay_track_gain, replay_track_peak,
+                 replay_album_gain, replay_album_peak, added_at
              ) VALUES (
                  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, unixepoch()
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, unixepoch()
              )
              ON CONFLICT(path) DO UPDATE SET
                  folder = excluded.folder,
@@ -453,7 +479,11 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                  size_bytes = excluded.size_bytes,
                  mtime = excluded.mtime,
                  artwork_id = excluded.artwork_id,
-                 tag_rev = excluded.tag_rev",
+                 tag_rev = excluded.tag_rev,
+                 replay_track_gain = excluded.replay_track_gain,
+                 replay_track_peak = excluded.replay_track_peak,
+                 replay_album_gain = excluded.replay_album_gain,
+                 replay_album_peak = excluded.replay_album_peak",
         )?;
         for r in records {
             written += stmt.execute(params![
@@ -478,6 +508,10 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                 r.mtime,
                 r.artwork_id,
                 r.tag_rev,
+                r.replay_track_gain.map(f64::from),
+                r.replay_track_peak.map(f64::from),
+                r.replay_album_gain.map(f64::from),
+                r.replay_album_peak.map(f64::from),
             ])?;
         }
     }
@@ -585,6 +619,10 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
         channels: row.get(15)?,
         codec: row.get(16)?,
         artwork_id: row.get(17)?,
+        replay_track_gain: row.get(18)?,
+        replay_track_peak: row.get(19)?,
+        replay_album_gain: row.get(20)?,
+        replay_album_peak: row.get(21)?,
     })
 }
 
@@ -1789,23 +1827,40 @@ mod tests {
         let mut before = record(r"C:\M\a\1.flac", "Song", "Unit", "Power");
         before.track_total = Some(9);
         before.disc_total = Some(1);
+        before.replay_track_gain = Some(-6.12);
+        before.replay_track_peak = Some(0.999_969);
+        before.replay_album_gain = Some(-5.0);
+        before.replay_album_peak = Some(0.99);
         upsert_batch(&mut conn, &[before.clone()]).expect("first scan");
 
         let mut after = before;
         after.track_total = Some(15);
         after.disc_total = Some(2);
+        after.replay_track_gain = Some(-3.25);
+        after.replay_track_peak = None;
         upsert_batch(&mut conn, &[after]).expect("rescan");
 
         let found = track_by_path(&conn, r"C:\M\a\1.flac").expect("lookup").expect("a row");
         assert_eq!((found.track_total, found.disc_total), (Some(15), Some(2)));
+        assert_eq!(
+            (found.replay_track_gain, found.replay_track_peak),
+            (Some(-3.25), None),
+            "a rescan updates the declared gains too, including back to undeclared"
+        );
+        assert_eq!(found.replay_album_gain, Some(-5.0));
+        assert!(
+            (found.replay_album_peak.expect("album peak") - 0.99).abs() < 1e-6,
+            "album peak {} did not round-trip",
+            found.replay_album_peak.expect("checked above")
+        );
         assert_eq!(stats(&conn).expect("stats").tracks, 1, "a rescan updates, never duplicates");
     }
 
-    /// v3 and v4 both add columns to a populated table. The rows have to come
-    /// through intact — a migration that drops a user's library is worse than
-    /// one that never ran.
+    /// Every migration after v2 adds columns or indexes to a populated table.
+    /// The rows have to come through intact — a migration that drops a user's
+    /// library is worse than one that never ran.
     #[test]
-    fn v3_and_v4_apply_over_a_populated_v2_database() {
+    fn later_migrations_apply_over_a_populated_v2_database() {
         let mut conn = open_in_memory().expect("opening the database");
         upsert_batch(&mut conn, &[record(r"C:\M\a\1.flac", "Song", "Unit", "Power")])
             .expect("seeding");
@@ -1822,11 +1877,15 @@ mod tests {
              ALTER TABLE tracks DROP COLUMN track_total;
              ALTER TABLE tracks DROP COLUMN disc_total;
              ALTER TABLE tracks DROP COLUMN tag_rev;
+             ALTER TABLE tracks DROP COLUMN replay_track_gain;
+             ALTER TABLE tracks DROP COLUMN replay_track_peak;
+             ALTER TABLE tracks DROP COLUMN replay_album_gain;
+             ALTER TABLE tracks DROP COLUMN replay_album_peak;
              PRAGMA user_version = 2;",
         )
         .expect("rewinding to v2");
 
-        migrate(&conn).expect("v3 and v4 apply");
+        migrate(&conn).expect("later migrations apply");
 
         let version: u32 =
             conn.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
@@ -1835,6 +1894,7 @@ mod tests {
         let found = track_by_path(&conn, r"C:\M\a\1.flac").expect("lookup").expect("a row");
         assert_eq!(found.title, "Song", "the existing row survives the migration");
         assert_eq!(found.track_total, None, "a column added after the fact reads as unknown");
+        assert_eq!(found.replay_track_gain, None, "and the same for the ReplayGain columns");
 
         // The whole point of the stamp: a row written before it existed must
         // read as behind the current reader, so the next scan re-reads it.

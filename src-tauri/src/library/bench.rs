@@ -183,6 +183,10 @@ fn record(index: usize, album_index: usize, artwork_id: Option<String>) -> db::T
         size_bytes: 24_000_000 + (index % 9_000_000) as i64,
         mtime: 1_700_000_000 + index as i64,
         artwork_id,
+        replay_track_gain: None,
+        replay_track_peak: None,
+        replay_album_gain: None,
+        replay_album_peak: None,
         // Seeded rows claim the current reader, so a scan over a real folder
         // alongside them is not dragged into re-reading synthetic paths.
         tag_rev: super::tags::TAG_REV,

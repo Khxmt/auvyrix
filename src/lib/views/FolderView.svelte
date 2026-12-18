@@ -93,7 +93,11 @@
       bit_depth: 0,
       channels: 0,
       codec: entry.extension,
-      artwork_id: null
+      artwork_id: null,
+      replay_track_gain: null,
+      replay_track_peak: null,
+      replay_album_gain: null,
+      replay_album_peak: null
     };
   }
 

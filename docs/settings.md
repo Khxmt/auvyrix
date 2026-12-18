@@ -63,11 +63,19 @@ created on first write.
     "embed_fetched": true,
     "font_size": "medium"
   },
+  "streaming": {
+    "show_radio": false,
+    "show_podcasts": false,
+    "show_servers": false
+  },
   "dsp": {
     "enabled": true,
     "eq_enabled": false,
     "preamp_db": 0.0,
     "bands_db": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "eq_mode": "graphic",
+    "bands_freq_hz": [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+    "bands_q": [1.41, 1.41, 1.41, 1.41, 1.41, 1.41, 1.41, 1.41, 1.41, 1.41],
     "tone_enabled": false,
     "bass_db": 0.0,
     "treble_db": 0.0,
@@ -75,7 +83,10 @@ created on first write.
     "balance": 0.0,
     "stereo_expand": 0.0,
     "tempo": 1.0,
-    "crossfade_ms": 0
+    "crossfade_ms": 0,
+    "replay_gain_mode": "off",
+    "replay_gain_preamp_db": 0.0,
+    "replay_gain_prevent_clipping": true
   }
 }
 ```
@@ -117,6 +128,9 @@ created on first write.
 | `lyrics.auto_search` | `true`, `false` | `true` |
 | `lyrics.embed_fetched` | `true`, `false` | `true` |
 | `lyrics.font_size` | `small`, `medium`, `large` | `medium` |
+| `streaming.show_radio` | `true`, `false` | `false` |
+| `streaming.show_podcasts` | `true`, `false` | `false` |
+| `streaming.show_servers` | `true`, `false` | `false` |
 
 `last_folder` is the directory the Folders view reopens on launch. `folders` are the roots the
 library scanner indexes and watches. Neither is validated on load: a folder can be renamed,
@@ -128,6 +142,15 @@ allowlist. `assetProtocol.scope` is empty in `tauri.conf.json`, and `lib.rs` wid
 startup to the artwork cache plus exactly these paths. Adding a folder in the settings screen
 is therefore a grant of read access under it, which is why the list is explicit rather than
 inferred from whatever has been played.
+
+The Library page adds folders one per line or through the shell picker; both go through
+`library_add_folders`, which persists the batch, grants access under the survivors, and starts
+one scan over the whole list. A folder already covered — by a configured root, by an earlier
+line in the same batch, or by the 64-folder cap — is reported back as skipped with its reason
+rather than failing the batch. Every scan walks each root's subfolders recursively, skips
+videos (by extension, and for MP4 containers by the track the file itself declares), and
+reports a live phase, counters, the current path, and a bounded log tail through
+`library_scan_progress`; see [`ipc.md`](ipc.md).
 
 `ui.accent` is the one value in this file the user types rather than picks from a list, so it is
 the one that is *validated* rather than merely decoded. `UiSettings::sanitized` accepts `#`
@@ -290,6 +313,14 @@ state pump flushes the queue when the engine moves to another track or stops. Sy
 the engine's heard position; between its ~60 Hz snapshots the viewer runs a frame clock anchored
 to the last snapshot, so lines and words change at their stamped seconds.
 
+`streaming` is its own section rather than three `ui` fields for the same reason `window` is:
+it is shell behaviour — which placeholder pages the sidebar shows — not appearance, and it is
+written through its own setter with no window effect to re-apply. All three booleans default to
+`false`: streaming is phase 7 and does not exist yet, so Radio, Podcasts and Servers are
+placeholder screens, and a sidebar entry pointing at one is hidden until the user shows it
+(Settings → Streaming). Showing a page changes visibility only; nothing streams. Adding the
+section does not bump `version` — a file written before it existed loads with every page hidden.
+
 `dsp` is the DSP chain, and it is the one section whose type lives somewhere else:
 `settings::DspSettings` is an alias for `audio::dsp::DspConfig`, where the ranges and the
 meaning of each field already have to be written down for the filters. A second declaration
@@ -303,13 +334,19 @@ would mean every control is dead until a switch nobody knows about is found.
 | Field | Range | Notes |
 |---|---|---|
 | `enabled` | bool | Master. Off, every stage is set neutral — not skipped — so a bypass is a bypass rather than a chain being stepped around |
-| `eq_enabled`, `preamp_db`, `bands_db` | ±12 dB | Ten peaking sections on the ISO octave centres 31 Hz – 16 kHz; the preamp runs in front of them |
+| `eq_enabled`, `preamp_db`, `bands_db` | ±12 dB | Ten peaking sections; the preamp runs in front of them |
+| `eq_mode` | `graphic`, `parametric` | Graphic puts the sections on the ISO centres 31 Hz – 16 kHz at Q 1.41; parametric uses the stored per-band placement below. Switching modes keeps the stored placement |
+| `bands_freq_hz` | 20 … 20000 Hz | Per-band parametric centres. A non-finite entry falls back to that band's graphic centre, not to a bound |
+| `bands_q` | 0.2 … 18 | Per-band parametric Q, with the same fallback to 1.41 |
 | `tone_enabled`, `bass_db`, `treble_db` | ±12 dB | A low shelf at 120 Hz and a high shelf at 6 kHz |
 | `limiter` | bool | Feed-forward peak limiter holding 0.97, one gain across the frame |
 | `balance` | -1 … 1 | Cuts one side, never lifts the other |
 | `stereo_expand` | 0 … 1 | Mid/side; anything centred is left exactly where it is |
 | `tempo` | 0.5 … 2.0 | WSOLA time-stretch — speed without pitch |
 | `crossfade_ms` | 0, or 200 … 12000 | 0 is off; a nonzero value is clamped into the range |
+| `replay_gain_mode` | `off`, `track`, `album` | Which of the file's declared gains to apply. Off ships: a whole-decibel level change is a choice, not a surprise |
+| `replay_gain_preamp_db` | ±12 dB | Offset on top of the declared gain; only applied together with one — an untagged file gets no gain at all |
+| `replay_gain_prevent_clipping` | bool | Cap the applied gain at `1/peak` for the mode in use, so a correction cannot drive the declared peak past full scale |
 
 Sanitised on the way in from the file **and** on the way in from the webview, because a
 hand-edited gain of 400 dB and a buggy slider are the same problem: a non-finite number reaching
@@ -327,6 +364,8 @@ session would sit in the file doing nothing.
 Anything engaged takes the stream off the bit-perfect path, and the engine says so by itself —
 `dsp::DspChain::is_bypass` is one of the three conditions in `bit_perfect_active`, and it reports
 false while a filter is still *ramping* back to flat as well as while one is engaged.
+ReplayGain's stage (applied by the engine ahead of the chain, so each side of a crossfade
+carries its own track's gain) joins that condition with the same settled-and-neutral rule.
 
 `audio.buffer_ms` is the exclusive-mode device period. Shared mode ignores it — there the
 Windows mixer owns the period. An out-of-range value is clamped rather than rejected, the
@@ -374,10 +413,8 @@ defaults. Do not guess at a schema from the future.
 
 ## Sections
 
-The settings screen is honest about what is not built. Every category works today; the pieces of
-phase 5 that are not built (ReplayGain, per-band frequency and Q, a draggable response curve) are
-named on the DSP page itself rather than greying the page out around the controls that do
-work.
+The settings screen is honest about what is not built. Every category works today; streaming
+(phase 7) is the one placeholder, and its page says so.
 
 The screen is a root list of categories, each drilling into its own page. Every root row carries
 the values currently in force, so the list reads as a status page as much as a menu.
@@ -388,7 +425,8 @@ the values currently in force, so the list reads as a status page as much as a m
 | Lyrics | show by default, follow the playing line, text size, embedded/sidecar scanning, preferred source, LRCLIB auto-search, write fetched lyrics into files | works |
 | Audio | output device, exclusive mode, buffer size, output status | works |
 | Library | music folders, rescan, index status | works |
-| DSP | equaliser and preamp, tone, limiter, balance, stereo width, tempo, crossfade, indicator lamp colours | works |
+| Streaming | show/hide the Radio, Podcasts and Servers pages in the sidebar | works (visibility only; streaming itself is phase 7, not built) |
+| DSP | ReplayGain (mode, preamp, clipping prevention), equaliser and preamp, tone, limiter, balance, stereo width, tempo, crossfade, indicator lamp colours | works |
 
 The sub-page is held in `ui.settingsPage` rather than in the view, because selecting Settings in
 the nav rail while already inside a page must return to the root list, and the rail talks to

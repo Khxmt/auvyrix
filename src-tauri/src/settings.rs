@@ -549,6 +549,31 @@ fn default_true() -> bool {
     true
 }
 
+/// Streaming pages in the sidebar, and whether each is shown there.
+///
+/// Streaming itself is phase 7 and does not exist yet: Radio, Podcasts and
+/// Servers are placeholder screens. They are therefore hidden by default —
+/// the sidebar offers only what the app can do — and showing one puts its
+/// placeholder in the rail, nothing more. The switches are visibility, not
+/// capability, and this section claims nothing else.
+///
+/// Its own section for the same reason `window` and `lyrics` are: behaviour
+/// of the shell, not appearance, written through its own setter with no
+/// window effect to re-apply. Adding it does not bump `version`; a file
+/// written before it existed loads with every page hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StreamingSettings {
+    /// Show Radio in the sidebar.
+    #[serde(default)]
+    pub show_radio: bool,
+    /// Show Podcasts in the sidebar.
+    #[serde(default)]
+    pub show_podcasts: bool,
+    /// Show Servers (Subsonic/DLNA) in the sidebar.
+    #[serde(default)]
+    pub show_servers: bool,
+}
+
 /// Root of the settings file.
 ///
 /// Not `Copy`: `LibrarySettings` owns a path. Handlers clone a snapshot and
@@ -574,6 +599,8 @@ pub struct Settings {
     #[serde(default)]
     pub lyrics: LyricsSettings,
     #[serde(default)]
+    pub streaming: StreamingSettings,
+    #[serde(default)]
     pub dsp: DspSettings,
 }
 
@@ -586,6 +613,7 @@ impl Default for Settings {
             audio: AudioSettings::default(),
             window: WindowSettings::default(),
             lyrics: LyricsSettings::default(),
+            streaming: StreamingSettings::default(),
             dsp: DspSettings::default(),
         }
     }
@@ -790,6 +818,11 @@ mod tests {
                 embed_fetched: false,
                 font_size: LyricsFontSizeId::Large,
             },
+            streaming: StreamingSettings {
+                show_radio: true,
+                show_podcasts: false,
+                show_servers: true,
+            },
             // Every kind of field the section has: a switch, a gain, the
             // band array, a bipolar knob, a ratio and a duration.
             dsp: DspSettings {
@@ -797,6 +830,11 @@ mod tests {
                 eq_enabled: true,
                 preamp_db: -2.5,
                 bands_db: [4.0, 3.5, 3.0, 0.0, -1.5, 0.0, 2.0, 4.5, 6.0, 7.0],
+                eq_mode: crate::audio::dsp::eq::EqMode::Parametric,
+                bands_freq_hz: [
+                    31.0, 62.0, 125.0, 250.0, 500.0, 900.0, 2000.0, 4000.0, 8000.0, 16000.0,
+                ],
+                bands_q: [1.41, 1.41, 1.41, 1.41, 1.41, 2.5, 1.41, 1.41, 1.41, 1.41],
                 tone_enabled: true,
                 bass_db: 3.0,
                 treble_db: -1.5,
@@ -805,6 +843,9 @@ mod tests {
                 stereo_expand: 0.4,
                 tempo: 1.25,
                 crossfade_ms: 3000,
+                replay_gain_mode: crate::audio::dsp::replaygain::ReplayGainMode::Track,
+                replay_gain_preamp_db: 1.5,
+                replay_gain_prevent_clipping: false,
             },
         };
 
@@ -1181,5 +1222,43 @@ mod window_settings_tests {
         {
             assert_eq!(serde_json::to_string(&action).expect("serialising"), slug);
         }
+    }
+}
+
+#[cfg(test)]
+mod streaming_settings_tests {
+    use super::*;
+
+    #[test]
+    fn an_absent_streaming_section_hides_every_streaming_page() {
+        // Streaming is phase 7 and unbuilt, so a file written before this
+        // section existed must load with the placeholders hidden — and a
+        // sibling section must survive the decode.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, r#"{"version":1,"ui":{"skin":"mono"}}"#).expect("writing");
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.streaming, StreamingSettings::default());
+        assert!(!loaded.streaming.show_radio);
+        assert!(!loaded.streaming.show_podcasts);
+        assert!(!loaded.streaming.show_servers);
+        assert_eq!(loaded.ui.skin, SkinId::Mono, "a sibling section must survive");
+    }
+
+    #[test]
+    fn a_stored_streaming_choice_is_kept_per_page() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        fs::write(
+            &path,
+            r#"{"version":1,"streaming":{"show_radio":true,"show_podcasts":false,"show_servers":true}}"#,
+        )
+        .expect("writing");
+
+        let loaded = load_from(&path);
+        assert!(loaded.streaming.show_radio);
+        assert!(!loaded.streaming.show_podcasts);
+        assert!(loaded.streaming.show_servers);
     }
 }

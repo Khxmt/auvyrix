@@ -48,6 +48,25 @@
   --surface-gradient: none;
   --on-accent: #04100e;
 
+  /* --- equaliser band colours --- [theme]
+     One hue per band, low to high across the spectrum, so a cap's colour
+     says which band it is before its label is read — the convention of the
+     hardware graphic EQ, whose fader caps were colour-coded by frequency.
+     Colour only: the stem still warms towards `--warning` at the ends of
+     travel, and a custom accent never overrides these (the preamp cap keeps
+     the accent, being no band). Light theme takes the deeper step of each
+     hue, the same correction `--icon-tint-*` makes. */
+  --band-1: #fb7185;
+  --band-2: #fb923c;
+  --band-3: #facc15;
+  --band-4: #a3e635;
+  --band-5: #4ade80;
+  --band-6: #2dd4bf;
+  --band-7: #38bdf8;
+  --band-8: #818cf8;
+  --band-9: #c084fc;
+  --band-10: #f472b6;
+
   /* --- the primary transport key --- [theme]
      The play/pause face is deliberately dark in both themes, with a light
      glyph: it is the one control that is always in the same place, so it is
@@ -232,6 +251,18 @@
      a pastel on white. */
   --icon-tint-l: 56%;
   --icon-tint-c: 0.145;
+
+  /* Band colours, deeper step: the dark-theme hues are pastels on white. */
+  --band-1: #e11d48;
+  --band-2: #ea580c;
+  --band-3: #ca8a04;
+  --band-4: #65a30d;
+  --band-5: #16a34a;
+  --band-6: #0d9488;
+  --band-7: #0284c7;
+  --band-8: #4f46e5;
+  --band-9: #9333ea;
+  --band-10: #db2777;
 
   --border: rgb(10 12 17 / 0.1);
   --border-strong: rgb(10 12 17 / 0.18);

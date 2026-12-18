@@ -8,11 +8,15 @@
    *  builds its coefficients from — see `stores/dsp.svelte.ts`, where that
    *  one duplication is argued for.
    *
-   *  Deliberately not interactive. A curve you can drag is a second way of
-   *  setting the same ten numbers, and the first way is right there under it;
-   *  the roadmap's direct-manipulation curve is a thing to want, and it is a
-   *  thing to want *after* the faders it would have to agree with. It stays a
-   *  readout.
+   *  Draggable, when the caller passes `onBandGain`. A drag sets the gain of
+   *  the band nearest the pointer — there is only one writer (`setBand` in the
+   *  store, shared with the faders), so the two controls cannot disagree about
+   *  the numbers; they differ only in how a hand reaches them. The faders stay
+   *  the keyboard path and the precise path. What a drag cannot do is set the
+   *  *combined* response at the pointer exactly, because ten bells at one
+   *  octave spacing sum — setting the nearest band to the pointer's height is
+   *  the direct-manipulation convention every graphic EQ curve uses, and the
+   *  redrawn curve shows the summed result immediately.
    */
 
   import type { CurvePoint } from '../stores/dsp.svelte';
@@ -25,9 +29,21 @@
     height?: number;
     /** Dim it when the stage it describes is switched off. */
     dimmed?: boolean;
+    /** Band centres in hertz, low to high, that a drag resolves against —
+     *  the effective ones (placed in parametric mode, ISO in graphic). */
+    bandFreqs?: number[];
+    /** Dragging here sets this band's gain. Omit for a plain readout. */
+    onBandGain?: (index: number, db: number) => void;
   }
 
-  let { points, range = 15, height = 92, dimmed = false }: Props = $props();
+  let {
+    points,
+    range = 15,
+    height = 92,
+    dimmed = false,
+    bandFreqs = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+    onBandGain
+  }: Props = $props();
 
   /** The drawing grid. Fixed, with `preserveAspectRatio="none"` and
    *  non-scaling strokes, so the box can be any width without the line
@@ -67,9 +83,69 @@
     { hz: 1000, label: '1K' },
     { hz: 10000, label: '10K' }
   ];
+
+  // --- dragging ----------------------------------------------------------
+
+  let dragging = false;
+
+  function applyDrag(e: PointerEvent) {
+    if (!onBandGain) return;
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const rx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const ry = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    const hz = Math.exp(Math.log(LOW_HZ) + rx * SPAN);
+    const db = (0.5 - ry) * 2 * range;
+
+    // The band nearest in log frequency — the same spacing the drawing and
+    // the faders use, so the hand lands on the band it is over.
+    let nearest = 0;
+    let best = Infinity;
+    for (let i = 0; i < bandFreqs.length; i += 1) {
+      const d = Math.abs(Math.log(hz / (bandFreqs[i] ?? hz)));
+      if (d < best) {
+        best = d;
+        nearest = i;
+      }
+    }
+    onBandGain(nearest, db);
+  }
+
+  function onPointerDown(e: PointerEvent) {
+    if (!onBandGain || e.button !== 0) return;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragging = true;
+    applyDrag(e);
+    e.preventDefault();
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    if (dragging) applyDrag(e);
+  }
+
+  function onPointerUp(e: PointerEvent) {
+    if (!dragging) return;
+    dragging = false;
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      // Already released (pointercancel after capture loss); nothing to undo.
+    }
+  }
 </script>
 
-<div class="curve" class:dimmed style:--h="{height}px">
+<div
+  class="curve"
+  class:dimmed
+  class:draggable={!!onBandGain}
+  style:--h="{height}px"
+  role="group"
+  aria-label="Equaliser response curve. Drag to set the nearest band's gain; the faders are the keyboard equivalent."
+  onpointerdown={onPointerDown}
+  onpointermove={onPointerMove}
+  onpointerup={onPointerUp}
+  onpointercancel={onPointerUp}
+>
   <svg viewBox="0 0 {W} {H}" preserveAspectRatio="none" aria-hidden="true">
     {#each GRID as db (db)}
       <line class="grid" x1="0" y1={y(db)} x2={W} y2={y(db)} vector-effect="non-scaling-stroke" />
@@ -124,6 +200,17 @@
 
   .curve.dimmed {
     opacity: 0.5;
+  }
+
+  .curve.draggable {
+    cursor: grab;
+    /* The drag is the gesture; without this a touch drag scrolls the page
+     * instead of moving a band. */
+    touch-action: none;
+  }
+
+  .curve.draggable:active {
+    cursor: grabbing;
   }
 
   svg {

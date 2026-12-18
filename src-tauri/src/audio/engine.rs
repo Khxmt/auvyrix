@@ -37,13 +37,15 @@ use serde::Serialize;
 
 use super::decoder::{DecodedBlock, Decoder, SourceSpec};
 use super::dsp::crossfade::Fade;
+use super::dsp::replaygain::{effective_gain_db, ReplayGain, ReplayGainTags};
 use super::dsp::{DspChain, DspConfig};
 use super::output::{
     encode_f32_into, encode_i32_into, i32_to_f32, smallest_format_for_bits, AudioSink,
     SampleFormat, StreamFormat,
 };
-use super::resample::LinearResampler;
+use super::resample::WindowedSincResampler;
 use super::ring::{self, Producer};
+use crate::library::tags as library_tags;
 
 /// How much audio the ring holds. Long enough to absorb a slow decode or a
 /// scheduling hiccup, short enough that a seek does not have to discard much.
@@ -108,6 +110,14 @@ pub struct TrackSnapshot {
     /// Significant bits, or 0 for a lossy codec.
     pub bit_depth: u32,
     pub codec: String,
+    /// The file's declared ReplayGain track gain in decibels, as written.
+    /// `None` when undeclared — a fact about the file, reported whether or
+    /// not ReplayGain mode is on. What is *applied* is `replay_gain_db` on
+    /// the snapshot below, and the two differ whenever the mode is off, the
+    /// other mode is in use, a preamp is set, or clipping prevention caps it.
+    pub replay_gain_track_db: Option<f32>,
+    /// The file's declared ReplayGain album gain in decibels, as written.
+    pub replay_gain_album_db: Option<f32>,
 }
 
 /// One coalesced view of engine state, emitted to the webview at ~60 Hz.
@@ -131,6 +141,16 @@ pub struct EngineSnapshot {
     /// Exclusive is not bit-perfect (the depth may have been widened, or
     /// the DSP chain engaged); this only says the mixer was bypassed.
     pub exclusive: bool,
+    /// The ReplayGain actually applied to the track being decoded, in
+    /// decibels, after mode, preamp and the clipping cap. `None` when nothing
+    /// is applied: mode off, or the file declares no gain for the mode.
+    /// An engine-reported fact like `device_rate` — the UI displays it and
+    /// must never compute it from the tags on `track`.
+    ///
+    /// Like `source_spec`, this describes the track being *decoded*, which
+    /// runs ahead of the shown track by up to a ring of audio across a
+    /// gapless or crossfade boundary.
+    pub replay_gain_db: Option<f32>,
     pub track: Option<TrackSnapshot>,
 }
 
@@ -208,6 +228,11 @@ struct SharedState {
     device_rate: AtomicU32,
     device_bits: AtomicU32,
     exclusive: AtomicBool,
+    /// Applied ReplayGain in thousandths of a decibel, or `i32::MIN` for
+    /// "nothing applied". An integer milli-unit rather than an atomic float
+    /// (there is no stable `AtomicF32`): a decibel is a display value here,
+    /// and a thousandth of one is far finer than anything shown.
+    replay_gain_milli_db: std::sync::atomic::AtomicI32,
     track: Mutex<Option<TrackSnapshot>>,
 }
 
@@ -226,6 +251,7 @@ impl SharedState {
             device_rate: AtomicU32::new(0),
             device_bits: AtomicU32::new(0),
             exclusive: AtomicBool::new(false),
+            replay_gain_milli_db: std::sync::atomic::AtomicI32::new(i32::MIN),
             track: Mutex::new(None),
         }
     }
@@ -240,6 +266,14 @@ impl SharedState {
             device_rate: self.device_rate.load(Ordering::Relaxed),
             device_bits: self.device_bits.load(Ordering::Relaxed),
             exclusive: self.exclusive.load(Ordering::Relaxed),
+            replay_gain_db: {
+                let milli = self.replay_gain_milli_db.load(Ordering::Relaxed);
+                if milli == i32::MIN {
+                    None
+                } else {
+                    Some(milli as f32 / 1000.0)
+                }
+            },
             track: self.track.lock().clone(),
         }
     }
@@ -345,7 +379,7 @@ struct Worker {
     next_decoder: Option<Decoder>,
     next_path: Option<PathBuf>,
     current_path: PathBuf,
-    resampler: Option<LinearResampler>,
+    resampler: Option<WindowedSincResampler>,
     device_format: Option<StreamFormat>,
     /// Spec of the track being *decoded* (may be ahead of the shown track
     /// for the ring-tail's worth of audio after a gapless swap).
@@ -355,6 +389,18 @@ struct Worker {
     /// device. Neutral by default, and a genuine bypass while it is — see
     /// [`DspChain::is_bypass`], which the bit-perfect claim reads.
     dsp: DspChain,
+    /// The current track's ReplayGain stage: applied to this path's decoded
+    /// floats immediately before `dsp`, so the chain works on the levelled
+    /// signal. Owned here rather than by the chain because a crossfade's
+    /// incoming side needs its own — see `dsp::replaygain`.
+    replay_gain: ReplayGain,
+    /// The decoded track's declared ReplayGain values, read when it was
+    /// opened. Kept so a settings change can re-derive the gain for the track
+    /// actually playing without re-reading the file.
+    replay_tags: ReplayGainTags,
+    /// The pre-opened next track's declared values, read in `set_next` when
+    /// its decoder was opened, for the same reason.
+    next_replay_tags: ReplayGainTags,
     /// The incoming track and the curve, while a crossfade is in flight.
     crossfade: Option<Crossfade>,
     /// Device-format floats decoded ahead of the current track: what the
@@ -424,7 +470,16 @@ struct Crossfade {
     decoder: Decoder,
     spec: SourceSpec,
     path: PathBuf,
-    resampler: LinearResampler,
+    /// The incoming track's own ReplayGain stage, applied in `fill` before
+    /// the mix — the outgoing track's gain must not be applied to it, nor
+    /// its gain to the outgoing side. Becomes the main stage in
+    /// `finish_crossfade`, ramp state included.
+    replay_gain: ReplayGain,
+    /// The incoming track's declared values, kept for the same reason the
+    /// worker keeps its own: a settings change mid-fade re-derives from
+    /// these rather than re-reading the file.
+    replay_tags: ReplayGainTags,
+    resampler: WindowedSincResampler,
     fade: Fade,
     /// Device-format floats decoded but not yet mixed.
     ready: Vec<f32>,
@@ -456,6 +511,9 @@ impl Worker {
             device_format: None,
             source_spec: None,
             dsp: DspChain::new(),
+            replay_gain: ReplayGain::new(),
+            replay_tags: ReplayGainTags::default(),
+            next_replay_tags: ReplayGainTags::default(),
             crossfade: None,
             carry: Vec::new(),
             mapped: Vec::new(),
@@ -556,7 +614,13 @@ impl Worker {
         self.pending.clear();
         self.pending_at = 0;
 
-        let track = track_snapshot(path, &spec);
+        // The gain this file declares, read here on the engine thread: the
+        // file actually playing is the authority, indexed or not, so the
+        // library's copy is never consulted for playback.
+        self.replay_tags = library_tags::replay_gain(path);
+        self.refresh_replay_gain(true);
+
+        let track = track_snapshot(path, &spec, &self.replay_tags);
         self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
         *self.shared.track.lock() = Some(track);
 
@@ -604,6 +668,10 @@ impl Worker {
         self.carry.clear();
         self.decoder_eof = false;
         self.dsp.reset();
+        self.replay_gain.reset();
+        self.replay_tags = ReplayGainTags::default();
+        self.next_replay_tags = ReplayGainTags::default();
+        self.shared.replay_gain_milli_db.store(i32::MIN, Ordering::Relaxed);
 
         *self.shared.track.lock() = None;
         self.shared.position_ms.store(0, Ordering::Relaxed);
@@ -683,8 +751,12 @@ impl Worker {
         self.carry.clear();
         self.decoder_eof = false;
         self.dsp.reset();
+        // Same track, new stream: the gain does not change, but the stage was
+        // re-prepared for the reopened rate, so arrive at once rather than
+        // walking from wherever it was.
+        self.refresh_replay_gain(true);
         if let Some(spec) = self.source_spec.clone() {
-            let track = track_snapshot(&self.current_path.clone(), &spec);
+            let track = track_snapshot(&self.current_path.clone(), &spec, &self.replay_tags);
             *self.shared.track.lock() = Some(track);
         }
         self.shared.position_ms.store((reached * 1000.0) as u64, Ordering::Relaxed);
@@ -827,6 +899,12 @@ impl Worker {
             self.maybe_begin_crossfade(fmt, &spec);
 
             if self.decoder_eof {
+                // The resampler's delayed tail first: those frames still have
+                // to pass through the tempo stage, whose own tail is what
+                // `flush_dsp_tail` pushes out after them.
+                if self.flush_resampler_tail(fmt) {
+                    return true;
+                }
                 if self.flush_dsp_tail(fmt) {
                     return true;
                 }
@@ -876,6 +954,7 @@ impl Worker {
                 && fmt.channels == spec.channels
                 && self.volume == 1.0
                 && self.dsp.is_bypass()
+                && self.replay_gain.is_bypass()
                 && self.crossfade.is_none()
                 && self.pending.is_empty();
 
@@ -925,6 +1004,10 @@ impl Worker {
                 // crossfade can borrow the rest of `self` while they work on
                 // it. A `Vec` swap, not a copy.
                 let mut produced = std::mem::take(&mut self.chain);
+                // This track's gain, applied to this track alone, before the
+                // other side of a crossfade is mixed in: the incoming side
+                // already carries its own (see `Crossfade::fill`).
+                self.replay_gain.process(&mut produced);
                 self.mix_crossfade(&mut produced, fmt);
                 self.encode_device_floats(&mut produced, fmt);
                 produced.clear();
@@ -980,6 +1063,11 @@ impl Worker {
         tail.clear();
         let produced = self.dsp.flush(&mut tail) > 0;
         if produced {
+            // The tail is still this track, so it takes this track's gain —
+            // applied here rather than before the chain only because the
+            // flush comes out of the chain; a constant gain commutes with
+            // every stage after it, the tempo tail's own walk included.
+            self.replay_gain.process(&mut tail);
             if self.volume != 1.0 {
                 for sample in tail.iter_mut() {
                     *sample *= self.volume;
@@ -987,6 +1075,30 @@ impl Worker {
             }
             encode_f32_into(&tail, fmt.format, &mut self.encoded);
             self.pending.extend_from_slice(&self.encoded);
+        }
+        tail.clear();
+        self.chain = tail;
+        produced
+    }
+
+    /// Push out the frames the resampler is still holding at the end of a
+    /// track. Returns whether anything came out.
+    ///
+    /// The resampler emits with its kernel half-width of latency, so at EOF
+    /// the last fraction of a millisecond of the track is still in its
+    /// buffer. Flushed here — through ReplayGain, the crossfade mix if one is
+    /// running, and the chain — rather than dropped, which would truncate
+    /// every converted track. `flush` is idempotent, so calling this on
+    /// every EOF pass is safe.
+    fn flush_resampler_tail(&mut self, fmt: StreamFormat) -> bool {
+        let Some(resampler) = self.resampler.as_mut() else { return false };
+        let mut tail = std::mem::take(&mut self.chain);
+        tail.clear();
+        let produced = resampler.flush(&mut tail);
+        if produced {
+            self.replay_gain.process(&mut tail);
+            self.mix_crossfade(&mut tail, fmt);
+            self.encode_device_floats(&mut tail, fmt);
         }
         tail.clear();
         self.chain = tail;
@@ -1027,7 +1139,8 @@ impl Worker {
         let decoder = self.next_decoder.take().expect("checked above");
         let next_spec = decoder.spec().clone();
         let path = self.next_path.take().unwrap_or_default();
-        let resampler = LinearResampler::new(fmt.channels, next_spec.sample_rate, fmt.sample_rate);
+        let resampler =
+            WindowedSincResampler::new(fmt.channels, next_spec.sample_rate, fmt.sample_rate);
 
         // The incoming track's own time starts here, at the first sample of
         // it that anybody hears. What the *screen* says changes later — see
@@ -1040,10 +1153,27 @@ impl Worker {
             "crossfade started"
         );
 
+        // The incoming track enters at its own level from its first sample:
+        // it starts under the outgoing track at the bottom of an equal-power
+        // curve, so there is no step for a ramp to soften, and by the time
+        // the curve hands it the whole signal it has long settled.
+        let cfg = self.dsp.config();
+        let mut incoming_gain = ReplayGain::new();
+        incoming_gain.prepare(fmt.sample_rate, fmt.channels);
+        incoming_gain.set_target_db(effective_gain_db(
+            cfg.replay_gain_mode,
+            cfg.replay_gain_preamp_db,
+            cfg.replay_gain_prevent_clipping,
+            &self.next_replay_tags,
+        ));
+        incoming_gain.snap_to_target();
+
         self.crossfade = Some(Crossfade {
             decoder,
             spec: next_spec,
             path,
+            replay_gain: incoming_gain,
+            replay_tags: self.next_replay_tags,
             resampler,
             fade: Fade::new(frames),
             ready: Vec::new(),
@@ -1119,6 +1249,13 @@ impl Worker {
         self.source_spec = Some(crossfade.spec);
         self.decoder = Some(crossfade.decoder);
         self.resampler = Some(crossfade.resampler);
+        // The incoming side's stage becomes the main one, ramp state and all:
+        // it has been applying this track's gain since the fade began, and
+        // the blocks already decoded past the fade's end carry it. The
+        // `carry` below is encoded without the stage for exactly that reason.
+        self.replay_tags = crossfade.replay_tags;
+        self.replay_gain = crossfade.replay_gain;
+        self.refresh_replay_gain(false);
 
         // The screen changes over here, at the end of the fade, and not at the
         // start of it where the incoming track's audio actually began.
@@ -1136,7 +1273,7 @@ impl Worker {
         // in, which is exactly how far into it the listener is.
         if let Some(spec) = self.source_spec.as_ref() {
             self.boundary_pushed = Some(self.pushed);
-            self.pending_shown = Some(track_snapshot(&self.current_path, spec));
+            self.pending_shown = Some(track_snapshot(&self.current_path, spec, &self.replay_tags));
         }
         // Whatever it had decoded past the end of the fade: encoded first,
         // before anything else is pulled from the decoder it came from.
@@ -1226,7 +1363,12 @@ impl Worker {
         // A crossfade is two tracks added together, which is processing by
         // any definition — so the claim comes off for the length of the
         // transition and goes back on by itself when it ends.
-        let dsp_bypass = self.dsp.is_bypass() && self.crossfade.is_none();
+        // ReplayGain's bypass joins the chain's: a settled-at-unity stage over
+        // an untagged file is a genuine bypass, but a stage walking towards a
+        // tagged gain — or settled on one — is scaling samples, and the claim
+        // must wait for it either way.
+        let dsp_bypass =
+            self.dsp.is_bypass() && self.replay_gain.is_bypass() && self.crossfade.is_none();
         let active = match &self.source_spec {
             Some(spec) => bit_perfect_active(
                 capable,
@@ -1251,7 +1393,48 @@ impl Worker {
     /// things it rests on.
     fn set_dsp(&mut self, config: DspConfig) {
         self.dsp.set_config(config);
+        // The ReplayGain target is derived from the chain's settings plus the
+        // playing file's tags, so it is re-derived here rather than stored in
+        // the config: the same settings mean a different gain on every track.
+        self.refresh_replay_gain(false);
+        if let Some(crossfade) = self.crossfade.as_mut() {
+            let cfg = self.dsp.config();
+            let effective = effective_gain_db(
+                cfg.replay_gain_mode,
+                cfg.replay_gain_preamp_db,
+                cfg.replay_gain_prevent_clipping,
+                &crossfade.replay_tags,
+            );
+            crossfade.replay_gain.set_target_db(effective);
+        }
         self.publish_bit_perfect();
+    }
+
+    /// Point the current track's ReplayGain stage at the gain the current
+    /// settings produce for it, and publish that gain as an engine fact.
+    ///
+    /// `instant` arrives rather than ramps: at a load, a seek or a format
+    /// switch there is no previous audio sounding for a ramp to protect, and
+    /// the first samples of a track should already be at its level. At a
+    /// gapless boundary the walk runs, because the outgoing tail may still
+    /// be in the ring when the new track's first block is encoded.
+    fn refresh_replay_gain(&mut self, instant: bool) {
+        let cfg = self.dsp.config();
+        let effective = effective_gain_db(
+            cfg.replay_gain_mode,
+            cfg.replay_gain_preamp_db,
+            cfg.replay_gain_prevent_clipping,
+            &self.replay_tags,
+        );
+        self.replay_gain.set_target_db(effective);
+        if instant {
+            self.replay_gain.snap_to_target();
+        }
+        let milli = match effective {
+            Some(db) => (db * 1000.0).round() as i32,
+            None => i32::MIN,
+        };
+        self.shared.replay_gain_milli_db.store(milli, Ordering::Relaxed);
     }
 
     /// Apply new output settings. With a track loaded, reopen the stream
@@ -1273,6 +1456,7 @@ impl Worker {
         let Some(path) = path else {
             self.next_path = None;
             self.next_decoder = None;
+            self.next_replay_tags = ReplayGainTags::default();
             return;
         };
         if path == self.current_path {
@@ -1290,8 +1474,13 @@ impl Worker {
                     tracing::warn!(path = %path.display(), "next track has an unusable spec; ignoring it");
                     self.next_path = None;
                     self.next_decoder = None;
+                    self.next_replay_tags = ReplayGainTags::default();
                     return;
                 }
+                // Read now, alongside opening the decoder: the transition
+                // that consumes these runs inside the decode loop, where a
+                // file read for tags would stall the ring refill.
+                self.next_replay_tags = library_tags::replay_gain(&path);
                 self.next_path = Some(path);
                 self.next_decoder = Some(decoder);
             }
@@ -1299,6 +1488,7 @@ impl Worker {
                 tracing::warn!(path = %path.display(), error = %e, "could not pre-open the next track");
                 self.next_path = None;
                 self.next_decoder = None;
+                self.next_replay_tags = ReplayGainTags::default();
             }
         }
     }
@@ -1319,11 +1509,28 @@ impl Worker {
         let spec = next.spec().clone();
         let path = self.next_path.take().unwrap_or_default();
 
+        // The old resampler's delayed tail belongs to the old track and is
+        // encoded into `pending` before the swap replaces it — otherwise a
+        // converted track would lose its last fraction of a millisecond at
+        // every boundary. (On the decode-loop path this already ran at EOF;
+        // `flush` is idempotent, so running it here covers the pump path too.)
+        self.flush_resampler_tail(devfmt);
+
         // Snapshot the boundary before any frame of the new track is pushed:
-        // everything already pushed belongs to the old track.
-        self.boundary_pushed = Some(self.pushed);
+        // everything already pushed belongs to the old track — including the
+        // flushed tail above, which is in `pending` but not yet counted in
+        // `pushed`, so it is added here.
+        let pending_frames =
+            ((self.pending.len() - self.pending_at) / devfmt.frame_bytes().max(1)) as u64;
+        self.boundary_pushed = Some(self.pushed + pending_frames);
         self.boundary_source = self.source_pushed;
-        self.pending_shown = Some(track_snapshot(&path, &spec));
+        // The incoming track's tags become the current ones, and its gain is
+        // walked to over the usual ramp: the outgoing tail may still be
+        // sounding from the ring when the new track's first block encodes.
+        self.replay_tags = self.next_replay_tags;
+        self.next_replay_tags = ReplayGainTags::default();
+        self.refresh_replay_gain(false);
+        self.pending_shown = Some(track_snapshot(&path, &spec, &self.replay_tags));
 
         self.current_path = path;
         self.source_spec = Some(spec.clone());
@@ -1332,7 +1539,7 @@ impl Worker {
         // a different rate (shared mode), and carrying the old ratio would
         // retune the whole track.
         self.resampler =
-            Some(LinearResampler::new(devfmt.channels, spec.sample_rate, devfmt.sample_rate));
+            Some(WindowedSincResampler::new(devfmt.channels, spec.sample_rate, devfmt.sample_rate));
         self.eof = false;
         self.decoder_eof = false;
         true
@@ -1370,7 +1577,13 @@ impl Worker {
         self.pending.clear();
         self.pending_at = 0;
 
-        let track = track_snapshot(&path, &spec);
+        // The stream was torn down to switch clocks, so there is no tail for
+        // a ramp to protect: arrive at this track's gain in its first sample.
+        self.replay_tags = self.next_replay_tags;
+        self.next_replay_tags = ReplayGainTags::default();
+        self.refresh_replay_gain(true);
+
+        let track = track_snapshot(&path, &spec, &self.replay_tags);
         self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
         *self.shared.track.lock() = Some(track);
 
@@ -1496,7 +1709,7 @@ impl Worker {
                     self.sink = Some(sink);
                     self.producer = Some(producer);
                     self.device_format = Some(negotiated);
-                    self.resampler = Some(LinearResampler::new(
+                    self.resampler = Some(WindowedSincResampler::new(
                         negotiated.channels,
                         spec.sample_rate,
                         negotiated.sample_rate,
@@ -1505,6 +1718,7 @@ impl Worker {
                     // per sample rate, so the chain is sized here, with the
                     // stream, and never from the block loop.
                     self.dsp.prepare(negotiated.sample_rate, negotiated.channels);
+                    self.replay_gain.prepare(negotiated.sample_rate, negotiated.channels);
                     self.publish_output_facts();
                     return Ok(negotiated);
                 }
@@ -1601,6 +1815,9 @@ impl Crossfade {
                 }
             }
 
+            // This track's gain before it joins the mix: the outgoing side
+            // carries its own, applied in `decode_into_pending`.
+            self.replay_gain.process(&mut self.chain);
             self.ready.extend_from_slice(&self.chain);
         }
     }
@@ -1680,7 +1897,7 @@ fn to_device_floats(
     src: &[f32],
     src_channels: u16,
     device_format: StreamFormat,
-    resampler: &mut LinearResampler,
+    resampler: &mut WindowedSincResampler,
     mapped: &mut Vec<f32>,
     chain: &mut Vec<f32>,
 ) {
@@ -1689,7 +1906,11 @@ fn to_device_floats(
 }
 
 /// Snapshot for a path/spec pair (phase 3 fills artist/album from tags).
-fn track_snapshot(path: &std::path::Path, spec: &SourceSpec) -> TrackSnapshot {
+fn track_snapshot(
+    path: &std::path::Path,
+    spec: &SourceSpec,
+    replay_tags: &ReplayGainTags,
+) -> TrackSnapshot {
     TrackSnapshot {
         path: path.display().to_string(),
         title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown").to_string(),
@@ -1701,6 +1922,8 @@ fn track_snapshot(path: &std::path::Path, spec: &SourceSpec) -> TrackSnapshot {
         sample_rate: spec.sample_rate,
         bit_depth: spec.bit_depth,
         codec: spec.codec.to_uppercase(),
+        replay_gain_track_db: replay_tags.track_gain_db,
+        replay_gain_album_db: replay_tags.album_gain_db,
     }
 }
 
@@ -2275,6 +2498,52 @@ mod null_and_gapless {
             checked += 1;
         }
         assert!(checked > 1000, "the pattern gave too few loud samples to judge by");
+    }
+
+    /// ReplayGain engaged on an untagged file applies nothing.
+    ///
+    /// A WAV written by the fixture carries no ReplayGain tags, so Track mode
+    /// must resolve to no gain at all — not to the preamp alone, and not to
+    /// the album numbers' absence filled in with a guess. The render is the
+    /// source sample for sample, and the snapshot says the same thing the
+    /// samples do: no declared gain (`replay_gain_track_db`), none applied
+    /// (`replay_gain_db`). The tagged-file direction is covered where the
+    /// gain is computed and ramped (`dsp::replaygain`) and where tags are
+    /// read (`library::tags`); no fixture here can carry both decodable
+    /// audio and a tag.
+    #[test]
+    fn replaygain_on_an_untagged_file_is_the_identity() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source_path = dir.path().join("source.wav");
+        let out_path = dir.path().join("rendered.wav");
+        let frames = 44_100 / 2;
+        write_pattern_wav(&source_path, 44_100, 2, 16, frames);
+
+        let engine = Engine::spawn_with_file_sink(out_path.clone());
+        engine.send(EngineCommand::SetVolume(1.0)).expect("sending SetVolume");
+        engine
+            .send(EngineCommand::SetDsp(DspConfig {
+                replay_gain_mode: crate::audio::dsp::replaygain::ReplayGainMode::Track,
+                replay_gain_preamp_db: 3.0,
+                ..DspConfig::default()
+            }))
+            .expect("sending SetDsp");
+        engine.send(EngineCommand::Load { path: source_path, play: true }).expect("sending Load");
+
+        let playing = wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .expect("the track never loaded");
+        let track = playing.track.as_ref().expect("a loaded engine reports its track");
+        assert_eq!(track.replay_gain_track_db, None, "the fixture declares no gain");
+        assert_eq!(playing.replay_gain_db, None, "no tag means nothing applied, preamp included");
+
+        wait_for(&engine, Duration::from_secs(30), |s| s.state == PlayState::Stopped)
+            .expect("the render never finished");
+        drop(engine);
+
+        let (_rate, _channels, _bits, data) = read_output_wav(&out_path);
+        let expected = expected_samples(16, frames as usize * 2);
+        let rendered = output_samples(&data, 16);
+        assert_eq!(rendered, expected, "an untagged file must render untouched");
     }
 
     /// A crossfade renders as an overlap, not as a join.

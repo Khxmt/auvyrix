@@ -58,6 +58,18 @@ pub struct Library {
     /// Dropping the watcher unsubscribes, so replacing the roots means
     /// replacing what is in here.
     watcher: Mutex<Option<watcher::LibraryWatcher>>,
+    /// The roots the next scan must cover. A scan snapshots its roots when it
+    /// starts; a folder added *during* one lands here instead, and the scan
+    /// worker loops to cover it rather than the add being refused (or, worse,
+    /// persisted but never scanned until the next manual rescan).
+    desired_roots: Mutex<Vec<PathBuf>>,
+    /// Set when a scan was asked for while the worker was busy; the worker
+    /// clears it and runs again with [`Self::desired_roots`].
+    scan_pending: Mutex<bool>,
+    /// Whether the scan worker thread exists. Claimed with a swap in
+    /// `start_scan` rather than read-then-spawn, so two callers cannot both
+    /// conclude no scan is running and start two workers on the same rows.
+    scan_worker_active: std::sync::atomic::AtomicBool,
 }
 
 impl Library {
@@ -83,6 +95,9 @@ impl Library {
             cache_dir: cache_dir.to_path_buf(),
             scan: Arc::new(scanner::ScanState::default()),
             watcher: Mutex::new(None),
+            desired_roots: Mutex::new(Vec::new()),
+            scan_pending: Mutex::new(false),
+            scan_worker_active: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -135,6 +150,9 @@ impl Library {
             cache_dir: cache_dir.to_path_buf(),
             scan: Arc::new(scanner::ScanState::default()),
             watcher: Mutex::new(None),
+            desired_roots: Mutex::new(Vec::new()),
+            scan_pending: Mutex::new(false),
+            scan_worker_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -187,50 +205,96 @@ impl Library {
 
     /// Start a scan of `roots` on a worker thread.
     ///
-    /// Returns `Err` when one is already running: two scanners would compete
-    /// for the same rows, and a user double-clicking Rescan should get one
-    /// scan and a clear answer, not two.
+    /// Asking while a scan runs is not an error: the newest roots are
+    /// remembered and the worker runs once more when it finishes. That is the
+    /// difference between a folder added mid-scan being *scanned* and being
+    /// silently persisted-but-unscanned — and it is what lets adding several
+    /// folders in one gesture start exactly one extra pass rather than
+    /// failing on the second folder. Returns `Err` only when no roots were
+    /// given at all.
     pub fn start_scan(self: &Arc<Self>, roots: Vec<PathBuf>) -> Result<(), String> {
         if roots.is_empty() {
             return Err("no music folders are configured".into());
         }
-        if self.scan.is_running() {
-            return Err("a scan is already running".into());
+        *self.desired_roots.lock() = roots;
+
+        // Claim the worker slot. Whoever loses the swap coalesces into the
+        // pending flag instead of spawning a second scanner on the same rows.
+        if self.scan_worker_active.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            *self.scan_pending.lock() = true;
+            return Ok(());
         }
 
         let library = Arc::clone(self);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("auvyrix-library-scan".into())
-            .spawn(move || {
-                // The scan thread owns its own connection: `Connection` is not
-                // `Sync`, and holding the query mutex for a whole scan would
-                // freeze the UI's reads for minutes.
-                let mut conn = match db::open(&library.db_path) {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        tracing::error!(error = %e, "scan could not open the database");
-                        return;
-                    }
-                };
-                match scanner::scan(&mut conn, &roots, &library.cache_dir, &library.scan) {
-                    Ok(summary) => tracing::info!(
-                        files = summary.files_seen,
-                        written = summary.tracks_written,
-                        removed = summary.tracks_removed,
-                        truncated = summary.truncated,
-                        "library scan finished"
-                    ),
-                    Err(e) => tracing::warn!(error = %e, "library scan ended early"),
-                }
-            })
-            .map_err(|e| e.to_string())?;
+            .spawn(move || library.scan_worker());
+        if let Err(e) = spawned {
+            self.scan_worker_active.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(e.to_string());
+        }
 
         Ok(())
+    }
+
+    /// The scan worker: one connection, then as many passes over
+    /// `desired_roots` as were asked for while the previous pass ran.
+    fn scan_worker(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+
+        // The scan thread owns its own connection: `Connection` is not
+        // `Sync`, and holding the query mutex for a whole scan would freeze
+        // the UI's reads for minutes.
+        let mut conn = match db::open(&self.db_path) {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::error!(error = %e, "scan could not open the database");
+                self.scan_worker_active.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
+
+        loop {
+            *self.scan_pending.lock() = false;
+            let roots = self.desired_roots.lock().clone();
+            if roots.is_empty() {
+                break;
+            }
+            match scanner::scan(&mut conn, &roots, &self.cache_dir, &self.scan) {
+                Ok(summary) => tracing::info!(
+                    files = summary.files_seen,
+                    written = summary.tracks_written,
+                    removed = summary.tracks_removed,
+                    truncated = summary.truncated,
+                    videos_skipped = summary.videos_skipped,
+                    "library scan finished"
+                ),
+                Err(e) => tracing::warn!(error = %e, "library scan ended early"),
+            }
+            if !*self.scan_pending.lock() {
+                break;
+            }
+        }
+
+        // Release the slot, then re-check pending: a request that swapped the
+        // slot to `true` between the loop's last check and this store sets
+        // pending and spawns nothing, so whichever side sees it costs one
+        // more pass — and the CAS here is what stops both sides running one.
+        self.scan_worker_active.store(false, Ordering::SeqCst);
+        if *self.scan_pending.lock()
+            && self
+                .scan_worker_active
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            self.scan_worker();
+        }
     }
 
     /// Watch `roots` and rescan after each quiet burst of changes. Replaces
     /// any previous watch; an empty list just stops watching.
     pub fn watch_roots(self: &Arc<Self>, roots: Vec<PathBuf>) {
+        *self.desired_roots.lock() = roots.clone();
         if roots.is_empty() {
             *self.watcher.lock() = None;
             return;
@@ -240,8 +304,9 @@ impl Library {
         let scan_roots = roots.clone();
         let watcher = watcher::watch(&roots, move || {
             let Some(library) = weak.upgrade() else { return };
-            // A rescan refused because one is already running is the right
-            // outcome: that scan will see these changes.
+            // A rescan asked for while one is running coalesces into a
+            // follow-up pass (see `start_scan`), so a burst of filesystem
+            // events during a scan still ends with the changes indexed.
             if let Err(e) = library.start_scan(scan_roots.clone()) {
                 tracing::debug!(reason = %e, "watch-triggered rescan skipped");
             }

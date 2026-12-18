@@ -18,7 +18,36 @@
 //! rather than being folded back down the spectrum — see
 //! [`Coefficients::peaking`].
 
+use serde::{Deserialize, Serialize};
+
 use super::biquad::{Biquad, Coefficients};
+
+/// Which centres and Qs the sections use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EqMode {
+    /// The ISO octave centres at [`BAND_Q`], whatever per-band values are
+    /// stored. The shipped default, and what a settings file written before
+    /// parametric mode existed loads as.
+    #[default]
+    Graphic,
+    /// Each band's own stored frequency and Q, for placing a section on the
+    /// problem frequency rather than the nearest octave.
+    Parametric,
+}
+
+/// Range a parametric band centre may be placed in, in hertz. The top is
+/// still subject to the coefficient guard: a centre the rate cannot carry
+/// becomes a pass-through (see [`Coefficients::peaking`]).
+pub const MIN_FREQ_HZ: f32 = 20.0;
+pub const MAX_FREQ_HZ: f32 = 20_000.0;
+
+/// Range a parametric band Q may be set in. 0.2 is a shelf-like swell over
+/// several octaves; 18 is a surgical notch that rings for a noticeable
+/// fraction of a second. Past either end the control stops meaning what the
+/// label says.
+pub const MIN_Q: f32 = 0.2;
+pub const MAX_Q: f32 = 18.0;
 
 /// How many bands the equaliser has. The UI draws exactly this many faders.
 pub const BANDS: usize = 10;
@@ -40,6 +69,8 @@ pub const MAX_GAIN_DB: f32 = 12.0;
 pub struct Equalizer {
     sections: Vec<Biquad>,
     gains: [f32; BANDS],
+    freqs: [f32; BANDS],
+    qs: [f32; BANDS],
     preamp_db: f32,
     preamp: f32,
     rate: u32,
@@ -58,6 +89,8 @@ impl Equalizer {
         Self {
             sections: (0..BANDS).map(|_| Biquad::new()).collect(),
             gains: [0.0; BANDS],
+            freqs: BAND_FREQS,
+            qs: [BAND_Q; BANDS],
             preamp_db: 0.0,
             preamp: 1.0,
             rate: 0,
@@ -88,11 +121,22 @@ impl Equalizer {
         }
     }
 
-    /// Apply new band gains and preamp, ramping onto them.
-    pub fn set(&mut self, enabled: bool, preamp_db: f32, gains: &[f32; BANDS]) {
+    /// Apply new band gains, centres, Qs and preamp, ramping onto them.
+    /// Centres and Qs are the *effective* ones — the caller resolves graphic
+    /// vs parametric mode into arrays — so a mode switch is just a retune.
+    pub fn set(
+        &mut self,
+        enabled: bool,
+        preamp_db: f32,
+        gains: &[f32; BANDS],
+        freqs: &[f32; BANDS],
+        qs: &[f32; BANDS],
+    ) {
         self.enabled = enabled;
         self.preamp_db = preamp_db;
         self.gains = *gains;
+        self.freqs = *freqs;
+        self.qs = *qs;
         self.preamp = if enabled { db_to_linear(preamp_db) } else { 1.0 };
         self.retune(false);
     }
@@ -126,7 +170,7 @@ impl Equalizer {
         for (i, section) in self.sections.iter_mut().enumerate() {
             let gain =
                 if self.enabled { self.gains[i].clamp(-MAX_GAIN_DB, MAX_GAIN_DB) } else { 0.0 };
-            let c = Coefficients::peaking(self.rate as f32, BAND_FREQS[i], BAND_Q, gain);
+            let c = Coefficients::peaking(self.rate as f32, self.freqs[i], self.qs[i], gain);
             if immediate {
                 section.set_now(c);
             } else {
@@ -176,7 +220,7 @@ mod tests {
     fn a_flat_equaliser_passes_samples_through_untouched() {
         let mut eq = Equalizer::new();
         eq.prepare(48_000, 2);
-        eq.set(true, 0.0, &[0.0; BANDS]);
+        eq.set(true, 0.0, &[0.0; BANDS], &BAND_FREQS, &[BAND_Q; BANDS]);
         assert!(eq.is_bypass());
 
         let source = sine(48_000, 1000.0);
@@ -189,7 +233,7 @@ mod tests {
     fn a_disabled_equaliser_is_bypass_whatever_its_gains_are() {
         let mut eq = Equalizer::new();
         eq.prepare(48_000, 2);
-        eq.set(false, 6.0, &[9.0; BANDS]);
+        eq.set(false, 6.0, &[9.0; BANDS], &BAND_FREQS, &[BAND_Q; BANDS]);
         assert!(eq.is_bypass());
     }
 
@@ -204,7 +248,7 @@ mod tests {
             eq.prepare(rate, 1);
             // `prepare` after `set` would ramp; this is the settled path, so
             // the measurement is of the filter and not of the ramp.
-            eq.set(true, 0.0, &gains);
+            eq.set(true, 0.0, &gains, &BAND_FREQS, &[BAND_Q; BANDS]);
             eq.prepare(rate, 1);
 
             let source = sine(rate, BAND_FREQS[index]);
@@ -226,7 +270,7 @@ mod tests {
     fn the_preamp_scales_the_whole_signal() {
         let mut eq = Equalizer::new();
         eq.prepare(48_000, 1);
-        eq.set(true, -6.0, &[0.0; BANDS]);
+        eq.set(true, -6.0, &[0.0; BANDS], &BAND_FREQS, &[BAND_Q; BANDS]);
         assert!(!eq.is_bypass());
 
         let mut buf = vec![0.5_f32; 128];
@@ -242,16 +286,50 @@ mod tests {
         gains[9] = 12.0;
         let mut eq = Equalizer::new();
         eq.prepare(8000, 1);
-        eq.set(true, 0.0, &gains);
+        eq.set(true, 0.0, &gains, &BAND_FREQS, &[BAND_Q; BANDS]);
         eq.prepare(8000, 1);
         assert!(eq.is_bypass(), "an unrepresentable band must not filter anything");
+    }
+
+    #[test]
+    fn a_parametric_band_boosts_at_its_placed_centre_not_the_octave_one() {
+        // Band 5 is the 1 kHz graphic band. Placed at 300 Hz with a narrow Q
+        // and boosted, it must move a 300 Hz sine by the boost and leave a
+        // 1 kHz sine (now over two octaves away) essentially alone — the
+        // whole point of placing the band yourself.
+        let rate = 48_000;
+        let mut gains = [0.0; BANDS];
+        gains[5] = 8.0;
+        let mut freqs = BAND_FREQS;
+        freqs[5] = 300.0;
+        let mut qs = [BAND_Q; BANDS];
+        qs[5] = 4.0;
+
+        let mut eq = Equalizer::new();
+        eq.prepare(rate, 1);
+        eq.set(true, 0.0, &gains, &freqs, &qs);
+        eq.prepare(rate, 1);
+
+        for (freq, want_boost) in [(300.0, 8.0), (1000.0, 0.0)] {
+            let source = sine(rate, freq);
+            let mut buf = source.clone();
+            eq.process(&mut buf, 1);
+            let moved = level_db(&buf[2000..]) - level_db(&source[2000..]);
+            assert!(
+                (moved - want_boost).abs() < 1.0,
+                "{freq} Hz moved by {moved:+.2} dB, wanted {want_boost:+} dB"
+            );
+            // Re-prepare settled between measurements so the second sine is
+            // measured on the same settled filter, not a ringing first one.
+            eq.prepare(rate, 1);
+        }
     }
 
     #[test]
     fn nothing_in_the_chain_produces_a_non_finite_sample() {
         let mut eq = Equalizer::new();
         eq.prepare(44_100, 2);
-        eq.set(true, 12.0, &[12.0; BANDS]);
+        eq.set(true, 12.0, &[12.0; BANDS], &BAND_FREQS, &[BAND_Q; BANDS]);
         let mut buf: Vec<f32> = (0..4410).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
         eq.process(&mut buf, 2);
         assert!(buf.iter().all(|s| s.is_finite()));

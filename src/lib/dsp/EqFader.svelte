@@ -13,10 +13,18 @@
    *  the absence of one. Growing out of the centre, flat is ten dark tracks
    *  and every lit pixel is something somebody asked for.
    *
-   *  The colour runs from the accent to the theme's warning as the gain
+   *  The index stripe across the cap's centre wears its band's colour
+   *  (`--band-1` … `--band-10`, low to high across the spectrum — the
+   *  colour-coded index of a hardware graphic EQ), so which band a cap
+   *  belongs to reads before its label does. Only the stripe: the cap itself
+   *  is the neutral moulded dark of the panel's other controls, because ten
+   *  caps in ten full-strength hues is a toy, and the stripe is where the
+   *  value is read off the scale anyway. The stem
+   *  runs from that colour towards the theme's warning as the gain
    *  approaches the ends, which is the one place a fader can say "this is a
    *  lot" without a label: ±12 dB of boost on a loud master is going to need
-   *  the preamp or the limiter.
+   *  the preamp or the limiter. The preamp stripe passes no colour and keeps
+   *  the accent, being no band.
    *
    *  Motion: the cap is placed with `translate` and the stem is scaled, so
    *  dragging never relayouts. Nothing here transitions — the hand supplies
@@ -36,6 +44,8 @@
     /** Longer name for assistive technology, where `31` means nothing. */
     description?: string;
     step?: number;
+    /** Cap colour token, e.g. `var(--band-3)`. Defaults to the accent. */
+    color?: string;
     disabled?: boolean;
     /** Draw it in the muted colour of a stage that is switched off. */
     dimmed?: boolean;
@@ -49,6 +59,7 @@
     label,
     description,
     step = 0.5,
+    color = 'var(--accent)',
     disabled = false,
     dimmed = false
   }: Props = $props();
@@ -74,13 +85,14 @@
   const extent = $derived(Math.abs(shown) / range);
   const positive = $derived(shown >= 0);
 
-  /** The accent until the gain is substantial, then towards the theme's
-   *  warning. Composed from tokens, so a custom accent and both themes come
-   *  out right with no second rule. */
+  /** The band colour until the gain is substantial, then towards the
+   *  theme's warning. Composed from tokens, so a custom accent (the preamp,
+   *  which passes no colour) and both themes come out right with no second
+   *  rule. */
   const tone = $derived.by(() => {
-    if (extent < 0.5) return 'var(--accent)';
+    if (extent < 0.5) return 'var(--band-c)';
     const ramp = Math.round(((extent - 0.5) / 0.5) * 100);
-    return `color-mix(in oklab, var(--accent), var(--warning) ${ramp}%)`;
+    return `color-mix(in oklab, var(--band-c), var(--warning) ${ramp}%)`;
   });
 
   const readout = $derived(
@@ -149,6 +161,7 @@
   style:--h="{height}px"
   style:--f={fraction}
   style:--tone={tone}
+  style:--band-c={color}
 >
   <div
     bind:this={el}
@@ -173,6 +186,8 @@
     onkeydown={onKeyDown}
   >
     <div class="groove"></div>
+    <div class="ticks left" aria-hidden="true"></div>
+    <div class="ticks right" aria-hidden="true"></div>
     <div class="midline"></div>
     <div class="stem" class:up={positive} style:--extent={extent}></div>
     <div class="cap"></div>
@@ -218,20 +233,52 @@
     cursor: default;
   }
 
-  /* The slot the cap runs in: a groove cut into the panel, which is the
-     inverse of the raised face the cap wears. */
+  /* The slot the cap runs in: a groove milled into the panel, which is the
+     inverse of the raised cap — deep shadow at the top of the cut, a hair of
+     light along its floor, as a real slot catches light. */
   .groove {
     position: absolute;
     left: 50%;
     top: 0;
-    width: 7px;
+    width: 9px;
     height: 100%;
     translate: -50% 0;
     border-radius: var(--r-full);
-    background: var(--bg-sunken);
+    background-color: var(--bg-sunken);
+    background-image: linear-gradient(
+      90deg,
+      rgb(0 0 0 / 0.35),
+      transparent 30%,
+      transparent 70%,
+      rgb(0 0 0 / 0.35)
+    );
     box-shadow:
-      inset 0 1px 2px rgb(var(--shadow-color) / calc(0.6 * var(--shadow-strength))),
-      inset 0 -1px 0 rgb(255 255 255 / 0.06);
+      inset 0 2px 4px rgb(var(--shadow-color) / calc(0.65 * var(--shadow-strength))),
+      inset 0 -1px 0 rgb(255 255 255 / 0.07);
+  }
+
+  /* Scale ticks either side of the slot, a quarter of the travel apart —
+     the printed scale on a hardware EQ's panel. Static background, so a
+     drag over them costs no layout. */
+  .ticks {
+    position: absolute;
+    top: 0;
+    width: 6px;
+    height: 100%;
+    pointer-events: none;
+    background-image: repeating-linear-gradient(
+      180deg,
+      var(--border-strong) 0 1px,
+      transparent 1px 25%
+    );
+  }
+
+  .ticks.left {
+    left: 1px;
+  }
+
+  .ticks.right {
+    right: 1px;
   }
 
   /* Where flat is. The one reference mark a graphic EQ needs: every cap
@@ -252,14 +299,14 @@
     position: absolute;
     left: 50%;
     top: 50%;
-    width: 7px;
+    width: 9px;
     height: 50%;
     translate: -50% 0;
     transform-origin: top center;
     scale: 1 var(--extent);
     border-radius: var(--r-full);
     background: currentColor;
-    box-shadow: 0 0 7px currentColor;
+    box-shadow: 0 0 6px currentColor;
   }
 
   .stem.up {
@@ -267,35 +314,75 @@
     transform-origin: bottom center;
   }
 
-  /* The cap: a raised key, lit from above, standing proud of the groove. */
+  /* The cap: a chunky thumb of moulded plastic on a stem, lit from above —
+     the hardware fader cap, not a button. Three things sell the depth and
+     none of them moves: a face that lightens towards the top edge and
+     darkens towards the bottom, grip ridges pressed across the face, and a
+     solid darker edge cast 3px below the body (the cap's own thickness)
+     over a soft shadow on the panel. The white/black mixes are shading of
+     the body colour, in the same spirit as `--ctl-rim`'s literal white rim:
+     a raised edge is lit from above in both themes.
+
+     The body is `--ctl-primary-bg`, the one token that is dark in both
+     themes, because the band's colour belongs to the index stripe and not
+     to the whole cap — see `.cap::after`. */
   .cap {
     position: absolute;
     left: 50%;
     top: 0;
-    width: 28px;
-    height: 34px;
+    width: 30px;
+    height: 26px;
     /* `--f` is 0 at the bottom and 1 at the top; the cap's own height is
        taken off so the travel is the track and not the track plus a cap. */
-    translate: -50% calc((1 - var(--f)) * (var(--h) - 34px));
-    border-radius: 11px;
+    translate: -50% calc((1 - var(--f)) * (var(--h) - 26px));
+    border-radius: 5px;
     background-color: var(--ctl-primary-bg);
-    background-image: var(--ctl-primary-face);
-    box-shadow: var(--ctl-primary-rim), var(--ctl-lift);
+    background-image:
+      repeating-linear-gradient(
+        180deg,
+        transparent 0 4px,
+        rgb(0 0 0 / 0.16) 4px 5px,
+        rgb(255 255 255 / 0.12) 5px 6px
+      ),
+      linear-gradient(
+        180deg,
+        color-mix(in oklab, var(--ctl-primary-bg) 52%, #ffffff),
+        var(--ctl-primary-bg) 48%,
+        color-mix(in oklab, var(--ctl-primary-bg) 65%, #000000)
+      );
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.5),
+      inset 0 -2px 3px rgb(var(--shadow-color) / calc(0.45 * var(--shadow-strength))),
+      inset 2px 0 3px -1px rgb(0 0 0 / 0.3),
+      inset -2px 0 3px -1px rgb(0 0 0 / 0.3),
+      0 3px 0 color-mix(in oklab, var(--ctl-primary-bg) 55%, #000000),
+      0 6px 10px rgb(var(--shadow-color) / calc(0.5 * var(--shadow-strength)));
     pointer-events: none;
   }
 
-  /* The index line across the cap, the same white mark the knobs carry. */
+  /* The index stripe across the centre of the cap: the band's colour, and
+     the only place it appears on the cap. This is the line the value is
+     actually read off against the scale, so it is the one part of the cap
+     that has to be found at a glance — and a coloured inlay in a dark cap
+     is far easier to find than a dark cap in a coloured one.
+
+     Shaded as an inlay sitting in a cut: the light it displaces caught on
+     the lower edge, shadow across the top of the channel, and a little of
+     its own colour thrown onto the plastic around it. */
   .cap::after {
     content: "";
     position: absolute;
     left: 50%;
     top: 50%;
-    width: 13px;
-    height: 2.5px;
+    width: 17px;
+    height: 3px;
     translate: -50% -50%;
     border-radius: var(--r-full);
-    background: var(--ctl-primary-fg);
-    opacity: 0.9;
+    background: var(--band-c);
+    box-shadow:
+      inset 0 1px 1px rgb(0 0 0 / 0.4),
+      0 1px 0 rgb(255 255 255 / 0.22),
+      0 0 6px color-mix(in oklab, var(--band-c) 55%, transparent);
   }
 
   .label {
@@ -314,7 +401,7 @@
   }
 
   .value.lit {
-    color: var(--text-muted);
+    color: var(--band-c);
   }
 
   .track:focus-visible {

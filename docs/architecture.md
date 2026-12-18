@@ -185,8 +185,10 @@ src-tauri/src/
                  limiter.rs feed-forward peak limiter
                  tempo.rs  WSOLA time-stretch (speed without pitch)
                  crossfade.rs equal-power curve for track transitions
-                 replaygain.rs                                       (ahead)
-    spectrum.rs  FFT taps for the visualiser                         (phase 5)
+                 replaygain.rs per-track gain from the file's tags, applied by
+                 the engine ahead of the chain (crossfade sides each carry
+                 their own into the mix)
+    spectrum.rs  FFT taps for the visualiser                         (planned)
   library/
     mod.rs       list_folder (unindexed browse) + the Library handle
     db.rs        SQLite schema, migrations, queries, FTS5 search

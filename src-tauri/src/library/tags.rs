@@ -23,6 +23,8 @@ use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
 
+use crate::audio::dsp::replaygain::ReplayGainTags;
+
 /// Revision of this reader, stored on every row it writes.
 ///
 /// The scanner decides a file needs re-reading from its size and mtime, which
@@ -44,7 +46,10 @@ use lofty::tag::ItemKey;
 ///   320px thumbnail, for the player screen. Tag output does not change; the
 ///   bump exists because the scanner only touches a file's art when it
 ///   re-reads the file, and existing libraries hold only 320px files.
-pub const TAG_REV: i64 = 2;
+/// - **3** — ReplayGain track/album gains and peaks are read. Existing rows
+///   hold NULL in the new columns until their file is re-read, which is
+///   exactly what the bump causes.
+pub const TAG_REV: i64 = 3;
 
 /// Longest tag string kept. Well past any real title; short enough that a
 /// hostile file cannot grow the database or the UI with one field.
@@ -83,6 +88,10 @@ pub struct TrackTags {
     /// Short lowercase name, from the container rather than the extension
     /// where the two disagree.
     pub codec: String,
+    /// The file's declared ReplayGain values: gains in decibels, peaks as
+    /// linear sample magnitudes. Each independently optional — a tagger
+    /// writes what it measured, and nothing is inferred from a sibling.
+    pub replay_gain: ReplayGainTags,
     pub art: Option<Vec<u8>>,
 }
 
@@ -147,6 +156,8 @@ fn read_inner(path: &Path) -> Result<TrackTags, lofty::error::LoftyError> {
             .and_then(year_from_text)
             .or_else(|| tag.get_string(ItemKey::RecordingDate).and_then(year_from_text))
     });
+
+    out.replay_gain = replay_gain_from(&sources);
 
     // First picture only, and only if it is a plausible size. A file may carry
     // a dozen (front, back, every booklet page); the library shows one.
@@ -271,6 +282,66 @@ fn first<T>(
     read: impl Fn(&lofty::tag::Tag) -> Option<T>,
 ) -> Option<T> {
     sources.iter().find_map(|tag| read(tag))
+}
+
+/// The ReplayGain values across all of a file's tags, field by field, like
+/// every other field here.
+fn replay_gain_from(sources: &[&lofty::tag::Tag]) -> ReplayGainTags {
+    ReplayGainTags {
+        track_gain_db: first(sources, |tag| {
+            tag.get_string(ItemKey::ReplayGainTrackGain).and_then(replay_gain_db_from_text)
+        }),
+        track_peak: first(sources, |tag| {
+            tag.get_string(ItemKey::ReplayGainTrackPeak).and_then(replay_peak_from_text)
+        }),
+        album_gain_db: first(sources, |tag| {
+            tag.get_string(ItemKey::ReplayGainAlbumGain).and_then(replay_gain_db_from_text)
+        }),
+        album_peak: first(sources, |tag| {
+            tag.get_string(ItemKey::ReplayGainAlbumPeak).and_then(replay_peak_from_text)
+        }),
+    }
+}
+
+/// Read only the ReplayGain values from `path`.
+///
+/// The engine calls this when a track loads: it needs the gain for the file
+/// actually playing — indexed or not — and must not pay for a full tag read
+/// (properties, artwork bytes) to get four short strings. Properties are
+/// switched off for the same reason. An unreadable file gets the defaults,
+/// which is to say no gain, which is to say unity: a tag failure must never
+/// stop music from playing.
+pub fn replay_gain(path: &Path) -> ReplayGainTags {
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(1024);
+    match probe_file(path, options) {
+        Ok(file) => replay_gain_from(&tag_sources(&file)),
+        Err(_) => ReplayGainTags::default(),
+    }
+}
+
+/// A ReplayGain gain as taggers write it: `-6.12 dB`, `+3.4 dB`, or a bare
+/// number. Anything else — a word, an empty string, a number too large to be
+/// a measurement — is no value. Outlandish-but-finite values are clamped by
+/// the gain maths, not rejected here, so this stays a
+/// parser and that stays the policy.
+fn replay_gain_db_from_text(value: &str) -> Option<f32> {
+    let text = value.trim();
+    let text = text.strip_suffix("dB").or_else(|| text.strip_suffix("db")).unwrap_or(text);
+    let gain: f32 = text.trim().parse().ok()?;
+    gain.is_finite().then_some(gain)
+}
+
+/// A ReplayGain peak as written: a plain positive number. Zero and negative
+/// values are not magnitudes, and a non-number is not a measurement; both
+/// read as absent rather than poisoning the clipping cap.
+/// (Written gain values are clamped in `dsp::replaygain`, where the bound
+/// lives.)
+fn replay_peak_from_text(value: &str) -> Option<f32> {
+    let peak: f32 = value.trim().parse().ok()?;
+    (peak.is_finite() && peak > 0.0).then_some(peak)
 }
 
 /// Parse the container, sniffing it first and falling back to its extension.
@@ -418,6 +489,92 @@ fn mp4_codec_name(path: &Path) -> String {
     }
 }
 
+/// Whether an MP4-family container declares a video track.
+///
+/// `.mp4` names both a music video and an audio-only file (the latter usually
+/// spelled `.m4a`), so the extension alone cannot tell the scanner to skip
+/// videos without also skipping audio it could index. The container can: every
+/// track carries an `hdlr` box in its `mdia`, and a video track's handler type
+/// is `vide` where audio's is `soun`.
+///
+/// This walks box headers only — seeking past `mdat`, never reading it — so a
+/// multi-gigabyte video costs a handful of seeks rather than a read. Box count
+/// and depth are bounded, and anything unparseable answers `false`: an
+/// inconclusive file stays indexed, because skipping playable audio on a guess
+/// is worse than indexing one video whose boxes nobody wrote correctly.
+pub(crate) fn mp4_has_video_track(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn walk(
+        file: &mut std::fs::File,
+        start: u64,
+        end: u64,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if depth > 8 || *budget == 0 {
+            return false;
+        }
+        let mut offset = start;
+        while offset + 8 <= end {
+            *budget -= 1;
+            if *budget == 0 {
+                return false;
+            }
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                return false;
+            }
+            let mut header = [0u8; 8];
+            if file.read_exact(&mut header).is_err() {
+                return false;
+            }
+            let size32 = u64::from(u32::from_be_bytes(header[0..4].try_into().unwrap_or([0; 4])));
+            let box_type = &header[4..8];
+            let (size, header_len) = match size32 {
+                0 => (end - offset, 8u64),
+                1 => {
+                    let mut ext = [0u8; 8];
+                    if file.read_exact(&mut ext).is_err() {
+                        return false;
+                    }
+                    (u64::from_be_bytes(ext), 16u64)
+                }
+                n => (n, 8u64),
+            };
+            if size < header_len {
+                return false;
+            }
+            let box_end = offset.saturating_add(size).min(end);
+            let payload = offset + header_len;
+            let is_container = matches!(
+                box_type,
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf"
+            );
+            if is_container {
+                if walk(file, payload, box_end, depth + 1, budget) {
+                    return true;
+                }
+            } else if box_type == b"hdlr" && payload + 12 <= box_end {
+                // version/flags (4) + pre_defined (4) + handler_type (4).
+                let mut hdlr = [0u8; 12];
+                if file.seek(SeekFrom::Start(payload)).is_ok()
+                    && file.read_exact(&mut hdlr).is_ok()
+                    && &hdlr[8..12] == b"vide"
+                {
+                    return true;
+                }
+            }
+            offset = box_end;
+        }
+        false
+    }
+
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return false };
+    let mut budget = 8192usize;
+    walk(&mut file, 0, len, 0, &mut budget)
+}
+
 /// Title to store when the file has none: the file stem, never the path.
 pub fn title_from_path(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string()
@@ -537,6 +694,15 @@ mod tests {
     /// Built byte by byte rather than checked in as a binary, so what it
     /// contains is readable in the test that depends on it.
     fn mp3_with_two_tags(dir: &Path, v2_artist: &str, v1_year: &str) -> std::path::PathBuf {
+        mp3_with_tags(dir, v2_artist, v1_year, None)
+    }
+
+    fn mp3_with_tags(
+        dir: &Path,
+        v2_artist: &str,
+        v1_year: &str,
+        replay_gain_track: Option<&str>,
+    ) -> std::path::PathBuf {
         let mut bytes: Vec<u8> = Vec::new();
 
         // --- ID3v2.3: one TPE1 (artist) frame and deliberately no date ---
@@ -547,6 +713,20 @@ mod tests {
         body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         body.extend_from_slice(&[0, 0]); // frame flags
         body.extend_from_slice(&payload);
+
+        // Optionally, a TXXX frame carrying REPLAYGAIN_TRACK_GAIN the way the
+        // taggers that write it into MP3s do: encoding byte, description,
+        // NUL, value.
+        if let Some(gain) = replay_gain_track {
+            let mut txxx = vec![0x00];
+            txxx.extend_from_slice(b"REPLAYGAIN_TRACK_GAIN");
+            txxx.push(0);
+            txxx.extend_from_slice(gain.as_bytes());
+            body.extend_from_slice(b"TXXX");
+            body.extend_from_slice(&(txxx.len() as u32).to_be_bytes());
+            body.extend_from_slice(&[0, 0]);
+            body.extend_from_slice(&txxx);
+        }
 
         bytes.extend_from_slice(b"ID3");
         bytes.extend_from_slice(&[3, 0, 0]); // v2.3, no flags
@@ -611,6 +791,42 @@ mod tests {
         let tags = read(&path);
         assert_eq!(tags.artist.as_deref(), Some("The Real Artist"));
         assert_eq!(tags.title.as_deref(), Some("Title"));
+    }
+
+    #[test]
+    fn a_replaygain_gain_is_parsed_as_written_and_unknown_text_is_absent() {
+        assert_eq!(replay_gain_db_from_text("-6.12 dB"), Some(-6.12));
+        assert_eq!(replay_gain_db_from_text("+3.4 dB"), Some(3.4));
+        assert_eq!(replay_gain_db_from_text("  -1.5  "), Some(-1.5));
+        assert_eq!(replay_gain_db_from_text("loud"), None);
+        assert_eq!(replay_gain_db_from_text(""), None);
+        assert_eq!(replay_gain_db_from_text("NaN"), None, "NaN parses in Rust and means nothing");
+
+        assert_eq!(replay_peak_from_text("0.999969"), Some(0.999969));
+        assert_eq!(replay_peak_from_text("0"), None, "zero is not a magnitude");
+        assert_eq!(replay_peak_from_text("-0.5"), None);
+        assert_eq!(replay_peak_from_text("big"), None);
+    }
+
+    #[test]
+    fn replaygain_keys_are_read_through_loftys_mapping() {
+        let tag = tag_with(ItemKey::ReplayGainTrackGain, &["-6.12 dB"]);
+        let tag2 = tag_with(ItemKey::ReplayGainAlbumGain, &["-5.00 dB"]);
+        let values = replay_gain_from(&[&tag, &tag2]);
+        assert_eq!(values.track_gain_db, Some(-6.12));
+        assert_eq!(values.album_gain_db, Some(-5.0));
+        assert_eq!(values.track_peak, None, "nothing was declared, so nothing is invented");
+    }
+
+    /// End to end through a real container: a TXXX frame in an ID3v2.3 tag,
+    /// read back by both the scanner's reader and the engine's.
+    #[test]
+    fn a_replaygain_tag_in_a_real_mp3_reaches_both_readers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_tags(dir.path(), "Unit", "1989", Some("-6.12 dB"));
+
+        assert_eq!(read(&path).replay_gain.track_gain_db, Some(-6.12));
+        assert_eq!(replay_gain(&path).track_gain_db, Some(-6.12));
     }
 
     /// An MP4 container holds AAC or ALAC, and labelling both `aac` made a

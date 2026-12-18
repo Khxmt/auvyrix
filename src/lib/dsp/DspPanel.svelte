@@ -21,19 +21,30 @@
 
   import Icon from '../icons/Icon.svelte';
   import EqCurve from './EqCurve.svelte';
+  import BandSlider from './BandSlider.svelte';
   import EqFader from './EqFader.svelte';
   import Knob from './Knob.svelte';
   import Led from './Led.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { player } from '../stores/player.svelte';
   import {
     BAND_FREQS,
     BAND_LABELS,
+    BAND_Q,
     CROSSFADE_OPTIONS,
+    EQ_MODES,
     EQ_PRESETS,
+    MAX_BAND_FREQ_HZ,
+    MAX_BAND_Q,
     MAX_GAIN_DB,
+    MAX_REPLAY_GAIN_PREAMP_DB,
     MAX_TEMPO,
+    MIN_BAND_FREQ_HZ,
+    MIN_BAND_Q,
     MIN_TEMPO,
+    REPLAY_GAIN_MODES,
     dsp,
+    formatBandFreq,
     formatCrossfade,
     formatDb
   } from '../stores/dsp.svelte';
@@ -75,8 +86,32 @@
   });
 
   function bandLabel(index: number): string {
-    const hz = BAND_FREQS[index] ?? 0;
+    const hz = dsp.effectiveBandFreqs[index] ?? BAND_FREQS[index] ?? 0;
     return hz >= 1000 ? `${hz / 1000} kilohertz` : `${hz} hertz`;
+  }
+
+  /** The band the parametric editor is placing. Panel-local selection, not a
+   *  setting: which band you last touched is not worth persisting. */
+  let selectedBand = $state(5);
+
+  /** Log-scale positions for the editor sliders. Frequency and Q are both
+   *  judged in octaves/ratio, so the slider travels their logarithm and a
+   *  click at the left end means something at 30 Hz and at 3 kHz alike. */
+  const freqRatio = $derived.by(() => {
+    const hz = dsp.bandsFreqHz[selectedBand] ?? 1000;
+    return Math.log(hz / MIN_BAND_FREQ_HZ) / Math.log(MAX_BAND_FREQ_HZ / MIN_BAND_FREQ_HZ);
+  });
+  const qRatio = $derived.by(() => {
+    const q = dsp.bandsQ[selectedBand] ?? BAND_Q;
+    return Math.log(q / MIN_BAND_Q) / Math.log(MAX_BAND_Q / MIN_BAND_Q);
+  });
+
+  function freqFromRatio(v: number): number {
+    return MIN_BAND_FREQ_HZ * (MAX_BAND_FREQ_HZ / MIN_BAND_FREQ_HZ) ** v;
+  }
+
+  function qFromRatio(v: number): number {
+    return MIN_BAND_Q * (MAX_BAND_Q / MIN_BAND_Q) ** v;
   }
 </script>
 
@@ -105,9 +140,84 @@
     <button type="button" class="ghost" onclick={() => dsp.resetAll()}>Reset all</button>
   </header>
 
+  <!-- --- replaygain ----------------------------------------------------- -->
+
+  <section class="block" class:dimmed={dsp.replayGainMode === 'off'}>
+    <div class="block-head">
+      <span class="heading">ReplayGain</span>
+      <span class="reading">
+        {#if player.replayGainDb !== null}
+          Applying {formatDb(player.replayGainDb)} dB
+        {:else if dsp.replayGainMode !== 'off' && player.track}
+          Nothing applied
+        {/if}
+      </span>
+    </div>
+
+    <div class="chips" role="group" aria-label="ReplayGain mode">
+      {#each REPLAY_GAIN_MODES as mode (mode.id)}
+        <button
+          type="button"
+          class="chip"
+          class:on={dsp.replayGainMode === mode.id}
+          aria-pressed={dsp.replayGainMode === mode.id}
+          onclick={() => dsp.setReplayGainMode(mode.id)}
+        >
+          {mode.label}
+        </button>
+      {/each}
+      <button
+        type="button"
+        class="pill"
+        class:on={dsp.replayGainPreventClipping}
+        aria-pressed={dsp.replayGainPreventClipping}
+        onclick={() => dsp.setReplayGainPreventClipping(!dsp.replayGainPreventClipping)}
+        title="Cap the gain so the file's declared peak cannot be driven past full scale"
+      >
+        Prevent clipping
+      </button>
+    </div>
+
+    <div class="knobs">
+      <Knob
+        value={dsp.replayGainPreampDb}
+        onInput={(v) => dsp.setReplayGainPreamp(v)}
+        min={-MAX_REPLAY_GAIN_PREAMP_DB}
+        max={MAX_REPLAY_GAIN_PREAMP_DB}
+        center={0}
+        bipolar
+        step={0.5}
+        size={knobSize}
+        label="RG preamp"
+        format={(v) => `${formatDb(v)} dB`}
+        disabled={!dsp.enabled || dsp.replayGainMode === 'off'}
+      />
+      <p class="note">
+        {#if !player.track}
+          Nothing loaded. The gain a file declares — and the one the engine applies —
+          will be reported here.
+        {:else if player.track.replay_gain_track_db === null && player.track.replay_gain_album_db === null}
+          This file carries no ReplayGain tags, so it plays at unity whatever the mode.
+        {:else}
+          This file declares
+          {#if player.track.replay_gain_track_db !== null}
+            track {formatDb(player.track.replay_gain_track_db)} dB
+          {/if}
+          {#if player.track.replay_gain_track_db !== null && player.track.replay_gain_album_db !== null}
+            ·
+          {/if}
+          {#if player.track.replay_gain_album_db !== null}
+            album {formatDb(player.track.replay_gain_album_db)} dB
+          {/if}
+          . Track evens every track out; Album keeps the balance inside a record.
+        {/if}
+      </p>
+    </div>
+  </section>
+
   <!-- --- equaliser ---------------------------------------------------- -->
 
-  <section class="block" class:dimmed={!dsp.enabled || !dsp.eqEnabled}>
+  <section class="block">
     <div class="block-head">
       <!-- The pill carries the state for assistive technology; the lamp beside
            it is the same fact for the eye, so it is hidden from the former. -->
@@ -138,6 +248,20 @@
         {/each}
       </select>
 
+      <span class="chips inline" role="group" aria-label="Equaliser mode">
+        {#each EQ_MODES as mode (mode.id)}
+          <button
+            type="button"
+            class="chip"
+            class:on={dsp.eqMode === mode.id}
+            aria-pressed={dsp.eqMode === mode.id}
+            onclick={() => dsp.setEqMode(mode.id)}
+          >
+            {mode.label}
+          </button>
+        {/each}
+      </span>
+
       {#if peakWarning}
         <span class="peak" title="The curve's loudest point. Pull the preamp down, or switch the limiter on, if it distorts.">
           Peak {formatDb(dsp.peakDb)} dB
@@ -164,10 +288,13 @@
         {#each BAND_LABELS as label, i (label)}
           <EqFader
             value={dsp.bands[i] ?? 0}
+            color={`var(--band-${i + 1})`}
             onInput={(db) => dsp.setBand(i, db)}
             range={MAX_GAIN_DB}
             height={faderHeight}
-            {label}
+            label={dsp.eqMode === 'parametric'
+              ? formatBandFreq(dsp.effectiveBandFreqs[i] ?? 0)
+              : label}
             description={bandLabel(i)}
             dimmed={!dsp.enabled || !dsp.eqEnabled}
           />
@@ -175,10 +302,56 @@
       </div>
     </div>
 
+    {#if dsp.eqMode === 'parametric'}
+      <div class="band-editor">
+        <div class="chips" role="group" aria-label="Band to place">
+          {#each BAND_LABELS as _chipLabel, i (i)}
+            <button
+              type="button"
+              class="chip"
+              class:on={selectedBand === i}
+              aria-pressed={selectedBand === i}
+              onclick={() => (selectedBand = i)}
+            >
+              {formatBandFreq(dsp.bandsFreqHz[i] ?? 0)}
+            </button>
+          {/each}
+        </div>
+
+        <div class="editor-row">
+          <span class="editor-label">Frequency · band {selectedBand + 1}</span>
+          <BandSlider
+            value={freqRatio}
+            onInput={(v) => dsp.setBandFreq(selectedBand, freqFromRatio(v))}
+            label="Band {selectedBand + 1} frequency"
+            valueText="{formatBandFreq(dsp.bandsFreqHz[selectedBand] ?? 0)} hertz"
+            color={`var(--band-${selectedBand + 1})`}
+            disabled={!dsp.enabled}
+          />
+          <span class="reading">{formatBandFreq(dsp.bandsFreqHz[selectedBand] ?? 0)} Hz</span>
+        </div>
+
+        <div class="editor-row">
+          <span class="editor-label">Q</span>
+          <BandSlider
+            value={qRatio}
+            onInput={(v) => dsp.setBandQ(selectedBand, qFromRatio(v))}
+            label="Band {selectedBand + 1} Q"
+            valueText="Q {(dsp.bandsQ[selectedBand] ?? BAND_Q).toFixed(2)}"
+            color={`var(--band-${selectedBand + 1})`}
+            disabled={!dsp.enabled}
+          />
+          <span class="reading">{(dsp.bandsQ[selectedBand] ?? BAND_Q).toFixed(2)}</span>
+        </div>
+      </div>
+    {/if}
+
     <EqCurve
       points={dsp.curvePoints}
       height={compact ? 68 : 92}
       dimmed={!dsp.enabled || (!dsp.eqEnabled && !dsp.toneEnabled)}
+      bandFreqs={dsp.effectiveBandFreqs}
+      onBandGain={dsp.enabled ? (index, db) => dsp.setBand(index, db) : undefined}
     />
   </section>
 
@@ -400,9 +573,13 @@
     transition: opacity var(--t-fast) var(--ease-out);
   }
 
-  /* A stage that is switched off: visibly out of the path, still usable. */
-  .block.dimmed .bench {
-    opacity: 0.72;
+  /* A stage that is switched off: visibly out of the path, still usable.
+     The heading only. The controls inside a block are told separately — each
+     fader, knob and the curve take their own `dimmed`/`disabled` — and dimming
+     the block as well multiplied the two, which took the faders past the
+     opacity those components use to mean "unavailable". */
+  .block.dimmed .heading {
+    color: var(--text-faint);
   }
 
   .block-head {
@@ -581,6 +758,37 @@
   .step:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  /* --- parametric band editor --- */
+
+  .band-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .chips.inline {
+    /* In the block head, beside the preset selector: same chips, no wrap
+     * allowance needed beyond the head's own. */
+    flex-wrap: nowrap;
+  }
+
+  .editor-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .editor-label {
+    flex: 0 0 128px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .editor-row .reading {
+    flex: 0 0 64px;
+    text-align: right;
   }
 
   /* --- chips --- */

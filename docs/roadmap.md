@@ -369,7 +369,7 @@ turning it on does not interrupt what you are listening to, and clicking a row w
 already on plays *that* row — a shuffle that answers a click with a different track reads as a
 bug in the shuffle.
 
-## Phase 5 — DSP
+## Phase 5 — DSP ✅
 
 - 10-band graphic EQ, 31 Hz – 16 kHz, cascaded RBJ peaking biquads, ±12 dB
 - Parametric mode (per-band frequency / Q / gain)
@@ -379,8 +379,9 @@ bug in the shuffle.
 - Direct-manipulation EQ curve over the band sliders; preset chips
 
 *Done when:* biquad response matches analytic values in tests and the curve drags smoothly.
+**Met.**
 
-**Most of it is in; two bullets are not, and the phase stays unticked.** What is built:
+**All of it is in.** What is built:
 
 - **The chain**, under `audio/dsp/`, between the resampler and the level: tempo, preamp and
   ten octave bands, bass and treble shelves, balance and stereo width, and a peak limiter —
@@ -395,6 +396,36 @@ bug in the shuffle.
   holds across the join. Both tracks have to be on one device clock — an exclusive stream
   cannot change rate under a playing buffer — and a next track at another rate takes the
   existing format-switch path instead.
+- **ReplayGain**, reading the values the file itself declares. Track and album gains and
+  peaks are parsed from the tags lofty already maps (`REPLAYGAIN_*` in Vorbis/FLAC/ID3,
+  the iTunes atoms in MP4), stored by the scanner (schema v5, `TAG_REV` 3), and read
+  again by the engine when a track opens — the file actually playing is the authority,
+  indexed or not. The mode picks track or album gain; a listener preamp rides on top;
+  prevent-clipping caps the result at `1/peak` for the mode in use. No tag for the mode
+  means no gain at all, preamp included. It is a stage of its own in front of the chain
+  rather than inside it, because a crossfade's two sides each carry their own track's
+  gain into the mix; its settled-at-unity bypass joins the chain's in the bit-perfect
+  claim, and its gain changes ramp over ~20 ms like every other level here. The engine
+  reports the gain actually applied on the snapshot (`replay_gain_db`), the declared
+  values ride on the track snapshot, and the panel displays both without computing
+  either.
+- **Parametric mode.** The same ten sections, with each band's centre (20 Hz – 20 kHz,
+  log-placed) and Q (0.2 – 18) its own setting, edited for a selected band under the
+  faders. Graphic mode remains the shipped default and ignores the stored placement
+  rather than erasing it, so switching modes back and forth loses nothing. The engine
+  resolves mode into effective centres/Q before the sections are tuned, and a band the
+  rate cannot carry still becomes a pass-through.
+- **A draggable curve.** Dragging the drawn response sets the gain of the band nearest
+  the pointer, through the same store setter the faders use — one writer, so the two
+  controls cannot disagree. The curve redraws from the same cookbook formulae the
+  engine builds its coefficients from, in whichever mode is active, so what is dragged
+  is the shape being heard. The faders remain the keyboard and precise path.
+- **The windowed-sinc resampler.** Shared mode converts with a Blackman-windowed sinc
+  kernel (16 zero crossings per side, cutoff at the lower rate's Nyquist), holding the
+  passband flat where linear interpolation rolled it off. Emission is delayed by the
+  kernel half-width, which is what keeps block-splitting bit-identical; the engine
+  flushes the tail at EOF and before a gapless swap, so converted tracks lose nothing
+  at their ends. Unit ratio is still an exact bypass.
 - **Honesty**, which is the part that matters: `DspChain::is_bypass` is a third condition in
   `bit_perfect_active`, and it reports false while a filter is still ramping back to flat as
   well as while one is engaged. A crossfade takes the claim off for the length of the
@@ -409,22 +440,24 @@ bug in the shuffle.
   is in the path, and each takes a colour of its own (`ui.led_*` in the settings file). They
   are appearance, not processing — see `docs/settings.md`.
 
-What is not:
-
-- **ReplayGain.** Nothing reads the tags and nothing applies a gain from them.
-- **Parametric mode.** The band centres and Q are fixed; only the gains move.
-- **A draggable curve.** The curve under the faders is a readout. It is drawn from the same
-  cookbook formulae the engine builds its coefficients from, so it is the shape being heard —
-  but dragging it would be a second way of setting the same ten numbers, and it should agree
-  with the first way before it exists.
-- **The windowed-sinc resampler.** Shared mode is still linear interpolation.
-
 Headless: biquad magnitudes are asserted against the analytic figures at every band, gain and
 rate (and every band is checked for pole stability); each stage is asserted to be
 sample-identical when neutral; the chain is asserted not to claim a bypass while ramping; and
 two end-to-end renders through the file sink check that a preamp actually changes the samples
 *and* takes the claim off, and that a crossfade comes out shorter than the two tracks butted
-together by the length of the fade.
+together by the length of the fade. ReplayGain adds its own layer: the gain maths (mode
+selection, preamp, the peak cap, absurd tags) and the ramp are unit-tested, tag parsing is
+tested through a real MP3 carrying a `TXXX` frame, and an untagged file rendered through the
+engine with Track mode engaged is asserted sample-identical to its source with nothing
+reported applied. What no headless fixture can do is render decodable audio that also
+carries ReplayGain tags, so the tagged-file path through the engine to the device is
+verified by the unit layers it composes, not by a render — listening on a tagged library
+remains the check that closes it. Parametric placement is asserted at the placed centre
+(not the octave one) and through settings sanitisation; the resampler asserts unit-ratio
+exactness, block-split identity, flushed tail counts, and a 10 kHz sine keeping its
+amplitude through a 48→44.1 kHz conversion. The curve drag itself is a pointer path with
+no headless harness, so its smoothness is a listening-and-dragging check in the running
+app, like the phase 4 frame rate.
 
 ## Phase 6 — Queue, playlists, OS integration
 

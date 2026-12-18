@@ -40,7 +40,7 @@ carried, and [`docs/architecture.md`](docs/architecture.md) for how the halves f
 | 2 | WASAPI exclusive + bit-perfect path | done |
 | 3 | Library: scan, tags, artwork, search | done |
 | 4 | Player and library UI | built; browse queries measured, frame rate not |
-| 5 | DSP: equalizer, tone, ReplayGain | planned |
+| 5 | DSP: equalizer, tone, ReplayGain | done |
 | 6 | Queue, playlists, OS integration | window half in: mini player, tray, background playback |
 | 7 | Streaming: radio, podcasts, Subsonic, DLNA | planned |
 | 8 | Packaging and release | planned |
@@ -55,10 +55,13 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 - FLAC, ALAC, WAV, AIFF, MP3, AAC, Vorbis
 - Real-time-safe engine: no allocation on the audio callback
 
-**Processing** — phase 5, not built yet
-- 10-band graphic equalizer (31 Hz – 16 kHz) with a direct-manipulation curve
-- Parametric mode, bass/treble shelves, preamp, limiter
-- ReplayGain, crossfade, balance
+**Processing** — phase 5
+- 10-band equalizer (31 Hz – 16 kHz) with presets, a draggable response curve, and a
+  parametric mode placing each band's frequency and Q
+- Bass/treble shelves, preamp, limiter, balance and stereo width, tempo with pitch held
+- ReplayGain from the file's own tags (track or album gain, preamp, clipping prevention)
+- Crossfade between tracks on an equal-power curve; windowed-sinc sample-rate conversion
+  for shared mode
 
 **Appearance**
 - Three interface skins (`aurora`, `deck`, `mono`) selectable at runtime

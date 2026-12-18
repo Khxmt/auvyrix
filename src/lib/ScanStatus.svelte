@@ -18,9 +18,36 @@
   export function scanStatusText(scan: ScanProgress | null): string | null {
     if (!scan?.running) return null;
     const total = scan.files_total;
+    // While walking, the total is still growing: counts say how many files
+    // have been *found*, never "n of m" — m moves, and progress falling
+    // backwards as files are found reads as a bug.
+    if (scan.phase === 'walking') {
+      const folders = scan.dirs_seen ?? 0;
+      const rootNote =
+        (scan.roots_total ?? 0) > 0
+          ? ` — folder ${(scan.roots_done ?? 0) + 1} of ${scan.roots_total}`
+          : '';
+      return `Scanning folders${rootNote} — ${total} files found in ${folders} ${folders === 1 ? 'folder' : 'folders'}`;
+    }
+    if (scan.phase === 'checking') return 'Checking for changes…';
+    if (scan.phase === 'removing') return 'Removing missing files…';
     if (total <= 0) return 'Scanning…';
     const seen = Math.min(scan.files_seen, total);
     return `Scanning — ${seen} of ${total} files`;
+  }
+
+  /** Determinate progress 0..1, or null while the total is still moving
+   *  (the walk) — the bar renders indeterminate then rather than a
+   *  percentage that falls as files are found.
+   *
+   *  A finished scan is determinate at 1 (the bar comes to rest full rather
+   *  than reverting to sweeping), and a cancelled or failed one keeps the
+   *  fraction it reached. */
+  export function scanProgressFraction(scan: ScanProgress | null): number | null {
+    if (!scan || scan.files_total <= 0) return null;
+    if (scan.phase === 'done') return 1;
+    if (scan.phase === 'walking') return null;
+    return Math.min(scan.files_seen, scan.files_total) / scan.files_total;
   }
 </script>
 

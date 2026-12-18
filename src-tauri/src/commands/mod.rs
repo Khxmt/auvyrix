@@ -17,8 +17,8 @@ use crate::library::{self, artwork, db, FolderListing, Library};
 use crate::os::effects::{self, WindowEffectStatus};
 use crate::os::{self, picker, tray};
 use crate::settings::{
-    self, AudioSettings, DspSettings, LyricsSettings, MiniModeId, Settings, UiSettings,
-    WindowSettings,
+    self, AudioSettings, DspSettings, LyricsSettings, MiniModeId, Settings, StreamingSettings,
+    UiSettings, WindowSettings,
 };
 use crate::PlayerControl;
 
@@ -241,6 +241,26 @@ pub fn set_lyrics_settings(
         settings.lyrics = lyrics;
         settings.clone()
     };
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())
+}
+
+/// Replace the streaming settings and persist them: which of the (phase 7,
+/// still placeholder) streaming pages the sidebar shows. Visibility only —
+/// showing a page puts its placeholder in the rail and streams nothing —
+/// so, like the lyrics setter, it goes through its own handler and touches
+/// no window effect.
+#[tauri::command]
+pub fn set_streaming_settings(
+    streaming: StreamingSettings,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<(), String> {
+    let snapshot = {
+        let mut settings = state.lock();
+        settings.streaming = streaming;
+        settings.clone()
+    };
+
     settings::save(&app, &snapshot).map_err(|e| e.to_string())
 }
 
@@ -499,13 +519,133 @@ pub fn library_cancel_scan(library: tauri::State<'_, Arc<Library>>) {
     library.cancel_scan();
 }
 
-/// Add a music folder: persist it, grant the webview read access under it,
-/// re-arm the watch, and scan.
+/// One folder from a batch add that was not added, with the reason — a batch
+/// of five where two are already covered should add the other three and say
+/// so, not fail whole.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedFolder {
+    pub path: String,
+    pub reason: String,
+}
+
+/// What a batch folder add did: the full configured list, what this call
+/// added, and what it skipped (already covered, not a directory, or over the
+/// folder cap).
+#[derive(Debug, Clone, Serialize)]
+pub struct AddFoldersOutcome {
+    pub folders: Vec<String>,
+    pub added: Vec<String>,
+    pub skipped: Vec<SkippedFolder>,
+}
+
+/// The folder cap `settings::LibrarySettings::sanitized` enforces, restated
+/// so a batch add can report what it dropped instead of claiming folders the
+/// settings file will not keep.
+const MAX_LIBRARY_FOLDERS: usize = 64;
+
+/// Split `candidates` into those to add and those already covered.
 ///
-/// The asset-protocol grant is the security-relevant half. The webview can
-/// read files under a configured music folder and nowhere else, so this is
-/// where that boundary is set, and it is set from a path the user typed rather
-/// than from anything the page chose.
+/// Covered means: the folder itself or a folder inside it is configured, or
+/// an earlier candidate in the same batch covers it (adding `C:\Music` and
+/// `C:\Music\Rock` together must not scan Rock twice). Windows paths are
+/// case-insensitive, so `C:\Music` and `c:\music` are one folder scanned
+/// twice — and because `tracks.path` is `UNIQUE` under binary collation, the
+/// second spelling writes a *second row per file*, which then shows as every
+/// track duplicated. Pure (no filesystem), so the batch rules are testable
+/// without directories that only exist on one machine.
+fn plan_additions(
+    configured: &[String],
+    candidates: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<SkippedFolder>) {
+    let mut added: Vec<PathBuf> = Vec::new();
+    let mut added_names: Vec<String> = Vec::new();
+    let mut skipped: Vec<SkippedFolder> = Vec::new();
+
+    for candidate in candidates {
+        let shown = candidate.display().to_string();
+        if configured.len() + added.len() >= MAX_LIBRARY_FOLDERS {
+            skipped.push(SkippedFolder {
+                path: shown,
+                reason: format!(
+                    "the library already holds the maximum of {MAX_LIBRARY_FOLDERS} folders"
+                ),
+            });
+            continue;
+        }
+        if let Some(existing) = root_covering(configured, candidate) {
+            skipped.push(SkippedFolder {
+                path: shown,
+                reason: format!("'{existing}' is already in your library"),
+            });
+            continue;
+        }
+        if let Some(existing) = root_covering(&added_names, candidate) {
+            skipped.push(SkippedFolder {
+                path: shown,
+                reason: format!("already covered by '{existing}' in this batch"),
+            });
+            continue;
+        }
+        added_names.push(shown);
+        added.push(candidate.clone());
+    }
+    (added, skipped)
+}
+
+/// One spelling of a typed path, in the platform's separators — the same
+/// normalisation the scanner applies, so the stored root and the walked paths
+/// agree byte for byte.
+fn typed_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    #[cfg(windows)]
+    {
+        PathBuf::from(trimmed.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(trimmed)
+    }
+}
+
+/// Persist `added`, grant read access under each, re-arm the watch, and start
+/// one scan over every configured root. The asset-protocol grant is the
+/// security-relevant half: the webview can read files under a configured
+/// music folder and nowhere else, so this is where that boundary is set, and
+/// it is set from a path the user typed rather than from anything the page
+/// chose. A scan already running is not an error — `Library::start_scan`
+/// queues a follow-up pass over the new roots.
+fn commit_additions(
+    added: &[PathBuf],
+    app: &tauri::AppHandle,
+    library: &tauri::State<'_, Arc<Library>>,
+    state: &tauri::State<'_, Mutex<Settings>>,
+) -> Result<Vec<String>, String> {
+    let snapshot = {
+        let mut settings = state.lock();
+        for path in added {
+            settings.library.folders.push(path.display().to_string());
+        }
+        settings.library = settings.library.clone().sanitized();
+        settings.clone()
+    };
+    settings::save(app, &snapshot).map_err(|e| e.to_string())?;
+
+    if !added.is_empty() {
+        crate::grant_asset_access(app, added);
+    }
+
+    let roots = roots_of(&snapshot);
+    library.inner().watch_roots(roots.clone());
+    if !added.is_empty() {
+        library.inner().start_scan(roots)?;
+    }
+
+    Ok(snapshot.library.folders)
+}
+
+/// Add a music folder: persist it, grant the webview read access under it,
+/// re-arm the watch, and scan. The Folders view's single-folder add; the
+/// Settings page uses the batch form below.
 #[tauri::command]
 pub fn library_add_folder(
     path: String,
@@ -513,39 +653,61 @@ pub fn library_add_folder(
     library: tauri::State<'_, Arc<Library>>,
     state: tauri::State<'_, Mutex<Settings>>,
 ) -> Result<Vec<String>, String> {
-    let candidate = PathBuf::from(path.trim());
+    let candidate = typed_path(&path);
     if !candidate.is_dir() {
         return Err(format!("'{}' is not a directory", candidate.display()));
     }
 
-    // Refuse a root the library already covers. Windows paths are
-    // case-insensitive, so `C:\Music` and `c:\music` are one folder scanned
-    // twice — and because `tracks.path` is `UNIQUE` under binary collation,
-    // the second spelling writes a *second row per file*, which then shows as
-    // every track duplicated. Nesting is the same mistake one level up: adding
-    // a folder inside a configured root indexes its files again.
     let configured = state.lock().library.folders.clone();
-    if let Some(existing) = root_covering(&configured, &candidate) {
-        return Err(format!("'{existing}' is already in your library"));
+    let (added, skipped) = plan_additions(&configured, std::slice::from_ref(&candidate));
+    if let Some(first) = skipped.into_iter().next() {
+        return Err(first.reason);
     }
 
-    let snapshot = {
-        let mut settings = state.lock();
-        settings.library.folders.push(candidate.display().to_string());
-        settings.library = settings.library.clone().sanitized();
-        settings.clone()
-    };
-    settings::save(&app, &snapshot).map_err(|e| e.to_string())?;
+    commit_additions(&added, &app, &library, &state)
+}
 
-    crate::grant_asset_access(&app, std::slice::from_ref(&candidate));
+/// Add several music folders in one gesture: each is validated and judged on
+/// its own, the survivors are persisted together, and one scan covers the
+/// whole configured list. Adding folders one command at a time would start
+/// (and, before scan queueing, fail on) a scan per folder.
+#[tauri::command]
+pub fn library_add_folders(
+    paths: Vec<String>,
+    app: tauri::AppHandle,
+    library: tauri::State<'_, Arc<Library>>,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<AddFoldersOutcome, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut skipped: Vec<SkippedFolder> = Vec::new();
+    for raw in &paths {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let candidate = typed_path(raw);
+        if !candidate.is_dir() {
+            skipped.push(SkippedFolder {
+                path: candidate.display().to_string(),
+                reason: format!("'{}' is not a directory", candidate.display()),
+            });
+            continue;
+        }
+        candidates.push(candidate);
+    }
 
-    let roots = roots_of(&snapshot);
-    library.inner().watch_roots(roots.clone());
-    // A new folder is the one case where a refused scan is worth reporting:
-    // the user asked for it explicitly.
-    library.inner().start_scan(roots)?;
+    let configured = state.lock().library.folders.clone();
+    let (added, mut covered) = plan_additions(&configured, &candidates);
+    skipped.append(&mut covered);
 
-    Ok(snapshot.library.folders)
+    let added_names: Vec<String> = added.iter().map(|p| p.display().to_string()).collect();
+    let folders = commit_additions(&added, &app, &library, &state)?;
+    // `sanitized` is the last word on the cap; report only what survived it.
+    let added_names: Vec<String> = added_names
+        .into_iter()
+        .filter(|name| folders.iter().any(|f| f.eq_ignore_ascii_case(name)))
+        .collect();
+
+    Ok(AddFoldersOutcome { folders, added: added_names, skipped })
 }
 
 /// Remove a music folder and forget its tracks.
@@ -922,6 +1084,38 @@ mod tests {
         // Adding the parent is legitimate: it indexes more, not the same twice.
         let roots = vec![r"C:\Users\me\Music\Rock".to_string()];
         assert_eq!(root_covering(&roots, Path::new(r"C:\Users\me\Music")), None);
+    }
+
+    /// A batch add judges each folder against the configured list *and*
+    /// against the batch itself: `Music` and `Music\Rock` together scan Rock
+    /// once, and the covered one is reported rather than failing the batch.
+    #[test]
+    fn a_batch_add_covers_nested_folders_within_itself() {
+        let configured = vec![r"D:\Tunes".to_string()];
+        let candidates = vec![
+            PathBuf::from(r"C:\Music"),
+            PathBuf::from(r"C:\Music\Rock"),
+            PathBuf::from(r"d:\tunes"),
+            PathBuf::from(r"E:\Elsewhere"),
+        ];
+
+        let (added, skipped) = plan_additions(&configured, &candidates);
+
+        assert_eq!(added, vec![PathBuf::from(r"C:\Music"), PathBuf::from(r"E:\Elsewhere")]);
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(skipped[0].reason.contains("in this batch"), "{skipped:?}");
+        assert!(skipped[1].reason.contains("already in your library"), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_batch_add_stops_at_the_folder_cap_and_says_so() {
+        let configured: Vec<String> =
+            (0..MAX_LIBRARY_FOLDERS).map(|i| format!(r"C:\F{i}")).collect();
+        let (added, skipped) = plan_additions(&configured, &[PathBuf::from(r"C:\OneTooMany")]);
+
+        assert!(added.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].reason.contains("maximum"), "{skipped:?}");
     }
 
     #[test]

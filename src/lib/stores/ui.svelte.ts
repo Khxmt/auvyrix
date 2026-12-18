@@ -15,7 +15,7 @@ export type ViewId =
 
 /** A Settings sub-page. Settings is a root list of categories that drill into
  *  one of these; null is the list itself. */
-export type SettingsPageId = 'look' | 'lyrics' | 'audio' | 'library' | 'dsp';
+export type SettingsPageId = 'look' | 'lyrics' | 'audio' | 'library' | 'streaming' | 'dsp';
 
 class UiState {
   /** Active library view in the main content area. */

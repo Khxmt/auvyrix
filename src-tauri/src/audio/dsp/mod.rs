@@ -3,9 +3,14 @@
 //! all.
 //!
 //! ```text
-//!  decoder ─▶ channel map ─▶ resample ─▶ [ tempo ─▶ preamp+EQ ─▶ tone
+//!  decoder ─▶ channel map ─▶ resample ─▶ replaygain ─▶ [ tempo ─▶ preamp+EQ ─▶ tone
 //!                                          ─▶ balance+width ─▶ limiter ] ─▶ volume ─▶ device
 //! ```
+//!
+//! ReplayGain is applied by the engine immediately before this chain rather
+//! than inside it — see `replaygain` for why (a crossfade's two sides each
+//! carry their own track's gain into the mix). Its bypass is joined to this
+//! chain's in the bit-perfect claim all the same.
 //!
 //! The order is not arbitrary:
 //!
@@ -45,6 +50,7 @@ pub mod biquad;
 pub mod crossfade;
 pub mod eq;
 pub mod limiter;
+pub mod replaygain;
 pub mod stereo;
 pub mod tempo;
 pub mod tone;
@@ -78,6 +84,17 @@ pub struct DspConfig {
     pub preamp_db: f32,
     /// Band gains in decibels, low to high, ±[`eq::MAX_GAIN_DB`].
     pub bands_db: [f32; BANDS],
+    /// Graphic or parametric: whether the sections sit on the ISO centres at
+    /// [`eq::BAND_Q`] or on each band's stored frequency/Q below. The stored
+    /// values are kept (and round-trip) in graphic mode too, so switching
+    /// modes never destroys a placement.
+    pub eq_mode: eq::EqMode,
+    /// Per-band centre frequencies in hertz, low to high. Only heard in
+    /// parametric mode; clamped to [`eq::MIN_FREQ_HZ`]..=[`eq::MAX_FREQ_HZ`].
+    pub bands_freq_hz: [f32; BANDS],
+    /// Per-band Q factors. Only heard in parametric mode; clamped to
+    /// [`eq::MIN_Q`]..=[`eq::MAX_Q`].
+    pub bands_q: [f32; BANDS],
     /// Whether the bass and treble shelves are in the path.
     pub tone_enabled: bool,
     /// Low-shelf gain in decibels, ±[`tone::MAX_GAIN_DB`].
@@ -94,6 +111,17 @@ pub struct DspConfig {
     pub tempo: f32,
     /// Crossfade length in milliseconds; 0 is off.
     pub crossfade_ms: u32,
+    /// Which of the file's declared ReplayGain gains to apply. See
+    /// [`replaygain::ReplayGainMode`]; `Off` is the shipped default.
+    pub replay_gain_mode: replaygain::ReplayGainMode,
+    /// The listener's own offset on top of the declared gain, in decibels,
+    /// ±[`replaygain::MAX_PREAMP_DB`]. Only ever applied together with a
+    /// declared gain — an untagged file gets no gain at all, preamp included.
+    pub replay_gain_preamp_db: f32,
+    /// Cap the applied gain so the declared peak cannot be driven past full
+    /// scale. On by default: a correction that clips is worse than the
+    /// loudness problem it was fixing.
+    pub replay_gain_prevent_clipping: bool,
 }
 
 impl Default for DspConfig {
@@ -110,6 +138,9 @@ impl Default for DspConfig {
             eq_enabled: false,
             preamp_db: 0.0,
             bands_db: [0.0; BANDS],
+            eq_mode: eq::EqMode::Graphic,
+            bands_freq_hz: eq::BAND_FREQS,
+            bands_q: [eq::BAND_Q; BANDS],
             tone_enabled: false,
             bass_db: 0.0,
             treble_db: 0.0,
@@ -118,6 +149,9 @@ impl Default for DspConfig {
             stereo_expand: 0.0,
             tempo: 1.0,
             crossfade_ms: 0,
+            replay_gain_mode: replaygain::ReplayGainMode::Off,
+            replay_gain_preamp_db: 0.0,
+            replay_gain_prevent_clipping: true,
         }
     }
 }
@@ -149,7 +183,34 @@ impl DspConfig {
         if self.crossfade_ms != 0 {
             self.crossfade_ms = self.crossfade_ms.clamp(crossfade::MIN_MS, crossfade::MAX_MS);
         }
+        self.replay_gain_preamp_db = clamp(self.replay_gain_preamp_db, replaygain::MAX_PREAMP_DB);
+        // Parametric placement: a non-finite value falls back to that band's
+        // graphic centre/Q rather than to a bound — a hand-edited file with
+        // one bad entry should lose one band's placement, not pin it to
+        // 20 Hz or Q 0.2, which are both audible surprises.
+        for i in 0..BANDS {
+            self.bands_freq_hz[i] = if self.bands_freq_hz[i].is_finite() {
+                self.bands_freq_hz[i].clamp(eq::MIN_FREQ_HZ, eq::MAX_FREQ_HZ)
+            } else {
+                eq::BAND_FREQS[i]
+            };
+            self.bands_q[i] = if self.bands_q[i].is_finite() {
+                self.bands_q[i].clamp(eq::MIN_Q, eq::MAX_Q)
+            } else {
+                eq::BAND_Q
+            };
+        }
         self
+    }
+
+    /// The centres and Qs the sections actually use under this config: the
+    /// stored placement in parametric mode, the canonical graphic ones
+    /// otherwise.
+    fn effective_freqs_qs(&self) -> ([f32; BANDS], [f32; BANDS]) {
+        match self.eq_mode {
+            eq::EqMode::Graphic => (eq::BAND_FREQS, [eq::BAND_Q; BANDS]),
+            eq::EqMode::Parametric => (self.bands_freq_hz, self.bands_q),
+        }
     }
 
     /// Length of a crossfade in device frames, or 0 when it is off.
@@ -174,12 +235,19 @@ impl DspConfig {
         let eq_flat =
             !self.eq_enabled || (self.preamp_db == 0.0 && self.bands_db.iter().all(|g| *g == 0.0));
         let tone_flat = !self.tone_enabled || (self.bass_db == 0.0 && self.treble_db == 0.0);
+        // ReplayGain: judged on the values alone, an engaged mode is not
+        // neutral even before any file is loaded, because whether it changes
+        // samples depends on the next track's tags — which settings cannot
+        // know. Erring towards "engaged" here is the honest direction: it is
+        // the claim the badge rests on.
+        let replay_gain_flat = self.replay_gain_mode == replaygain::ReplayGainMode::Off;
         eq_flat
             && tone_flat
             && !self.limiter
             && self.balance == 0.0
             && self.stereo_expand == 0.0
             && self.tempo == 1.0
+            && replay_gain_flat
     }
 }
 
@@ -329,7 +397,14 @@ impl DspChain {
     /// and `is_bypass` can stay a question about the stages themselves.
     fn apply(&mut self) {
         let on = self.config.enabled;
-        self.eq.set(on && self.config.eq_enabled, self.config.preamp_db, &self.config.bands_db);
+        let (freqs, qs) = self.config.effective_freqs_qs();
+        self.eq.set(
+            on && self.config.eq_enabled,
+            self.config.preamp_db,
+            &self.config.bands_db,
+            &freqs,
+            &qs,
+        );
         self.tone.set(on && self.config.tone_enabled, self.config.bass_db, self.config.treble_db);
         self.limiter.set(on && self.config.limiter);
         self.stereo.set(
@@ -371,6 +446,9 @@ mod tests {
             eq_enabled: true,
             preamp_db: -6.0,
             bands_db: [9.0; BANDS],
+            eq_mode: eq::EqMode::Parametric,
+            bands_freq_hz: [220.0; BANDS],
+            bands_q: [4.0; BANDS],
             tone_enabled: true,
             bass_db: 9.0,
             treble_db: -9.0,
@@ -379,6 +457,9 @@ mod tests {
             stereo_expand: 0.8,
             tempo: 1.5,
             crossfade_ms: 4000,
+            replay_gain_mode: replaygain::ReplayGainMode::Album,
+            replay_gain_preamp_db: 2.5,
+            replay_gain_prevent_clipping: true,
         };
         assert!(config.is_neutral());
 
@@ -404,6 +485,20 @@ mod tests {
             DspConfig { stereo_expand: 0.3, ..Default::default() },
             DspConfig { tempo: 1.25, ..Default::default() },
         ];
+
+        // ReplayGain is not in these: it is applied by the engine ahead of
+        // the chain (see `replaygain`), so the chain's own bypass stays true
+        // under an engaged mode and it is the engine joining the two bypasses
+        // that ends the bit-perfect claim. `is_neutral` still reports the
+        // settings as engaged, which is the settings-side half of that.
+        for mode in [replaygain::ReplayGainMode::Track, replaygain::ReplayGainMode::Album] {
+            let config = DspConfig { replay_gain_mode: mode, ..Default::default() };
+            assert!(!config.is_neutral(), "{config:?} should not be neutral");
+            let mut chain = DspChain::new();
+            chain.prepare(48_000, 2);
+            chain.set_config(config);
+            assert!(chain.is_bypass(), "the chain itself is untouched by ReplayGain");
+        }
 
         for config in cases {
             assert!(!config.is_neutral(), "{config:?} should not be neutral");
@@ -459,6 +554,20 @@ mod tests {
             stereo_expand: 3.0,
             tempo: 100.0,
             crossfade_ms: 999_999,
+            replay_gain_preamp_db: -99.0,
+            bands_freq_hz: [
+                0.0,
+                999_999.0,
+                f32::NAN,
+                f32::INFINITY,
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+            ],
+            bands_q: [0.0, 999.0, f32::NAN, f32::INFINITY, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
             ..Default::default()
         }
         .sanitized();
@@ -471,6 +580,17 @@ mod tests {
         assert_eq!(config.stereo_expand, 1.0);
         assert_eq!(config.tempo, tempo::MAX_RATIO);
         assert_eq!(config.crossfade_ms, crossfade::MAX_MS);
+        assert_eq!(config.replay_gain_preamp_db, -replaygain::MAX_PREAMP_DB);
+        // Parametric placement: out-of-range finite values clamp; non-finite
+        // ones fall back to that band's graphic centre/Q, not to a bound.
+        assert_eq!(config.bands_freq_hz[0], eq::MIN_FREQ_HZ);
+        assert_eq!(config.bands_freq_hz[1], eq::MAX_FREQ_HZ);
+        assert_eq!(config.bands_freq_hz[2], eq::BAND_FREQS[2]);
+        assert_eq!(config.bands_freq_hz[3], eq::BAND_FREQS[3]);
+        assert_eq!(config.bands_q[0], eq::MIN_Q);
+        assert_eq!(config.bands_q[1], eq::MAX_Q);
+        assert_eq!(config.bands_q[2], eq::BAND_Q);
+        assert_eq!(config.bands_q[3], eq::BAND_Q);
     }
 
     #[test]

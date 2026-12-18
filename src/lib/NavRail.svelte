@@ -27,6 +27,20 @@
     { id: 'servers', label: 'Servers', icon: 'server' }
   ];
 
+  /** The streaming pages the user has chosen to show. Streaming is phase 7
+   *  and unbuilt, so all three are hidden by default (Settings → Streaming);
+   *  showing one puts its placeholder page in the rail. The whole group,
+   *  heading included, goes away when nothing is left to show. */
+  const visibleStreaming = $derived(
+    streaming.filter((item) =>
+      item.id === 'radio'
+        ? settings.streamingShowRadio
+        : item.id === 'podcasts'
+          ? settings.streamingShowPodcasts
+          : settings.streamingShowServers
+    )
+  );
+
   /** The icon's own colour, or null to follow the row's text.
    *
    *  Returned as a value for `--tint` rather than branching in CSS: the hue is
@@ -57,9 +71,10 @@
     {/each}
   </div>
 
+  {#if visibleStreaming.length > 0}
   <div class="group">
     {#if !ui.railCollapsed}<p class="heading">Streaming</p>{/if}
-    {#each streaming as item (item.id)}
+    {#each visibleStreaming as item (item.id)}
       <button
         class="item"
         class:active={ui.view === item.id}
@@ -74,6 +89,7 @@
       </button>
     {/each}
   </div>
+  {/if}
 
   <div class="spacer"></div>
 

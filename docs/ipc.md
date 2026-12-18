@@ -58,6 +58,7 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `library_scan_progress` | – | `ScanProgress` | `library/scanner.rs` |
 | `library_cancel_scan` | – | – | `library/scanner.rs` |
 | `library_add_folder` | `path: String` | `Result<Vec<String>, String>` | `settings.rs` + library |
+| `library_add_folders` | `paths: Vec<String>` | `Result<AddFoldersOutcome, String>` | `settings.rs` + library |
 | `library_remove_folder` | `path: String` | `Result<Vec<String>, String>` | `settings.rs` + library |
 | `library_albums` | `limit`, `offset` | `Result<Vec<Album>, String>` | `library/db.rs` |
 | `library_artists` | `limit`, `offset` | `Result<Vec<NamedGroup>, String>` | `library/db.rs` |
@@ -74,6 +75,7 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `library_search` | `query`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_artwork_path` | `key: String`, `large` | `Option<String>` | `library/artwork.rs` |
 | `set_lyrics_settings` | `lyrics: LyricsSettings` | `Result<(), String>` | `settings.rs` |
+| `set_streaming_settings` | `streaming: StreamingSettings` | `Result<(), String>` | `settings.rs` |
 | `lyrics_scan` | `path: String` | `LyricsResult` | `library/lyrics.rs` |
 | `lyrics_fetch_and_embed` | `path: String` | `LyricsFetchOutcome` | `library/lyrics.rs` + engine snapshot |
 
@@ -139,6 +141,13 @@ reporting the value it already has costs neither a file write nor a disturbance 
 The payload mirrors `audio::dsp::DspConfig` field for field — see `docs/settings.md` for the
 ranges. Every value is clamped on arrival.
 
+ReplayGain's three fields (`replay_gain_mode`, `replay_gain_preamp_db`,
+`replay_gain_prevent_clipping`) are settings like the rest, but the gain they produce is
+not a setting: it depends on the playing file's tags. The engine therefore reports the
+gain actually applied (`replay_gain_db` on the snapshot, null when nothing is applied)
+and the declared track/album values ride on the track snapshot; the UI displays both and
+computes neither.
+
 ## Window modes
 
 The four `window_*` commands are the whole of the webview's reach over the windows. Nothing
@@ -183,8 +192,29 @@ on the frontend they sit on the separate `devIpc` export in `ipc.ts`, which only
 the calls outright.
 
 `library_scan` starts a scan on a worker thread and returns; the UI follows it by polling
-`library_scan_progress` while `running` is true. A second scan is refused rather than queued,
-so a double-click on Rescan gets one scan and a clear error.
+`library_scan_progress` while `running` is true. `ScanProgress` carries the scan's `phase`
+(`walking`, `checking`, `reading`, `removing`, then `done`, `cancelled` or `failed`), the folder
+and file currently being scanned, counters for folders visited, files written, removed and
+unchanged, videos and other files skipped, and unreadable entries, plus the tail of the scan log
+(bounded at 240 lines, oldest first, each with a monotonically increasing `seq`). The log and
+counters stay readable after the scan ends until the next one starts. While the phase is
+`walking`, `files_total` is still growing, so the UI renders the progress bar indeterminate and
+reports files *found* rather than a percentage over a moving total.
+
+Asking for a scan while one is running is not refused and not queued unboundedly: the newest
+roots replace the remembered ones and the worker runs exactly one follow-up pass when it
+finishes, claimed through a single worker slot so two scans never touch the same rows. That is
+what lets `library_add_folders` persist a whole batch of folders and scan them once: folders
+that name no directory, are already covered by a configured root (case-insensitively, by path
+component), are covered by an earlier folder in the same batch, or run past the 64-folder cap
+come back in `skipped` with a reason instead of failing the batch. `library_add_folder` is the
+single-folder form of the same path, for the Folders view.
+
+The walk itself is recursive over every configured root (subfolders included, depth-capped,
+symlinks not followed, hidden-and-system and reserved Windows folders pruned below the root).
+Videos are skipped and counted: by extension for the unambiguous ones (`.mkv`, `.mov`, …), and
+for `.mp4`/`.m4a` by the container's own track table — a file whose `hdlr` declares a `vide`
+track is a video however it is spelled, and an audio-only MP4 stays indexed.
 
 `library_track` is how the player and the now-playing bar get a cover: the engine reports a
 path and knows nothing about artwork, so the library is asked for that path's row. It returns

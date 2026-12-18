@@ -15,6 +15,7 @@
   import LyricsPage from './settings/LyricsPage.svelte';
   import AudioPage from './settings/AudioPage.svelte';
   import LibraryPage from './settings/LibraryPage.svelte';
+  import StreamingPage from './settings/StreamingPage.svelte';
   import DspPage from './settings/DspPage.svelte';
   import { scanStatusText } from '../ScanStatus.svelte';
   import { settings } from '../stores/settings.svelte';
@@ -103,6 +104,7 @@
     if (dsp.stereoExpand !== 0) parts.push('width');
     if (dsp.tempo !== 1) parts.push(`${dsp.tempo.toFixed(2)}x`);
     if (dsp.crossfadeMs > 0) parts.push(`crossfade ${(dsp.crossfadeMs / 1000).toFixed(0)}s`);
+    if (dsp.replayGainMode !== 'off') parts.push(`ReplayGain · ${dsp.replayGainMode}`);
     return parts.length === 0 ? 'Nothing engaged' : parts.join(' · ');
   });
 
@@ -115,6 +117,17 @@
     const t = `${tracks} ${tracks === 1 ? 'track' : 'tracks'}`;
     const a = `${albums} ${albums === 1 ? 'album' : 'albums'}`;
     return `${t} · ${a}`;
+  });
+
+  /** Which streaming placeholder pages the sidebar is showing. Streaming is
+   *  phase 7 and unbuilt, so the shipped answer is "all hidden". */
+  const streamingSummary = $derived.by(() => {
+    const visible = [
+      settings.streamingShowRadio ? 'Radio' : null,
+      settings.streamingShowPodcasts ? 'Podcasts' : null,
+      settings.streamingShowServers ? 'Servers' : null
+    ].filter((name) => name !== null);
+    return visible.length === 0 ? 'All hidden from sidebar' : visible.join(' · ');
   });
 
   // The one scan watcher for this whole screen. It is here rather than on the
@@ -162,6 +175,12 @@
             onOpen={() => ui.openSettingsPage('library')}
           />
           <SettingsNavRow
+            title="Streaming"
+            icon="radio"
+            summary={streamingSummary}
+            onOpen={() => ui.openSettingsPage('streaming')}
+          />
+          <SettingsNavRow
             title="DSP"
             icon="equalizer"
             summary={dspSummary}
@@ -181,6 +200,8 @@
         <AudioPage />
       {:else if ui.settingsPage === 'library'}
         <LibraryPage />
+      {:else if ui.settingsPage === 'streaming'}
+        <StreamingPage />
       {:else}
         <DspPage />
       {/if}

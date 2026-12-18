@@ -64,6 +64,13 @@ class PlayerState {
    *  display fact, like `deviceRate`; exclusive is not bit-perfect. */
   exclusive = $state(false);
 
+  /** ReplayGain the engine reports applying to the track being decoded, in
+   *  decibels, or null when nothing is applied (mode off, or the file
+   *  declares no gain for the mode). Written from the snapshot only — the
+   *  declared tags on `track` are a different fact, and deriving this from
+   *  them would skip the preamp and the clipping cap the engine applies. */
+  replayGainDb = $state<number | null>(null);
+
   /** Position shown while the user drags the seek bar, so engine updates at
    *  60Hz do not fight the drag. Null when not scrubbing. */
   scrubbing = $state<number | null>(null);
@@ -135,6 +142,7 @@ class PlayerState {
     this.deviceRate = s.device_rate;
     this.deviceBits = s.device_bits;
     this.exclusive = s.exclusive;
+    this.replayGainDb = s.replay_gain_db ?? null;
 
     // A track that runs out leaves the engine stopped with nothing loaded. A
     // user pressing Stop looks identical from here, so the request is flagged.

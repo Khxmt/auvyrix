@@ -3,8 +3,7 @@
    *
    *  The page is the panel — see `dsp/DspPanel.svelte`, which the player
    *  renders too. What belongs here and not there is the part that is a
-   *  *setting* rather than a control: the colour of the indicator lamps, what
-   *  the chain costs, stated plainly, and what is not built yet.
+   *  *setting* rather than a control: the colour of the indicator lamps.
    */
 
   import SettingsPage from '../../settings/SettingsPage.svelte';
@@ -12,8 +11,6 @@
   import ColorField from '../../settings/ColorField.svelte';
   import DspPanel from '../../dsp/DspPanel.svelte';
   import Led from '../../dsp/Led.svelte';
-  import { dsp } from '../../stores/dsp.svelte';
-  import { player } from '../../stores/player.svelte';
   import { LED_DEFAULTS, LED_PRESETS, settings, type LedId } from '../../stores/settings.svelte';
 
   /** The lamps, in the order they appear on the panel — which is the order
@@ -42,7 +39,7 @@
 
 <SettingsPage
   title="DSP"
-  blurb="Equaliser, tone, limiter, stereo image, tempo and crossfade. Everything here is applied inside the running stream — no restart, no reload — and anything engaged takes the signal off the bit-perfect path while it is."
+  blurb="ReplayGain, equaliser, tone, limiter, stereo image, tempo and crossfade. Everything here is applied inside the running stream — no restart, no reload — and anything engaged takes the signal off the bit-perfect path while it is."
   bare
 >
   <DspPanel />
@@ -87,25 +84,6 @@
     </div>
   </section>
 
-  <div class="aside">
-    <p>
-      <strong>What it costs.</strong> A bit-perfect stream is one the engine has not
-      touched: native integer samples, unity level, the device at the file's own rate and
-      depth. Any stage above adds arithmetic, so the badge on the player goes out while it
-      is engaged and comes back by itself when the chain is neutral again. The master
-      switch is the quick way back — it leaves every setting where it is.
-      {#if player.bitPerfect}
-        Right now the engine reports the current stream as bit-perfect.
-      {:else if dsp.active}
-        Right now something here is in the path.
-      {/if}
-    </p>
-    <p>
-      <strong>Not built yet.</strong> ReplayGain, per-band frequency and Q, and dragging
-      the response curve directly are all still ahead — see <code>docs/roadmap.md</code>.
-      The curve under the faders is a readout, not a control.
-    </p>
-  </div>
 </SettingsPage>
 
 <style>
@@ -179,32 +157,4 @@
     cursor: default;
   }
 
-  .aside {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 14px 16px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    background: var(--bg-surface);
-  }
-
-  .aside p {
-    margin: 0;
-    max-width: 74ch;
-    font-size: 12px;
-    line-height: 1.55;
-    color: var(--text-muted);
-  }
-
-  .aside strong {
-    color: var(--text);
-    font-weight: 600;
-  }
-
-  code {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--text-faint);
-  }
 </style>
