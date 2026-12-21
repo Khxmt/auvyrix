@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Auvyrix",
-  "version": "1.9.0",
+  "version": "2.1.0",
   "identifier": "dev.auvyrix.player",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -48,6 +48,57 @@
     "category": "Music",
     "shortDescription": "Bit-perfect lossless music player",
     "longDescription": "Auvyrix is a free and open-source lossless music player for Windows with bit-perfect WASAPI exclusive output and a modern animated interface.",
+    "fileAssociations": [
+      {
+        "ext": ["flac"],
+        "name": "FLAC audio",
+        "description": "Free Lossless Audio Codec audio file",
+        "mimeType": "audio/flac",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["mp3"],
+        "name": "MP3 audio",
+        "description": "MPEG audio file",
+        "mimeType": "audio/mpeg",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["m4a"],
+        "name": "MPEG-4 audio",
+        "description": "MPEG-4 audio file",
+        "mimeType": "audio/mp4",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["aac"],
+        "name": "AAC audio",
+        "description": "Advanced Audio Coding file",
+        "mimeType": "audio/aac",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["wav", "wave"],
+        "name": "WAVE audio",
+        "description": "WAVE audio file",
+        "mimeType": "audio/wav",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["aiff", "aif"],
+        "name": "AIFF audio",
+        "description": "Audio Interchange File Format audio file",
+        "mimeType": "audio/aiff",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["ogg"],
+        "name": "Ogg audio",
+        "description": "Ogg Vorbis audio file",
+        "mimeType": "audio/ogg",
+        "role": "Viewer"
+      }
+    ],
     "windows": {
       "nsis": {
         "installMode": "both",

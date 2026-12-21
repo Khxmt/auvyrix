@@ -2,7 +2,7 @@
 
 Each phase ends with something that runs. Nothing is merged half-wired.
 
-The current build is **1.7.0**. The README's status table is this file at a glance. A phase is
+The current build is **2.1.0**. The README's status table is this file at a glance. A phase is
 ticked here when its *done when* line is true and not before, which is why 4 and 6 carry a
 sentence instead of a tick: both are mostly built, and the sentence says which part is not.
 
@@ -459,7 +459,7 @@ amplitude through a 48→44.1 kHz conversion. The curve drag itself is a pointer
 no headless harness, so its smoothness is a listening-and-dragging check in the running
 app, like the phase 4 frame rate.
 
-## Phase 6 — Queue, playlists, OS integration
+## Phase 6 — Queue, playlists, OS integration ✅
 
 - Play queue — explicit and user-edited, replacing the phase-4 stand-in list; the shuffle and
   repeat modes built above move onto it, and gain a seamless single-track loop
@@ -467,10 +467,10 @@ app, like the phase 4 frame rate.
 - SMTC now-playing (Windows media overlay)
 - Global media keys, tray icon, single instance, file associations
 
-**The window half is in; the rest is not, and the phase stays unticked.** Three of the bullets
-above are built — tray icon, single instance, and the background playback that the tray exists
-to make reachable — together with a mini player that was not on the list. SMTC, global media
-keys, file associations and the queue itself are untouched.
+**All of it is in.** The play queue, saved playlists, m3u/pls, the window half (tray icon,
+single instance, background playback, mini player) and the OS half: the SMTC now-playing
+overlay with the hardware media keys routed through it, and installer file associations whose
+paths play on first launch or are handed to the running instance.
 
 What is built:
 
@@ -513,22 +513,114 @@ What is built:
   second process would fight the first for the exclusive WASAPI endpoint and write into the same
   SQLite WAL.
 
-Three limitations, stated rather than discovered:
+- **The queue itself** (`queue.rs`). An explicit, user-edited list in Rust, behind one
+  mutex, replacing the phase-4 stand-in in the frontend. Every surface asks the same
+  object what follows the current track: the main window's transport, the mini
+  player's arrows, the tray menu, and the state pump. The pump is the load-bearing
+  part — it already samples the engine at 60 Hz, so it is what re-points the queue
+  and re-arms the gapless hint when the *engine* advances by itself at a boundary,
+  and what advances past a track that ran out with no hint armed. Both used to need
+  the main window's webview alive; neither does now, so a hidden app keeps its place
+  in the list indefinitely, not for two more tracks.
+  - Shuffle is a play order, not a second list: tracks are stored as they arrived
+    and a permutation plays over them, so turning shuffle off is resetting the
+    permutation to the identity and edits (enqueue, remove, move) renumber it
+    rather than copying a list that can drift. The phase-4 semantics carry over —
+    the playing track stays put when shuffle turns on, a clicked row plays even
+    with shuffle on, and a library-wide shuffle has no order to go back to.
+  - Repeat-one is now seamless. The engine's `set_next` used to refuse the file
+    already playing, on the grounds that looping it would need a rewind; a second
+    decoder on the same file is independent of the playing one, so the refusal is
+    gone and the queue names the current file as its own hint. Verified the way
+    the gapless test verifies anything: `naming_the_playing_file_as_next_loops_it_
+    without_a_stop` renders the track twice through the file sink, sample for
+    sample, with no stop between. The pump re-arms the hint when it sees the
+    position restart, because the swap that carried the loop consumed it.
+  - Repeat and shuffle persist (the `playback` settings section, seeded into the
+    queue at startup). The queue's contents do not: they are session state, and a
+    list restored from nowhere would be music nobody asked to hear again.
+- **Saved playlists** (schema v6) and **m3u/pls**. A playlist stores the queue row as
+  saved — path plus display fields, copied rather than joined to `tracks` — so it
+  keeps working for files outside every indexed folder. The file formats live in
+  `queue.rs` as pure parse/write functions: extended m3u (`#EXTINF`) and plain
+  entries, numbered pls keys, paths resolved against the playlist's folder and
+  written relative to it when inside it. Import reads are bounded (16 MiB); export
+  writes by the target name's extension. The Playlists view creates from the current
+  queue and has a **Custom playlist** tab beside the saved list, with a list/grid view
+  switch: list rows carry a 2x2 mosaic of random covers from the playlist's songs and
+  grid cards carry a 3x3 collage of up to nine, both sliding between pages so every
+  fetched cover is shown. Pick a playlist or
+  create an empty one, search the library or append the current queue to add songs,
+  delete individual entries, move them up/down, and sort by title, artist or length.
+  Edits rewrite the saved positions atomically and return the order Rust stored; the
+  tab's Play action still loads it as the queue. Queue rows and recent rows carry a
+  3-dot menu that appends that track to any playlist (or creates one with it), and
+  the now-playing bar and full player carry the same menu for whatever the engine
+  is playing. Destructive clears and deletes go through a confirmation dialog;
+  completed actions and failures raise floating toasts through one portalled host
+  above popups, composed from theme and skin tokens so they follow every appearance
+  axis and reduced motion.
+- **Recently played** (schema v7) is the Queue page's second tab, next to the current queue.
+  The state pump writes a row when the engine actually starts a track — one row per path,
+  stamped with the latest play, carrying the queue-row display fields — so the history is
+  right even for plays started from the tray or mini player. It is never cleared
+  automatically, survives restarts in the library database, shows the last 7 days (older rows
+  stay stored), and its Clear button is the only thing that deletes. Each row plays the list
+  as a new queue and has a 3-dot menu to append that song to a saved playlist (or create one
+  with it).
 
-- **Previous and Next are relayed to the main window**, from both the tray and the mini player.
-  What follows the current track is the frontend's stand-in playlist, and each webview has its
-  own copy of it — the mini player's is empty. So those two are an event addressed to the window
-  holding the list, rather than a command to the engine. Play, pause, seek and volume are not
-  relayed; they go straight to the engine, which knows what they mean. The queue is what moves
-  that answer into Rust, and it is still this phase's to build.
-- **Auto-advance past the armed track still needs the main window's webview.** The engine's
-  gapless hint is one track deep, so the track after the current one plays whatever the webview
-  is doing; the one after *that* needs the webview to have re-armed the hint. A hidden WebView2
-  window keeps receiving events, so in practice it does, but this is a consequence of the queue
-  living in the frontend and it goes away with the queue.
+- **The media overlay and global media keys** (`os/media.rs`). `SystemMediaTransportControls`
+  is what Windows 10/11 draws in the media flyout and the taskbar's thumbnail controls, and it
+  is how hardware media keys reach an application: Windows sends `ButtonPressed` to the active
+  session rather than to a window, so the keys work while Auvyrix is hidden in the tray and
+  another window has focus. No low-level hook and no `RegisterHotKey` — both would steal the
+  key from whichever player is actually the active session. Play, Pause, Stop, Next and
+  Previous are wired through the same Rust helpers the tray uses (Stop records the
+  user-requested stop so the pump does not read it as a track ending; Next/Previous step the
+  queue with the restart rule).
+  - What the overlay shows: title, artist, album, playback status, and the timeline (position
+    and length). The track and state are pushed when they change, read off the same snapshot
+    diff as the tray; the position is re-synced once a second while playing, so a seek shows up
+    without hopping the UI thread sixty times a second. All SMTC writes run on the UI thread via
+    `run_on_main_thread`; the interop is created in `setup`, and a failure to create it is
+    warned and survived like a missing tray.
+  - Not attached: artwork. The updater wants a WinRT stream reference built from a
+    `StorageFile`; the overlay shows the app icon tile, which is a gap rather than a claim.
+- **File associations** (`os/open.rs`). The installer registers FLAC, MP3, M4A, AAC, WAV/WAVE,
+  AIFF/AIF and Ogg with Windows (`bundle.fileAssociations` in `tauri.conf.json`); an installed
+  Auvyrix appears in Explorer's "Open with" for those files. `.mp4` is deliberately left out
+  of the installer list because the extension belongs to video players too, though passing one
+  on the command line still works — the filter is `library::is_audio`, the same decoder list
+  the scanner uses. Two routes deliver a path and both go through the same code: a first
+  launch reads `std::env::args_os` in `setup`, and a second launch while Auvyrix is running
+  arrives in the single-instance plugin's callback, which plays the file(s) and shows the
+  window. The opened files replace the queue as a fresh list (the same as clicking a track),
+  under the source label "Opened file(s)"; the item shows the file name until the engine's tag
+  read supplies the real metadata. Arguments that are not existing decodable audio files are
+  ignored.
+
+Limitations, stated rather than discovered:
+
+- **The queue is session state.** Repeat and shuffle persist, the list does not — see
+  above. A saved playlist is the durable form of a list worth keeping.
+- **Recently played displays the last 7 days; rows are not pruned.** Older entries stay in
+  the table until the user clears the history, so widening or changing the window later needs
+  no migration. The tab reads a bounded 500 rows newest-first.
+- **Removing the playing track untracks it; playback continues.** The queue no longer
+  claims the file, so nothing is armed after it and the Queue view shows no current
+  row. Stopping it would be worse: the user removed a row, not pressed stop.
 - **Ctrl+Q is in-window only.** It quits past a close button set to hide, and it is the keyboard
-  equivalent of the tray's Quit. A hotkey that works with no window focused is the global
-  media-key work, which is not done.
+  equivalent of the tray's Quit. Media keys (play/pause/stop/next/previous) work globally
+  through SMTC, but Ctrl+Q is not a shell hotkey, and Windows routes media keys to the active
+  media session — if another player takes over, the keys go there until Auvyrix plays again.
+- **File associations come from the installer.** `tauri dev` and a copy run from a folder
+  register nothing, so files are played by passing them on the command line (Windows'
+  "Open with") — that route still works. Whether Auvyrix becomes the double-click handler is
+  the installer's registration plus Windows' choice.
+- **The overlay has no artwork thumbnail**, and what the SMTC/media-key path does needs a real
+  desktop session to see. Headless tests cover the argv filter, the overlay facts and the
+  timeline tick conversion; SMTC registration, button delivery and installer registration are
+  unchecked here.
 
 ## Phase 7 — Streaming
 
@@ -543,7 +635,7 @@ All sources behind one `StreamSource` trait, surfaced in the same library UI.
 
 NSIS and MSI installers, signed builds, release notes, screenshots, user documentation.
 
-The version number does not wait for this phase: **1.7.0** names the build, not a published
+The version number does not wait for this phase: **2.1.0** names the build, not a published
 release. `npm run tauri build` already produces an NSIS and an MSI installer, because that is
 configured in `tauri.conf.json` — what phase 8 adds is the signing, the release notes, the
 screenshots and the user documentation that turn a build into something to hand to someone.

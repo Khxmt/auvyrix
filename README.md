@@ -19,16 +19,17 @@ modern, animated Svelte front end.
 
 ## Status
 
-**Version 1.7.0.** Phases 0 to 3 are done and verified on hardware. Phase 4 is built and its
+**Version 2.1.0.** Phases 0 to 3 are done and verified on hardware. Phase 4 is built and its
 browse queries are measured; its one remaining gate is a frame-rate figure nobody has watched
-yet, so the phase stays unticked. Phase 6's window half — mini player, tray, background
-playback — is in, and the queue it belongs with is not. DSP (5), streaming (7) and release
-engineering (8) are outstanding, which is the honest shape of this build: a player that browses
-a 50k-track library and renders bit-perfect when all four conditions hold — exclusive engaged,
-the DSP chain bypassed, the device accepting the source's exact rate and depth, and the volume
-at unity, which the shipped 75% default is not
-([the conditions in full](docs/architecture.md#the-bit-perfect-conditions)) — with no equalizer
-and no streaming sources.
+yet, so the phase stays unticked. Phase 5 (DSP) and phase 6 (the Rust-side queue, saved
+playlists, mini player, tray and background playback, SMTC now-playing, global media keys and
+file associations) are built. Streaming (7) and release engineering (8) are outstanding, which
+is the honest shape of this build: a player that browses a 50k-track library, plays a queue it
+owns in Rust, and renders bit-perfect when all four conditions hold — exclusive engaged, the DSP
+chain bypassed, the device accepting the source's exact rate and depth, and the volume at unity,
+which the shipped 75% default is not
+([the conditions in full](docs/architecture.md#the-bit-perfect-conditions)) — with no streaming
+sources.
 
 See [`docs/roadmap.md`](docs/roadmap.md) for each phase's "done when" and what is deliberately
 carried, and [`docs/architecture.md`](docs/architecture.md) for how the halves fit together.
@@ -41,7 +42,7 @@ carried, and [`docs/architecture.md`](docs/architecture.md) for how the halves f
 | 3 | Library: scan, tags, artwork, search | done |
 | 4 | Player and library UI | built; browse queries measured, frame rate not |
 | 5 | DSP: equalizer, tone, ReplayGain | done |
-| 6 | Queue, playlists, OS integration | window half in: mini player, tray, background playback |
+| 6 | Queue, playlists, OS integration | done |
 | 7 | Streaming: radio, podcasts, Subsonic, DLNA | planned |
 | 8 | Packaging and release | planned |
 
@@ -51,7 +52,14 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 
 **Playback**
 - Bit-perfect WASAPI exclusive output with automatic sample-rate switching
-- Gapless playback
+- Gapless playback, including a seamless repeat-one loop
+- An explicit, editable play queue in Rust, with shuffle and repeat that persist
+- Saved playlists, with a list/grid view switch — list rows show a 2×2 mosaic and grid
+  cards a 3×3 collage of random covers from the playlist's songs, both sliding through
+  every fetched cover — m3u/pls import and export, a Custom playlist tab to add songs,
+  delete entries, reorder and sort, and a 3-dot add-to-playlist menu on queue rows, the
+  now-playing bar and the full player
+- Recently played history (last 7 days, saved across restarts, cleared only by the user), with a per-song menu to add it to a playlist
 - FLAC, ALAC, WAV, AIFF, MP3, AAC, Vorbis
 - Real-time-safe engine: no allocation on the audio callback
 
@@ -71,6 +79,7 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 - Window transparency using Mica or Acrylic, reporting what Windows granted
 - Album art as a blurred player backdrop, or the plain cover
 - Reduced-motion preference, independent of the OS setting
+- Floating, skin- and theme-aware toast feedback for actions across the app, with no hard-coded colours
 
 **Window**
 - Mini player in four sizes — two squares and two strips — always on top, remembering
@@ -83,6 +92,12 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 - One instance per machine: launching the shortcut again reveals the one already running
 - Right click belongs to the app: the webview's own "Back / Reload / Save as" menu never
   appears, in either window
+- Now-playing overlay (Windows SMTC) showing title, artist, album, playback state and a
+  timeline, with play/pause, stop, next and previous; the hardware media keys are routed
+  through it, so they work while Auvyrix is in the tray and play on the active session
+- File associations for FLAC, MP3, M4A, AAC, WAV, AIFF and Ogg, registered by the
+  installer; files opened from Explorer start playing whether or not Auvyrix is already
+  running
 
 **Library**
 - Fast parallel folder scanning with incremental rescan
