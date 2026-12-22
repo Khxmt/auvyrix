@@ -1,12 +1,14 @@
 <div align="center">
 
-<img src="src-tauri/icons/128x128.png" width="96" alt="Auvyrix">
+<img src="assets/breathing-logo.gif" width="112" alt="Auvyrix breathing pulse logo">
 
 # Auvyrix
 
 **A bit-perfect lossless music player for Windows.**
 
 Free and open source · Rust + Tauri · GPL-3.0
+
+[Features](#features) · [Building](#building) · [Documentation](#documentation) · [Roadmap](docs/roadmap.md) · [License](#license)
 
 </div>
 
@@ -70,6 +72,14 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 - ReplayGain from the file's own tags (track or album gain, preamp, clipping prevention)
 - Crossfade between tracks on an equal-power curve; windowed-sinc sample-rate conversion
   for shared mode
+- The DSP panel in the full-screen player as two see-through modals — Equaliser and Sound —
+  behind header keys, whole on the DSP page in Settings
+- Per-stage indicator lamps showing whether the equaliser, tone, limiter or crossfade is in
+  the path, each with its own colour
+- An output level meter under the player's Equaliser and Sound keys: left and right LED
+  columns in 1.5 dB steps, red only when a sample is driven past full scale. It reads the
+  engine's output level included, timed to what is heard rather than what has been decoded,
+  and metering only reads samples — it cannot take a stream off the bit-perfect path
 
 **Appearance**
 - Three interface skins (`aurora`, `deck`, `mono`) selectable at runtime
@@ -79,6 +89,8 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 - Window transparency using Mica or Acrylic, reporting what Windows granted
 - Album art as a blurred player backdrop, or the plain cover
 - Reduced-motion preference, independent of the OS setting
+- The breathing pulse brand mark can be stilled in Look and Feel ("Logo breathing");
+  reduced motion stops it whatever the setting says
 - Floating, skin- and theme-aware toast feedback for actions across the app, with no hard-coded colours
 
 **Window**
@@ -135,7 +147,30 @@ Regenerate the icon set after changing the brand tokens:
 
 ```sh
 python tools/gen_icons.py src-tauri/icons
+python tools/gen_breathing_logo.py   # animated README logo above (GIF needs Pillow)
 ```
+
+Before pushing, run the same checks CI runs:
+
+```sh
+npm run check                                                # Svelte + TypeScript
+cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test  --manifest-path src-tauri/Cargo.toml --all-targets
+```
+
+If linking fails with unresolved `anon.…llvm.…` symbols after an interrupted
+build, the incremental cache for the crate is corrupt — see Troubleshooting in
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for the targeted clean that fixes it.
+
+## Documentation
+
+- [`docs/roadmap.md`](docs/roadmap.md) — phases 0–8, what is done, and what is deliberately carried
+- [`docs/architecture.md`](docs/architecture.md) — threading model, output backends, and the bit-perfect conditions in full
+- [`docs/ipc.md`](docs/ipc.md) — the Tauri command surface and events
+- [`docs/settings.md`](docs/settings.md) — the settings file, its defaults and versioning
+- [`docs/ui-skins.md`](docs/ui-skins.md) — the appearance axes and the skin token contract
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — clean-room requirement, dev setup, and the audio-path rules
 
 ## About this project
 

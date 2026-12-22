@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <title>Auvyrix breathing pulse mark</title>
+  <g>
+  <path d="M1.6 12L6.2 12L8 8.2L10 14L11.9 3.9L13.8 19.8L15.6 9.6L17.1 15.1L18.8 8.4L20.3 12L22.4 12" stroke="#4ade80" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <animate attributeName="opacity" dur="12s" begin="0.0s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;0.1667;0.3333;0.334;1"/>
+  </path>
+  <path d="M1.6 12L6.2 12L8 8.2L10 14L11.9 3.9L13.8 19.8L15.6 9.6L17.1 15.1L18.8 8.4L20.3 12L22.4 12" stroke="#2dd4bf" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <animate attributeName="opacity" dur="12s" begin="-2.0s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;0.1667;0.3333;0.334;1"/>
+  </path>
+  <path d="M1.6 12L6.2 12L8 8.2L10 14L11.9 3.9L13.8 19.8L15.6 9.6L17.1 15.1L18.8 8.4L20.3 12L22.4 12" stroke="#60a5fa" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <animate attributeName="opacity" dur="12s" begin="-4.0s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;0.1667;0.3333;0.334;1"/>
+  </path>
+  <path d="M1.6 12L6.2 12L8 8.2L10 14L11.9 3.9L13.8 19.8L15.6 9.6L17.1 15.1L18.8 8.4L20.3 12L22.4 12" stroke="#a78bfa" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <animate attributeName="opacity" dur="12s" begin="-6.0s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;0.1667;0.3333;0.334;1"/>
+  </path>
+  <path d="M1.6 12L6.2 12L8 8.2L10 14L11.9 3.9L13.8 19.8L15.6 9.6L17.1 15.1L18.8 8.4L20.3 12L22.4 12" stroke="#f472b6" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <animate attributeName="opacity" dur="12s" begin="-8.0s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;0.1667;0.3333;0.334;1"/>
+  </path>
+  <path d="M1.6 12L6.2 12L8 8.2L10 14L11.9 3.9L13.8 19.8L15.6 9.6L17.1 15.1L18.8 8.4L20.3 12L22.4 12" stroke="#fb923c" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <animate attributeName="opacity" dur="12s" begin="-10.0s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;0.1667;0.3333;0.334;1"/>
+  </path>
+    <animate attributeName="opacity" dur="3s" repeatCount="indefinite" values="0.45;1;0.45" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.42 0 0.58 1;0.42 0 0.58 1"/>
+  </g>
+</svg>

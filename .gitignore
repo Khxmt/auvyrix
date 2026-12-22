@@ -3,18 +3,33 @@ dist/
 node_modules/
 src-tauri/target/
 src-tauri/gen/schemas/
+*.tsbuildinfo
+
+# Python tooling (tools/)
+__pycache__/
+*.py[cod]
+
+# Logs and local test output
+*.log
+coverage/
 
 # Decompiled third-party APK source — NOT part of this project, never commit.
 Poweramp-build-1039-uni-src/
 *.apk
 
-# Editor / OS
+# Local config and secrets — credentials belong in OS storage, never in git
+.env
+.env.*
+!.env.example
+
+# Editor / OS temporary files
 .vscode/
 .idea/
 *.swp
+*.swo
+*~
+*.tmp
+.DS_Store
 Thumbs.db
+ehthumbs.db
 desktop.ini
-
-# Local config
-.env
-.env.local
