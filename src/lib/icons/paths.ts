@@ -157,9 +157,23 @@ export const icons = {
 
   // --- actions ---
   heart: { d: ['M12 19.6 4.9 12.7a4.3 4.3 0 0 1 6.1-6.1l1 1 1-1a4.3 4.3 0 1 1 6.1 6.1Z'] },
+  warning: { d: ['M12 4.2 21 19.2H3Z', 'M12 9.6v4.8', 'M12 17h.01'] },
+  info: {
+    d: ['M12 11v5.5'],
+    circles: [
+      { cx: 12, cy: 7.7, r: 1.15, fill: true },
+      { cx: 12, cy: 12, r: 9 }
+    ]
+  },
   plus: { d: ['M12 5v14', 'M5 12h14'] },
   close: { d: ['M6 6 18 18', 'M18 6 6 18'] },
   check: { d: ['M4.5 12.5 9.5 17.5 19.5 7'] },
+
+  // --- view modes ---
+  list: { d: ['M4 6.5h16', 'M4 12h16', 'M4 17.5h16'] },
+  grid: {
+    d: ['M4.5 4.5h6v6h-6Z', 'M13.5 4.5h6v6h-6Z', 'M4.5 13.5h6v6h-6Z', 'M13.5 13.5h6v6h-6Z']
+  },
   chevronLeft: { d: ['M14.5 5.5 8 12l6.5 6.5'] },
   chevronRight: { d: ['M9.5 5.5 16 12l-6.5 6.5'] },
   chevronDown: { d: ['M5.5 9.5 12 16l6.5-6.5'] },
@@ -184,7 +198,22 @@ export const icons = {
   winMini: { d: ['M4.5 5.5h15v13h-15Z', 'M12.5 12h7v6.5h-7Z'] },
   // The mini player's own control, the same idea reversed: the small window
   // with a diagonal leaving it for the far corner — back to full size.
-  winExpand: { d: ['M10.5 13h8.5v6h-8.5Z', 'M5 11.5V5h6.5', 'M5 5l7 7'] }
+  winExpand: { d: ['M10.5 13h8.5v6h-8.5Z', 'M5 11.5V5h6.5', 'M5 5l7 7'] },
+
+  // --- library maintenance ---
+  // Two sheets, the front one offset off the back: the shape "more than one
+  // copy of this" takes in every file manager, drawn at this set's weight so
+  // it sits beside `track` without reading as a different family.
+  copies: { d: ['M8.5 3.5h8a2 2 0 0 1 2 2v8', 'M5.5 7.5h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z'] },
+  // A bin with its lid and handle. Stroked, no ribs: at 14px the ribs close
+  // up into a grey block and the glyph stops reading as a bin at all.
+  trash: {
+    d: [
+      'M4 6.6h16',
+      'M9.6 6.6V4.9a1.4 1.4 0 0 1 1.4-1.4h2a1.4 1.4 0 0 1 1.4 1.4v1.7',
+      'M6.4 6.6l.9 12.1a1.9 1.9 0 0 0 1.9 1.8h5.6a1.9 1.9 0 0 0 1.9-1.8l.9-12.1'
+    ]
+  }
 } satisfies Record<string, IconDef>;
 
 export type IconName = keyof typeof icons;

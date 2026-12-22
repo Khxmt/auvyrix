@@ -7,17 +7,18 @@ pub mod audio;
 mod commands;
 pub mod library;
 pub mod os;
+pub mod queue;
 pub mod settings;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tracing_subscriber::EnvFilter;
 
-use audio::engine::{Engine, EngineCommand, EngineSnapshot};
+use audio::engine::{Engine, EngineCommand, EngineSnapshot, PlayState};
 use library::Library;
 
 /// Counts heap traffic so the real-time path can be asserted allocation-free.
@@ -28,9 +29,6 @@ static ALLOC_AUDIT: audio::alloc_audit::AuditAllocator = audio::alloc_audit::Aud
 
 /// Event carrying engine state to the webview.
 pub const PLAYER_STATE_EVENT: &str = "player:state";
-
-/// Event asking the main window to move to another track.
-pub const PLAYER_CONTROL_EVENT: &str = "player:control";
 
 /// Event telling the mini window which size it is now.
 ///
@@ -43,30 +41,10 @@ pub const MINI_MODE_EVENT: &str = "window:mini-mode";
 /// Sampling interval for that event — roughly 60 Hz.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
 
-/// A transport action that only the webview can carry out.
-///
-/// Play, pause and seek go straight to the engine, because the engine knows
-/// what they mean. Previous and Next do not: what follows the current track is
-/// decided by the frontend's stand-in playlist, so these are relayed rather
-/// than executed. Phase 6's `queue.rs` is what moves that answer into Rust.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PlayerControl {
-    Previous,
-    Next,
-}
-
-/// Ask the **main** window to act on a transport control.
-///
-/// Addressed to one window on purpose. Each webview has its own copy of the
-/// frontend's playlist state, and only the main window's copy holds the list
-/// the user is listening to; broadcast, the mini player would advance a second,
-/// empty playlist of its own and the track would move twice.
-pub fn relay_player_control(app: &AppHandle, action: PlayerControl) {
-    if let Err(e) = app.emit_to(os::window::MAIN, PLAYER_CONTROL_EVENT, action) {
-        tracing::warn!(error = %e, ?action, "could not relay a transport control");
-    }
-}
+/// How often the media overlay's scrubber is re-synced with the engine while
+/// playing. Windows extrapolates between timeline updates, so once a second is
+/// enough to recover from a seek without hopping the UI thread every frame.
+const MEDIA_TIMELINE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Build and run the Tauri application.
 pub fn run() {
@@ -86,8 +64,12 @@ pub fn run() {
         // process would fight the first for the exclusive WASAPI endpoint and
         // write into the same SQLite WAL. Reveal the one already running
         // instead.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             tracing::info!("a second launch was asked for; showing the running window");
+            // A file handed to the running instance — a double-click in
+            // Explorer while Auvyrix is in the tray — plays it instead of
+            // being ignored. The window is shown either way.
+            os::open::open_from_args(app, argv, Path::new(&cwd));
             os::window::show_main(app);
         }))
         .setup(|app| {
@@ -112,6 +94,12 @@ pub fn run() {
             // session would sit in the settings file doing nothing until a
             // control was touched.
             let dsp = loaded.dsp;
+            // The persisted repeat/shuffle modes seed the queue the same
+            // way: they are preferences, so they must still hold on the
+            // first list played this session, not only after the modes menu
+            // is opened. The queue's contents are session state and start
+            // empty. Read before the move, like `dsp` above.
+            let playback = loaded.playback;
             app.manage(Mutex::new(loaded));
 
             // The status is managed state rather than a local, so the settings
@@ -133,6 +121,23 @@ pub fn run() {
                 tracing::warn!(error = %e, "could not apply the stored DSP settings");
             }
             app.manage(engine);
+
+            // The queue: what plays next, decided in Rust so the main
+            // window, the mini player, the tray and the state pump all ask
+            // the same object. Managed beside the engine it feeds.
+            let mut play_queue = queue::PlayQueue::new();
+            play_queue.set_repeat(playback.repeat);
+            if playback.shuffle {
+                play_queue.set_shuffle(true, None);
+            }
+            app.manage(Mutex::new(play_queue));
+
+            // Files in the launch command line — Explorer's "Open with" and
+            // the installer's file associations both start the exe with the
+            // path in argv. Same path as a second launch, so an association
+            // behaves identically whether or not Auvyrix is already running.
+            let cwd = std::env::current_dir().unwrap_or_default();
+            os::open::open_from_args(app.handle(), std::env::args_os().skip(1), &cwd);
 
             // The library is opened after the settings, because the folders it
             // watches and the paths the webview may read both come from them.
@@ -165,6 +170,12 @@ pub fn run() {
             // state pump below is what flushes it.
             app.manage(library::lyrics::PendingEmbeds::default());
 
+            // Tag edits made against the playing file, waiting for it to
+            // unload before the file rewrite (see
+            // `library::tags::PendingTagWrites`). Managed for the same reason
+            // as the lyrics queue above, and flushed by the same pump.
+            app.manage(library::tags::PendingTagWrites::default());
+
             // The tray is what makes the close button something other than a
             // quit, so it is built before anything can be closed. A tray that
             // will not build is survived rather than fatal — but the settings
@@ -180,6 +191,16 @@ pub fn run() {
                     app.manage(handles);
                 }
                 Err(e) => tracing::warn!(error = %e, "no tray icon; closing will quit"),
+            }
+
+            // The media overlay and global media keys: built after the tray,
+            // anchored to the main window, in `setup` on the UI thread as SMTC
+            // requires. A failure is survived the same way a missing tray is.
+            match os::media::build(app.handle()) {
+                Ok(controls) => {
+                    app.manage(controls);
+                }
+                Err(e) => tracing::warn!(error = %e, "no media overlay; media keys unavailable"),
             }
 
             spawn_state_pump(app.handle().clone());
@@ -210,11 +231,15 @@ pub fn run() {
             commands::set_dsp_settings,
             commands::lyrics_scan,
             commands::lyrics_fetch_and_embed,
+            commands::library_embedded_lyrics,
+            commands::library_update_embedded_lyrics,
+            commands::pick_lyrics_file,
+            commands::library_read_lyrics_file,
+            commands::library_write_lyrics_file,
             commands::window_enter_mini,
             commands::window_exit_mini,
             commands::window_quit,
             commands::tray_available,
-            commands::player_relay,
             commands::player_load,
             commands::player_play,
             commands::player_pause,
@@ -222,12 +247,43 @@ pub fn run() {
             commands::player_stop,
             commands::player_seek,
             commands::player_set_volume,
-            commands::player_set_next,
             commands::player_snapshot,
+            commands::queue_state,
+            commands::queue_play_list,
+            commands::queue_play_at,
+            commands::queue_next,
+            commands::queue_previous,
+            commands::queue_set_list,
+            commands::queue_update_item,
+            commands::queue_enqueue,
+            commands::queue_remove,
+            commands::queue_move,
+            commands::queue_clear,
+            commands::queue_set_repeat,
+            commands::queue_set_shuffle,
+            commands::playlist_list,
+            commands::playlist_create,
+            commands::playlist_tracks,
+            commands::playlist_artworks,
+            commands::playlist_add,
+            commands::playlist_remove_track,
+            commands::playlist_move_track,
+            commands::playlist_sort_tracks,
+            commands::playlist_delete,
+            commands::playlist_play,
+            commands::playlist_import_file,
+            commands::playlist_export,
+            commands::queue_export,
+            commands::recent_list,
+            commands::recent_clear,
             commands::list_folder,
             commands::list_folder_places,
             commands::pick_folder,
+            commands::pick_file,
+            commands::pick_image_file,
+            commands::pick_save_file,
             commands::folder_picker_available,
+            commands::file_picker_available,
             commands::list_output_devices,
             commands::library_stats,
             commands::library_scan,
@@ -246,10 +302,17 @@ pub fn run() {
             commands::library_artist_tracks,
             commands::library_genre_tracks,
             commands::library_track,
+            commands::library_tracks_by_paths,
+            commands::library_track_tags,
+            commands::library_update_tags,
             commands::library_folder_tracks,
             commands::library_folder_indexed,
             commands::library_search,
             commands::library_artwork_path,
+            commands::library_preview_artwork,
+            commands::library_auto_artwork,
+            commands::library_duplicates,
+            commands::library_delete_duplicate_tracks,
             // Debug only; see `commands::dev_seed_library`. `generate_handler!`
             // takes no `cfg` on the list itself, so the attribute goes on the
             // handlers and these two names simply do not exist in a release
@@ -359,6 +422,11 @@ fn spawn_state_pump(app: tauri::AppHandle) {
         .name("auvyrix-state-pump".into())
         .spawn(move || {
             let mut last: Option<EngineSnapshot> = None;
+            let mut media_tick = Instant::now();
+            // The last path recorded in the recently-played history. Cleared
+            // on stop so starting the same file again later counts as a new
+            // play; pausing keeps it, so resuming does not re-stamp the row.
+            let mut last_recorded_path: Option<String> = None;
 
             loop {
                 std::thread::sleep(SAMPLE_INTERVAL);
@@ -370,6 +438,15 @@ fn spawn_state_pump(app: tauri::AppHandle) {
 
                 if last.as_ref() == Some(&snapshot) {
                     continue;
+                }
+
+                // The queue follows the engine across its own transitions:
+                // a track that ended, one that changed under a gapless
+                // boundary, one that looped. This is Rust-side, so it works
+                // with every window hidden — the stand-in playlist needed
+                // the main window's webview alive for exactly this.
+                if let Some(prev) = &last {
+                    queue_transition(&app, prev, &snapshot);
                 }
 
                 // The tray's now-playing line and Play/Pause item follow the
@@ -387,6 +464,44 @@ fn spawn_state_pump(app: tauri::AppHandle) {
                         let stopped = snapshot.state == audio::engine::PlayState::Stopped;
                         pending.flush_ready(current, stopped);
                     }
+                    // The tag editor's deferred file writes unload on the
+                    // same transition (see `library::tags::PendingTagWrites`).
+                    if let Some(pending) = app.try_state::<library::tags::PendingTagWrites>() {
+                        let current = snapshot.track.as_ref().map(|t| t.path.as_str());
+                        let stopped = snapshot.state == audio::engine::PlayState::Stopped;
+                        pending.flush_ready(current, stopped);
+                    }
+                }
+
+                // Recently played: one DB row per file, stamped once when the
+                // engine actually starts it (not when a row is clicked, and
+                // not for a track only queued or paused). Before the emit, so
+                // a view refreshing on the state event sees the new row.
+                if snapshot.state == PlayState::Playing {
+                    if let Some(track) = snapshot.track.as_ref() {
+                        if last_recorded_path.as_deref() != Some(track.path.as_str()) {
+                            commands::record_played(&app, &snapshot);
+                            last_recorded_path = Some(track.path.clone());
+                        }
+                    }
+                } else if snapshot.state == PlayState::Stopped || snapshot.track.is_none() {
+                    last_recorded_path = None;
+                }
+
+                // The media overlay follows the same diff as the tray: the
+                // track and the transport state, not the position — a tick
+                // that only moved the position still re-syncs the scrubber,
+                // just once a second rather than sixty times.
+                if last.as_ref().map(os::media::now_playing)
+                    != Some(os::media::now_playing(&snapshot))
+                {
+                    os::media::update(&app, &snapshot);
+                    media_tick = Instant::now();
+                } else if snapshot.state == PlayState::Playing
+                    && media_tick.elapsed() >= MEDIA_TIMELINE_INTERVAL
+                {
+                    os::media::update_timeline(&app, &snapshot);
+                    media_tick = Instant::now();
                 }
 
                 // Logged and carried on, not fatal. Hidden to the tray there may
@@ -402,6 +517,81 @@ fn spawn_state_pump(app: tauri::AppHandle) {
             tracing::debug!("state pump exiting");
         })
         .expect("spawning the state pump");
+}
+
+/// Keep the queue where the engine has gone.
+///
+/// Three transitions, all read off the same diff the pump already computes:
+///
+/// - **Ended**: playing one tick, stopped with nothing loaded the next. The
+///   queue decides what follows — which needs the `stop_requested` flag,
+///   because the user pressing Stop produces the identical pair of
+///   snapshots. The flag lives on the queue and is set by `player_stop`.
+/// - **Changed**: the shown track is a different file than last tick. The
+///   engine advanced by itself at a gapless/crossfade boundary, so the
+///   queue re-points at it and arms the hint behind it — this re-arming is
+///   what used to need a living webview, and is why auto-advance stopped
+///   one track past the armed one when the window was hidden.
+/// - **Looped**: same file, position restarted. Repeat-one (or a one-track
+///   repeat-all) crossed its own boundary gaplessly; the hint that carried
+///   it was consumed by the swap, so it is armed again from here.
+fn queue_transition(app: &AppHandle, prev: &EngineSnapshot, curr: &EngineSnapshot) {
+    use queue::Advance;
+
+    let ended = prev.state == audio::engine::PlayState::Playing
+        && curr.state == audio::engine::PlayState::Stopped
+        && prev.track.is_some();
+    let prev_path = prev.track.as_ref().map(|t| t.path.as_str());
+    let curr_path = curr.track.as_ref().map(|t| t.path.as_str());
+    let changed = curr_path.is_some() && curr_path != prev_path;
+    let looped = curr_path.is_some()
+        && curr_path == prev_path
+        && curr.state == audio::engine::PlayState::Playing
+        && prev.position > curr.position + 1.0;
+    if !ended && !changed && !looped {
+        return;
+    }
+
+    let Some(queue) = app.try_state::<Mutex<queue::PlayQueue>>() else { return };
+    let Some(engine) = app.try_state::<Engine>() else { return };
+
+    let mut queue = queue.lock();
+    if ended {
+        if queue.take_stop_requested() {
+            return;
+        }
+        match queue.advance_after_end() {
+            Advance::Load(path) => {
+                if let Err(e) =
+                    engine.send(EngineCommand::Load { path: PathBuf::from(path), play: true })
+                {
+                    tracing::warn!(error = %e, "queue advance load did not reach the engine");
+                    return;
+                }
+                arm_hint(&engine, &queue);
+            }
+            Advance::Stop => {
+                let _ = engine.send(EngineCommand::SetNext(None));
+            }
+        }
+        return;
+    }
+    if changed {
+        if let Some(path) = curr_path {
+            queue.sync_to_engine(path);
+        }
+    }
+    // Changed and looped both end here: (re-)arm whatever follows now.
+    arm_hint(&engine, &queue);
+}
+
+/// Tell the engine which file follows the current one, from the queue's
+/// current position. The engine ignores a hint it already holds, so calling
+/// this when nothing moved costs one channel send.
+fn arm_hint(engine: &Engine, queue: &queue::PlayQueue) {
+    if let Err(e) = engine.send(EngineCommand::SetNext(queue.hint_path().map(PathBuf::from))) {
+        tracing::warn!(error = %e, "queue hint did not reach the engine");
+    }
 }
 
 /// The part of a snapshot the tray menu shows.

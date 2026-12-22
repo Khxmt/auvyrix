@@ -735,6 +735,8 @@ fn record_for(path: &str, cache_dir: &Path) -> TrackRecord {
         album_artist: tags.album_artist.unwrap_or_default(),
         album: tags.album.unwrap_or_default(),
         genre: tags.genre.unwrap_or_default(),
+        composer: tags.composer.unwrap_or_default(),
+        comment: tags.comment.unwrap_or_default(),
         year: tags.year,
         track_no: tags.track_no,
         track_total: tags.track_total,

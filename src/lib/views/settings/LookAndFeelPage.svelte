@@ -11,6 +11,7 @@
   import SegmentedControl from '../../settings/SegmentedControl.svelte';
   import SkinCard from '../../settings/SkinCard.svelte';
   import ColorField from '../../settings/ColorField.svelte';
+  import PulseMark from '../../PulseMark.svelte';
   import { ACCENT_PRESETS, settings } from '../../stores/settings.svelte';
   import type {
     ArtBackdropId,
@@ -19,6 +20,7 @@
     GradientId,
     MiniModeId,
     MotionId,
+    QueuePlacementId,
     SeekStyleId,
     SkinId,
     ThemeId,
@@ -80,6 +82,11 @@
     { value: 'default', label: 'Default' },
     { value: 'line', label: 'Line' },
     { value: 'pulse', label: 'Pulse' }
+  ];
+
+  const queuePlacements: { value: QueuePlacementId; label: string }[] = [
+    { value: 'under', label: 'Under the artwork' },
+    { value: 'side', label: 'Beside the rail' }
   ];
 
   const closeActions: { value: CloseActionId; label: string }[] = [
@@ -196,17 +203,25 @@
 
   <SettingRow
     label="Logo breathing"
-    description="Light the pulse mark in the title bar and on the player like an RGB LED: it fades up and down through six colours instead of sitting in the accent. Off leaves it still, in the accent you picked. Reduced motion stops it whichever way this is set."
+    description="Light the pulse mark — in the title bar, on the player, on the mini player and at the foot of this screen — like an RGB LED: it fades up and down through six colours instead of sitting in the accent. Off leaves it still, in the accent you picked. Reduced motion stops it whichever way this is set."
   >
-    <SegmentedControl
-      label="Logo breathing"
-      value={settings.pulseBreathOff ? 'off' : 'on'}
-      options={[
-        { value: 'off', label: 'Off' },
-        { value: 'on', label: 'On' }
-      ]}
-      onChange={(v) => settings.setPulseBreathing(v === 'on')}
-    />
+    <!-- The mark itself beside the switch, lit from the same `pulseBreathing`
+         the title bar reads: this is the one control on the screen whose effect
+         you otherwise have to look away from the screen to see, and under
+         reduced motion the preview shows the still accent the switch cannot
+         override. -->
+    <div class="preview">
+      <PulseMark size={22} breathing={settings.pulseBreathing} />
+      <SegmentedControl
+        label="Logo breathing"
+        value={settings.pulseBreathOff ? 'off' : 'on'}
+        options={[
+          { value: 'off', label: 'Off' },
+          { value: 'on', label: 'On' }
+        ]}
+        onChange={(v) => settings.setPulseBreathing(v === 'on')}
+      />
+    </div>
   </SettingRow>
 
   <SettingRow
@@ -313,6 +328,33 @@
   </SettingRow>
 
   <SettingRow
+    label="Queue pane"
+    description="Give the player a collapsible list of what is queued: title, artist, album, year and length, as text in columns, under the artwork. Off takes the key out of the player's header too — this is whether the deck has a list in it at all, not whether the list is open. Q opens and closes it while the player is up."
+  >
+    <SegmentedControl
+      label="Queue pane"
+      value={settings.playerQueuePane ? 'on' : 'off'}
+      options={[
+        { value: 'off', label: 'Off' },
+        { value: 'on', label: 'On' }
+      ]}
+      onChange={(v) => settings.setPlayerQueuePane(v === 'on')}
+    />
+  </SettingRow>
+
+  <SettingRow
+    label="Queue pane position"
+    description="Where that pane sits. Under the artwork is a wide band across the deck, with every column. Beside the rail stands it on end down the left edge of the player, flush against the nav rail, and the artwork and controls move over to make room — the pane then drops the columns it has no width for, year first. Needs the Queue pane on. A window too narrow to hold both lays the pane back under the artwork until there is room."
+  >
+    <SegmentedControl
+      label="Queue pane position"
+      value={settings.queuePanePlacement}
+      options={queuePlacements}
+      onChange={(v) => settings.setQueuePanePlacement(v)}
+    />
+  </SettingRow>
+
+  <SettingRow
     label="Spinning disc"
     description="Draw the now-playing bar's cover as a disc that turns slowly while the track plays, and stops where it was when you pause. The player's own artwork is unaffected."
   >
@@ -368,6 +410,13 @@
     .skins {
       flex-direction: column;
     }
+  }
+
+  /* The live mark and the switch that lights it, on one line. */
+  .preview {
+    display: flex;
+    align-items: center;
+    gap: 12px;
   }
 
   /* Reported state, not a control: no border, no hover, nothing to press. */

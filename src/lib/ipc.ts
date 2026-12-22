@@ -35,6 +35,9 @@ export type TransparencyId = 'off' | 'subtle' | 'strong';
  *  the app surface; `blend` bleeds it into the background. */
 export type ArtBackdropId = 'blend' | 'default';
 export type SeekStyleId = 'default' | 'line' | 'pulse';
+/** Where the player's queue pane sits when it is open: a band under the
+ *  artwork, or a portrait column against the nav rail. */
+export type QueuePlacementId = 'under' | 'side';
 /** Which mini-player size the mini window opens at. The pixel sizes live in
  *  Rust (`os::window::mini_size`) and in the mode's CSS; these names are the
  *  stored value, which must not change when a size is tuned. */
@@ -62,6 +65,13 @@ export interface UiSettings {
   art_hide_carousel: boolean;
   seek_style: SeekStyleId;
   footer_art_disc: boolean;
+  /** Whether the full-screen player offers its queue pane — the collapsible
+   *  column listing of the queue. Off ships: the key is not in the player's
+   *  header either, so this is whether the deck has a list in it at all, not
+   *  whether that list is open. */
+  player_queue_pane: boolean;
+  /** Where that pane sits. Only means anything with `player_queue_pane` on. */
+  queue_pane_placement: QueuePlacementId;
   icon_colors: boolean;
   /** Whether the brand mark holds still rather than breathing through its
    *  colours. Named for the off state so an absent field means the shipped
@@ -204,6 +214,157 @@ export interface LibraryTrack {
   replay_track_peak: number | null;
   replay_album_gain: number | null;
   replay_album_peak: number | null;
+  /** Composer as tagged; empty when the file never declared one. */
+  composer: string;
+  /** Comment as tagged; empty when the file never declared one. */
+  comment: string;
+}
+
+/** What a group actually is, which decides whether deleting from it is
+ *  advisable at all.
+ *
+ *  - `exact` — title, artist, album and length all agree. The extra copies
+ *    really are spares, and only these are preselected.
+ *  - `release` — the same performance issued differently: a remaster, a
+ *    reissue, a single against an album cut. A different master is not a
+ *    spare copy, so none is preselected.
+ *  - `variant` — different performances of one song: acoustic, live,
+ *    instrumental, demo, remix. Not duplicates at all; every copy is flagged
+ *    to keep, and the group is reported only so the user can see why two
+ *    near-identical rows exist. */
+export type DuplicateConfidence = 'exact' | 'release' | 'variant';
+
+/** One member of a duplicate group: the library row, how worth keeping it
+ *  is, and why.
+ *
+ *  `keep` means *do not advise deleting this copy*: one member of an `exact`
+ *  group — the best one — and every present member of a `release` or
+ *  `variant` group. A missing file is never flagged, and a group of nothing
+ *  but missing files flags none. The panel seeds its ticks from this and the
+ *  user overrules it per copy.
+ *
+ *  `quality_score` is tiered rather than weighted: being on disk outranks
+ *  belonging to an album folder, which outranks lossless, which outranks
+ *  resolution and bitrate. A copy whose folder holds the rest of its album
+ *  wins even at a lower bitrate — deleting it would punch a hole in a record
+ *  the library keeps together. `reasons[0]` is the one that decided it. */
+export interface DuplicateTrack {
+  track: LibraryTrack;
+  quality_score: number;
+  reasons: string[];
+  keep: boolean;
+  /** File size in bytes, 0 when the file could not be read. */
+  size_bytes: number;
+  /** Average bitrate measured from size and duration; 0 when unknown. */
+  bitrate_kbps: number;
+  /** The row is indexed but the file is gone. Nothing to delete, and never
+   *  the copy to keep — a rescan is what clears it. */
+  missing: boolean;
+}
+
+/** One detected set of duplicates. `id` is the group's identity (the lowest
+ *  path in it) and `key` is only its label — two recordings of one song at
+ *  different lengths carry the same label and must stay distinct. */
+export interface DuplicateGroup {
+  id: string;
+  key: string;
+  confidence: DuplicateConfidence;
+  tracks: DuplicateTrack[];
+}
+
+/** One path a delete would not remove, and why. Its library row is kept. */
+export interface RemoveFailure {
+  path: string;
+  error: string;
+}
+
+/** What a duplicate deletion actually did, per path. A half-completed sweep
+ *  is the case worth reporting precisely, so the three outcomes are separate:
+ *  files this call removed, rows dropped for files that had already gone, and
+ *  files still on disk (whose rows are kept — a row dropped for a file that is
+ *  still there hides the track while it goes on taking up the space). */
+export interface RemoveReport {
+  removed: string[];
+  already_gone: string[];
+  failed: RemoveFailure[];
+}
+
+/** One file’s editable tags, from the main player’s ⋯ editor. Read straight
+ *  from the file (the library row supplies only `artwork_id`), so an
+ *  unscanned file still opens with its real tags. `directory` is the file’s
+ *  parent folder, shown read-only. `deferred` is true only on a save result
+ *  whose file write is queued until the playing file unloads — the library
+ *  row already holds the new values either way. */
+export interface TrackTagInfo {
+  path: string;
+  directory: string;
+  title: string;
+  artist: string;
+  album: string;
+  album_artist: string;
+  genre: string;
+  composer: string;
+  comment: string;
+  year: number | null;
+  track_no: number | null;
+  disc_no: number | null;
+  artwork_id: string | null;
+  has_art: boolean;
+  deferred: boolean;
+}
+
+/** One file’s raw lyrics text for the tag editor’s Lyrics tab: embedded tag
+ *  first, then a `.lrc` sidecar, unparsed so metadata tags and untimed lines
+ *  survive an edit. `source` is `'embedded'`, `'sidecar'`, or null when the
+ *  file has neither. */
+export interface EmbeddedLyricsInfo {
+  source: string | null;
+  text: string | null;
+}
+
+/** What a lyrics save did. `deferred` is true when the file is loaded and
+ *  the write waits for it to unload; the editor says so rather than claiming
+ *  the file already carries the new text. */
+export interface EmbeddedLyricsOutcome {
+  deferred: boolean;
+}
+
+/** What an auto album-art search did. A confident match (`confident`) has
+ *  already been written to the album — `applied` files now, `deferred` ones
+ *  queued until unload, `failed` ones that could not be written. A weak
+ *  match writes nothing and returns only the cached `artwork_id` preview to
+ *  stage. */
+export interface AutoArtworkOutcome {
+  artwork_id: string;
+  source: string;
+  candidate: string;
+  confident: boolean;
+  applied: number;
+  deferred: number;
+  failed: number;
+  album_tracks: number;
+}
+
+/** What a tag-editor save overwrites. Text fields are the whole new value —
+ *  empty clears the tag; numeric fields are null when cleared. `art_action`
+ *  is `'keep'`, `'remove'` or `'replace'` (with `art_path` picked from disk,
+ *  or `art_key` — a cached preview key from the auto art search — for the
+ *  last). */
+export interface TrackTagEdits {
+  title: string;
+  artist: string;
+  album: string;
+  album_artist: string;
+  genre: string;
+  composer: string;
+  comment: string;
+  year: number | null;
+  track_no: number | null;
+  disc_no: number | null;
+  art_action: string;
+  art_path: string | null;
+  /** Cached preview key to embed instead of a picked file (auto art search). */
+  art_key: string | null;
 }
 
 /** One row of the album browse. `artist` is the album artist where tagged,
@@ -324,6 +485,15 @@ export interface StreamingSettings {
   show_servers: boolean;
 }
 
+/** Playback modes, as the Rust side stores them. The queue is seeded from
+ *  these at startup and writes back through `queue_set_repeat` /
+ *  `queue_set_shuffle`, so the saved modes and the live ones cannot drift:
+ *  repeat is `'off' | 'all' | 'one'`, matching `RepeatMode` in Rust. */
+export interface PlaybackSettings {
+  repeat: 'off' | 'all' | 'one';
+  shuffle: boolean;
+}
+
 export interface Settings {
   version: number;
   ui: UiSettings;
@@ -333,6 +503,7 @@ export interface Settings {
   lyrics: LyricsSettings;
   streaming: StreamingSettings;
   dsp: DspSettings;
+  playback: PlaybackSettings;
 }
 
 /** Every DSP setting, as the Rust side stores them. Mirrors
@@ -404,6 +575,12 @@ export interface TrackSnapshot {
   /** Significant bits, or 0 for a lossy codec. */
   bit_depth: number;
   codec: string;
+  /** Audio bitrate in kbps as the file declares it; 0 when unknown.
+   *
+   *  The encoded audio's own rate, read from the container — not the file's
+   *  size over its duration, which counts tags and embedded artwork and reads
+   *  a 320 kbps MP3 as 326. */
+  bitrate_kbps: number;
   /** The file's declared ReplayGain gains in decibels, as written, or null
    *  when undeclared. Reported whether or not ReplayGain mode is on; what is
    *  applied is `replay_gain_db` on the snapshot. */
@@ -430,6 +607,13 @@ export interface EngineSnapshot {
    *  reports it. Exclusive is not bit-perfect; this only says the mixer
    *  was bypassed. */
   exclusive: boolean;
+  /** Friendly name of the device the stream is actually open on, or null when
+   *  nothing is open.
+   *
+   *  What was opened, not what the settings asked for: an exclusive attempt a
+   *  device refuses falls back to shared mode, and a configured device that is
+   *  gone falls back to the system default. */
+  device_name: string | null;
   /** ReplayGain actually applied to the track being decoded, in decibels,
    *  after mode, preamp and the clipping cap — or null when nothing is
    *  applied. Set by the engine alone; never computed here from the tags. */
@@ -482,6 +666,60 @@ export interface DeviceInfo {
   sample_rates: number[];
 }
 
+/** One playable row, from wherever it came. `subtitle` is the artist where
+ *  the source has one and empty where it does not; `artworkId` is a
+ *  thumbnail cache key, null for a file the scanner has never seen;
+ *  `duration` is seconds, 0 when not known without decoding. */
+export interface QueueItem {
+  path: string;
+  title: string;
+  subtitle: string;
+  artwork_id: string | null;
+  duration: number;
+}
+
+/** The play queue as Rust holds it: tracks already in play order, with the
+ *  position of the playing track (-1 when the queue is not pointed at
+ *  anything). The frontend mirrors this; it does not compute it. */
+export interface QueueSnapshot {
+  source: string | null;
+  items: QueueItem[];
+  index: number;
+  repeat: 'off' | 'all' | 'one';
+  shuffle: boolean;
+  has_next: boolean;
+  has_previous: boolean;
+}
+
+/** Fields a custom playlist can be sorted by. Playlist rows copy title,
+ *  artist (`subtitle`) and duration, not the library album, so those are the
+ *  sort keys both sides offer. */
+export type PlaylistSortKey = 'title' | 'artist' | 'duration';
+
+/** One line of the playlist list. Timestamps are seconds since the epoch.
+ *  `total_duration` is in seconds: how long playing every track takes, summed
+ *  in Rust, and 0 when the playlist is empty or no track lengths are known. */
+export interface PlaylistSummary {
+  id: number;
+  name: string;
+  track_count: number;
+  total_duration: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/** One entry in the recently-played history: the queue row it was when it
+ *  played, plus when it last started (seconds since the epoch). The history
+ *  lives in the library database; the tab shows the last 7 days of it. */
+export interface RecentTrack {
+  path: string;
+  title: string;
+  subtitle: string;
+  artwork_id: string | null;
+  duration: number;
+  played_at: number;
+}
+
 /** Commands the Rust side exposes, with their argument and return types. */
 interface Commands {
   app_info: { args: void; returns: AppInfo };
@@ -502,6 +740,17 @@ interface Commands {
   lyrics_scan: { args: { path: string }; returns: LyricsResult };
   /** Look a track up on LRCLIB and save the lyrics into its file. */
   lyrics_fetch_and_embed: { args: { path: string }; returns: LyricsFetchOutcome };
+  /** One file’s raw lyrics text (embedded, else sidecar) for the editor. */
+  library_embedded_lyrics: { args: { path: string }; returns: EmbeddedLyricsInfo };
+  /** Write edited lyrics into the file’s embedded tag (deferred while loaded). */
+  library_update_embedded_lyrics: {
+    args: { path: string; text: string };
+    returns: EmbeddedLyricsOutcome;
+  };
+  /** Read a picked lyrics file for import (bounded, lyric extensions only). */
+  library_read_lyrics_file: { args: { path: string }; returns: string };
+  /** Write the editor’s lyrics out to a user-chosen file (export). */
+  library_write_lyrics_file: { args: { path: string; text: string }; returns: void };
   /** Shrink to the mini player. Rust owns the transition: it builds or reuses
    *  the mini window, sizes and places it, and hides the main window. */
   window_enter_mini: { args: { mode: MiniModeId }; returns: void };
@@ -511,8 +760,6 @@ interface Commands {
   /** Whether an icon could actually be put in the notification area at
    *  startup — capability and outcome, not a request. */
   tray_available: { args: void; returns: boolean };
-  /** Ask the main window to change track. See {@link PlayerControl}. */
-  player_relay: { args: { action: PlayerControl }; returns: void };
   player_load: { args: { path: string; play?: boolean }; returns: void };
   player_play: { args: void; returns: void };
   player_pause: { args: void; returns: void };
@@ -520,14 +767,82 @@ interface Commands {
   player_stop: { args: void; returns: void };
   player_seek: { args: { seconds: number }; returns: void };
   player_set_volume: { args: { volume: number }; returns: void };
-  player_set_next: { args: { path: string | null }; returns: void };
   player_snapshot: { args: void; returns: EngineSnapshot };
+
+  // The queue (phase 6). Every mutating command returns the queue after the
+  // change, loaded and hint-armed where that applies, so the caller renders
+  // from the answer rather than predicting it.
+  queue_state: { args: void; returns: QueueSnapshot };
+  queue_play_list: {
+    args: { source: string; items: QueueItem[]; index: number; already_shuffled?: boolean };
+    returns: QueueSnapshot;
+  };
+  queue_play_at: { args: { index: number }; returns: QueueSnapshot };
+  queue_next: { args: void; returns: QueueSnapshot };
+  queue_previous: { args: void; returns: QueueSnapshot };
+  queue_set_list: {
+    args: { source: string; items: QueueItem[] };
+    returns: QueueSnapshot;
+  };
+  /** Refresh one path’s copied display fields after a tag edit. */
+  queue_update_item: {
+    args: { path: string; title: string; subtitle: string; artwork_id: string | null };
+    returns: QueueSnapshot;
+  };
+  queue_enqueue: { args: { items: QueueItem[] }; returns: QueueSnapshot };
+  queue_remove: { args: { index: number }; returns: QueueSnapshot };
+  queue_move: { args: { from: number; to: number }; returns: QueueSnapshot };
+  queue_clear: { args: void; returns: QueueSnapshot };
+  queue_set_repeat: { args: { repeat: 'off' | 'all' | 'one' }; returns: QueueSnapshot };
+  queue_set_shuffle: { args: { shuffle: boolean }; returns: QueueSnapshot };
+
+  // Saved playlists (schema v6) and their files.
+  playlist_list: { args: void; returns: PlaylistSummary[] };
+  playlist_create: { args: { name: string; items: QueueItem[] }; returns: number };
+  playlist_tracks: { args: { id: number }; returns: QueueItem[] };
+  /** Up to `limit` random cover keys from the songs in one playlist. */
+  playlist_artworks: { args: { id: number; limit?: number }; returns: string[] };
+  playlist_add: { args: { id: number; items: QueueItem[] }; returns: void };
+  /** Remove the entry at `position`; resolves to the renumbered saved order. */
+  playlist_remove_track: {
+    args: { id: number; position: number };
+    returns: QueueItem[];
+  };
+  /** Move an entry from one saved position to another; returns the new order. */
+  playlist_move_track: {
+    args: { id: number; from: number; to: number };
+    returns: QueueItem[];
+  };
+  /** Sort by one of the fields a playlist row carries; returns the new order. */
+  playlist_sort_tracks: {
+    args: { id: number; sort: PlaylistSortKey; desc?: boolean };
+    returns: QueueItem[];
+  };
+  playlist_delete: { args: { id: number }; returns: void };
+  playlist_play: { args: { id: number; index?: number }; returns: QueueSnapshot };
+  playlist_import_file: { args: { path: string }; returns: PlaylistSummary };
+  playlist_export: { args: { id: number; path: string }; returns: void };
+  queue_export: { args: { path: string }; returns: void };
+
+  // Recently played (schema v7): history written by the Rust state pump when
+  // a track starts, read for the last 7 days, cleared only by the user.
+  recent_list: { args: void; returns: RecentTrack[] };
+  recent_clear: { args: void; returns: void };
   list_folder: { args: { path: string }; returns: FolderListing };
   list_folder_places: { args: void; returns: FolderPlace[] };
   /** Show the shell's folder picker. Null is a cancelled dialog, which is an
    *  outcome rather than an error. */
   pick_folder: { args: { start?: string | null }; returns: string | null };
+  /** Show the shell's file picker over the playlist formats. */
+  pick_file: { args: { start?: string | null }; returns: string | null };
+  /** Show the shell's save dialog with the name pre-filled. */
+  pick_save_file: { args: { name: string }; returns: string | null };
+  /** Show the shell's image picker, for embedding cover art from a file. */
+  pick_image_file: { args: { start?: string | null }; returns: string | null };
+  /** Show the shell's lyrics picker, for importing lyric files (.lrc/.krc/.srt/.txt). */
+  pick_lyrics_file: { args: { start?: string | null }; returns: string | null };
   folder_picker_available: { args: void; returns: boolean };
+  file_picker_available: { args: void; returns: boolean };
   list_output_devices: { args: void; returns: DeviceInfo[] };
 
   library_stats: { args: void; returns: LibraryStats };
@@ -555,10 +870,38 @@ interface Commands {
   library_artist_tracks: { args: { artist: string; limit?: number }; returns: LibraryTrack[] };
   library_genre_tracks: { args: { genre: string; limit?: number }; returns: LibraryTrack[] };
   library_track: { args: { path: string }; returns: LibraryTrack | null };
+  /** The rows for a set of paths, for the facts a queue row does not carry —
+   *  the album and the year. Paths the scanner has never seen are absent from
+   *  the answer rather than null in it. */
+  library_tracks_by_paths: { args: { paths: string[] }; returns: LibraryTrack[] };
+  /** One file’s tags as read from the file, for the main player’s ⋯ editor. */
+  library_track_tags: { args: { path: string }; returns: TrackTagInfo };
+  /** Write the tag editor’s values into the file (deferred while it is
+   *  loaded) and its library row; returns the tags as saved. */
+  library_update_tags: {
+    args: { path: string; edits: TrackTagEdits };
+    returns: TrackTagInfo;
+  };
   library_folder_tracks: { args: { folder: string; limit?: number }; returns: LibraryTrack[] };
   library_folder_indexed: { args: { folder: string }; returns: boolean };
   library_search: { args: { query: string; limit?: number }; returns: LibraryTrack[] };
   library_artwork_path: { args: { key: string; large?: boolean }; returns: string | null };
+  /** Cache a just-picked cover image and return its thumbnail key, for the
+   *  tag editor’s art preview. The save reuses the same content-addressed key. */
+  library_preview_artwork: { args: { path: string }; returns: string };
+  /** Search cover art online for one track; a confident match is also
+   *  written to every other track of its album. */
+  library_auto_artwork: { args: { path: string }; returns: AutoArtworkOutcome };
+  /** Groups of likely duplicate recordings, with the best copy flagged.
+   *  Read-only — nothing is deleted or moved. */
+  library_duplicates: { args: void; returns: DuplicateGroup[] };
+  /** Delete `paths` and remove the library rows of whatever actually left the
+   *  disk. `permanent` false (the default) sends the files to the Recycle Bin
+   *  as one undoable batch; true unlinks them and cannot be undone. */
+  library_delete_duplicate_tracks: {
+    args: { paths: string[]; permanent?: boolean };
+    returns: RemoveReport;
+  };
 
   // Debug builds only. The Rust handlers are behind `cfg(debug_assertions)`,
   // so in a release build these names resolve to nothing and the calls reject.
@@ -609,12 +952,17 @@ export const ipc = {
   setDspSettings: (dsp: DspSettings) => call('set_dsp_settings', { dsp }),
   scanLyrics: (path: string) => call('lyrics_scan', { path }),
   fetchLyrics: (path: string) => call('lyrics_fetch_and_embed', { path }),
+  embeddedLyrics: (path: string) => call('library_embedded_lyrics', { path }),
+  updateEmbeddedLyrics: (path: string, text: string) =>
+    call('library_update_embedded_lyrics', { path, text }),
+  readLyricsFile: (path: string) => call('library_read_lyrics_file', { path }),
+  writeLyricsFile: (path: string, text: string) =>
+    call('library_write_lyrics_file', { path, text }),
 
   enterMini: (mode: MiniModeId) => call('window_enter_mini', { mode }),
   exitMini: () => call('window_exit_mini'),
   quit: () => call('window_quit'),
   trayAvailable: () => call('tray_available'),
-  relay: (action: PlayerControl) => call('player_relay', { action }),
 
   load: (path: string, play = true) => call('player_load', { path, play }),
   play: () => call('player_play'),
@@ -623,13 +971,54 @@ export const ipc = {
   stop: () => call('player_stop'),
   seek: (seconds: number) => call('player_seek', { seconds }),
   setVolume: (volume: number) => call('player_set_volume', { volume }),
-  setNext: (path: string | null) => call('player_set_next', { path }),
   snapshot: () => call('player_snapshot'),
+
+  queueState: () => call('queue_state'),
+  queuePlayList: (source: string, items: QueueItem[], index: number, alreadyShuffled?: boolean) =>
+    call('queue_play_list', { source, items, index, already_shuffled: alreadyShuffled }),
+  queuePlayAt: (index: number) => call('queue_play_at', { index }),
+  queueNext: () => call('queue_next'),
+  queuePrevious: () => call('queue_previous'),
+  queueSetList: (source: string, items: QueueItem[]) => call('queue_set_list', { source, items }),
+  queueUpdateItem: (path: string, title: string, subtitle: string, artworkId: string | null) =>
+    call('queue_update_item', { path, title, subtitle, artwork_id: artworkId }),
+  queueEnqueue: (items: QueueItem[]) => call('queue_enqueue', { items }),
+  queueRemove: (index: number) => call('queue_remove', { index }),
+  queueMove: (from: number, to: number) => call('queue_move', { from, to }),
+  queueClear: () => call('queue_clear'),
+  queueSetRepeat: (repeat: 'off' | 'all' | 'one') => call('queue_set_repeat', { repeat }),
+  queueSetShuffle: (shuffle: boolean) => call('queue_set_shuffle', { shuffle }),
+
+  playlistList: () => call('playlist_list'),
+  playlistCreate: (name: string, items: QueueItem[]) => call('playlist_create', { name, items }),
+  playlistTracks: (id: number) => call('playlist_tracks', { id }),
+  playlistArtworks: (id: number, limit?: number) =>
+    call('playlist_artworks', { id, limit }),
+  playlistAdd: (id: number, items: QueueItem[]) => call('playlist_add', { id, items }),
+  playlistRemoveTrack: (id: number, position: number) =>
+    call('playlist_remove_track', { id, position }),
+  playlistMoveTrack: (id: number, from: number, to: number) =>
+    call('playlist_move_track', { id, from, to }),
+  playlistSortTracks: (id: number, sort: PlaylistSortKey, desc = false) =>
+    call('playlist_sort_tracks', { id, sort, desc }),
+  playlistDelete: (id: number) => call('playlist_delete', { id }),
+  playlistPlay: (id: number, index?: number) => call('playlist_play', { id, index }),
+  playlistImportFile: (path: string) => call('playlist_import_file', { path }),
+  playlistExport: (id: number, path: string) => call('playlist_export', { id, path }),
+  queueExport: (path: string) => call('queue_export', { path }),
+
+  recentList: () => call('recent_list'),
+  recentClear: () => call('recent_clear'),
 
   listFolder: (path: string) => call('list_folder', { path }),
   folderPlaces: () => call('list_folder_places'),
   pickFolder: (start?: string | null) => call('pick_folder', { start }),
+  pickFile: (start?: string | null) => call('pick_file', { start }),
+  pickSaveFile: (name: string) => call('pick_save_file', { name }),
+  pickImageFile: (start?: string | null) => call('pick_image_file', { start }),
+  pickLyricsFile: (start?: string | null) => call('pick_lyrics_file', { start }),
   folderPickerAvailable: () => call('folder_picker_available'),
+  filePickerAvailable: () => call('file_picker_available'),
   listOutputDevices: () => call('list_output_devices'),
 
   libraryStats: () => call('library_stats'),
@@ -652,11 +1041,20 @@ export const ipc = {
     call('library_artist_tracks', { artist, limit }),
   genreTracks: (genre: string, limit?: number) => call('library_genre_tracks', { genre, limit }),
   libraryTrack: (path: string) => call('library_track', { path }),
+  tracksByPaths: (paths: string[]) => call('library_tracks_by_paths', { paths }),
+  trackTags: (path: string) => call('library_track_tags', { path }),
+  updateTags: (path: string, edits: TrackTagEdits) =>
+    call('library_update_tags', { path, edits }),
   folderTracks: (folder: string, limit?: number) =>
     call('library_folder_tracks', { folder, limit }),
   folderIndexed: (folder: string) => call('library_folder_indexed', { folder }),
   searchLibrary: (query: string, limit?: number) => call('library_search', { query, limit }),
   artworkPath: (key: string, large?: boolean) => call('library_artwork_path', { key, large }),
+  previewArtworkImage: (path: string) => call('library_preview_artwork', { path }),
+  autoArtwork: (path: string) => call('library_auto_artwork', { path }),
+  libraryDuplicates: () => call('library_duplicates'),
+  deleteDuplicateTracks: (paths: string[], permanent = false) =>
+    call('library_delete_duplicate_tracks', { paths, permanent }),
 
 };
 
@@ -684,20 +1082,8 @@ export const devIpc = {
 /** Name of the one event the engine emits. */
 export const PLAYER_STATE_EVENT = 'player:state';
 
-/** Name of the event the tray and the mini player send to the main window. */
-export const PLAYER_CONTROL_EVENT = 'player:control';
-
 /** Name of the event telling the mini window which size it is now. */
 export const MINI_MODE_EVENT = 'window:mini-mode';
-
-/** A transport action that only the webview can carry out.
- *
- *  Play, pause, seek and volume go straight to the engine, which knows what
- *  they mean. What follows the current track does not live in the engine — it
- *  is the frontend's stand-in playlist — so previous and next arrive here
- *  instead, addressed to the main window, which is the one holding the list
- *  being listened to. Phase 6's queue is what moves this into Rust. */
-export type PlayerControl = 'previous' | 'next';
 
 /** Function returned by {@link onPlayerState}; call it to stop listening. */
 export type Unlisten = () => void;
@@ -719,24 +1105,6 @@ export async function onPlayerState(
   const { listen } = await import('@tauri-apps/api/event');
   const unlisten = await listen<EngineSnapshot>(PLAYER_STATE_EVENT, (e) => handler(e.payload));
   return unlisten;
-}
-
-/**
- * Subscribe to transport controls relayed from the tray or the mini player.
- *
- * Subscribed by the **main window only** — `App.svelte`. The event is addressed
- * to that window rather than broadcast, because each webview has its own copy
- * of the playlist store and only this one holds the list being listened to; a
- * broadcast would advance two playlists and move the track twice.
- *
- * Outside Tauri this resolves to a no-op, like {@link onPlayerState}.
- */
-export async function onPlayerControl(
-  handler: (action: PlayerControl) => void
-): Promise<Unlisten> {
-  if (!inTauri) return () => {};
-  const { listen } = await import('@tauri-apps/api/event');
-  return listen<PlayerControl>(PLAYER_CONTROL_EVENT, (e) => handler(e.payload));
 }
 
 /**

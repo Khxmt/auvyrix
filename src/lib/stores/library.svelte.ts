@@ -14,7 +14,7 @@
  *  are per album, artist or genre and are bounded by the same cap the bridge
  *  imposes. */
 
-import { ipc, IpcUnavailableError } from '../ipc';
+import { ipc, IpcUnavailableError, type DuplicateGroup, type RemoveReport } from '../ipc';
 import type { Album, LibraryStats, LibraryTrack, NamedGroup, ScanProgress } from '../ipc';
 import { forgetArtwork } from '../artwork';
 
@@ -121,6 +121,11 @@ class LibraryState {
   /** Whether Songs is showing less than the whole library, so a view can tell
    *  "no songs match" apart from "no songs indexed". */
   readonly songsFiltered = $derived(this.songGenre !== '' || this.songQuality !== 'any');
+
+  /** Detected duplicate groups, one row per copy with the best flagged `keep`.
+   *  Empty until the user asks for them, and cleared on every rescan. */
+  duplicates = $state<DuplicateGroup[]>([]);
+  duplicatesLoading = $state(false);
 
   /** Per-list load state, genuinely per list.
    *
@@ -346,6 +351,7 @@ class LibraryState {
   invalidate() {
     this.fetched.clear();
     forgetArtwork();
+    this.duplicates = [];
     void this.refreshStatus();
 
     // Reload the lists some screen has asked for, rather than the ones that
@@ -468,6 +474,58 @@ class LibraryState {
     this.songGenre = '';
     this.songQuality = 'any';
     this.reloadSongs();
+  }
+
+  /** Scan the whole library for likely duplicate songs and score every copy,
+   *  flagging the one worth keeping. Read-only: nothing is deleted or moved. */
+  async findDuplicates() {
+    this.duplicatesLoading = true;
+    this.duplicates = [];
+    try {
+      this.duplicates = await ipc.libraryDuplicates();
+    } catch (e) {
+      ignoreOutsideTauri('library duplicates')(e);
+      this.duplicates = [];
+    } finally {
+      this.duplicatesLoading = false;
+    }
+  }
+
+  /** Delete `paths` and drop the library rows of whatever actually left the
+   *  disk. `permanent` false sends them to the Recycle Bin as one undoable
+   *  batch; true unlinks them for good.
+   *
+   *  Returns the engine's per-path report so the caller can say what happened
+   *  — including the files that would not go — and rethrows anything other
+   *  than "not running in Tauri", because a failed deletion is not something
+   *  the review may quietly swallow.
+   *
+   *  The surviving rows are pruned from the groups rather than the whole
+   *  review being thrown away: a sweep that half worked should leave the user
+   *  looking at exactly what is left, not at an empty panel. */
+  async deleteDuplicateTracks(paths: string[], permanent = false): Promise<RemoveReport> {
+    let report: RemoveReport = { removed: [], already_gone: [], failed: [] };
+    try {
+      report = await ipc.deleteDuplicateTracks(paths, permanent);
+    } catch (e) {
+      ignoreOutsideTauri('delete duplicate tracks')(e);
+      if (e instanceof IpcUnavailableError) return report;
+      throw e;
+    }
+
+    const gone = new Set([...report.removed, ...report.already_gone]);
+    if (gone.size > 0) {
+      this.duplicates = this.duplicates
+        .map((group) => ({
+          ...group,
+          tracks: group.tracks.filter((track) => !gone.has(track.track.path))
+        }))
+        // A group with one copy left is no longer a duplicate of anything.
+        .filter((group) => group.tracks.length > 1);
+      this.songs = this.songs.filter((track) => !gone.has(track.path));
+      void this.refreshStatus();
+    }
+    return report;
   }
 
   /** Drop the list and fetch it again under the current sort and filters.
@@ -726,6 +784,46 @@ class LibraryState {
    *  file the scanner has never seen — played from the Folders view, outside
    *  every configured music folder — resolves to null, and the player falls
    *  back to no artwork rather than showing the previous track's cover. */
+  /** Re-read one file's row wherever it is on screen.
+   *
+   *  What the tag editor opened from a list needs: the edit changed the row
+   *  under a path that has not moved, and every loaded list is holding the
+   *  pre-edit copy of it. Re-fetched rather than patched from the editor's
+   *  own fields, because the row carries more than the editor shows (artwork
+   *  key, ReplayGain, format) and a hand-written patch would be the one place
+   *  the two could disagree.
+   *
+   *  Lists the file is not in are left alone; a list that is not loaded has
+   *  nothing to correct. */
+  refreshTrack(path: string) {
+    ipc
+      .libraryTrack(path)
+      .then((fresh) => {
+        if (fresh === null) return;
+        const swap = (rows: LibraryTrack[]) =>
+          rows.some((row) => row.path === path)
+            ? rows.map((row) => (row.path === path ? fresh : row))
+            : rows;
+        this.songs = swap(this.songs);
+        this.tracks = swap(this.tracks);
+        this.hits = swap(this.hits);
+        this.folderRows = swap(this.folderRows);
+        if (this.nowPlayingPath === path) this.nowPlaying = fresh;
+      })
+      .catch(ignoreOutsideTauri('library_track'));
+  }
+
+  /** Re-read the playing track’s row even when the path has not changed.
+   *
+   *  [`syncNowPlaying`] guards on the path, which is right for the engine’s
+   *  per-tick calls and stale for the tag editor: saving there changes the
+   *  row under the same path, and without this the player would keep showing
+   *  the pre-edit title and cover from the cached row. */
+  reloadNowPlaying(path: string) {
+    this.nowPlayingPath = null;
+    this.syncNowPlaying(path);
+  }
+
   syncNowPlaying(path: string | null) {
     if (path === this.nowPlayingPath) return;
     this.nowPlayingPath = path;

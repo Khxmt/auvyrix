@@ -12,6 +12,7 @@
   import DspPanel from '../../dsp/DspPanel.svelte';
   import Led from '../../dsp/Led.svelte';
   import { LED_DEFAULTS, LED_PRESETS, settings, type LedId } from '../../stores/settings.svelte';
+  import { toast } from '../../stores/toast.svelte';
 
   /** The lamps, in the order they appear on the panel — which is the order
    *  they appear in the signal path. */
@@ -50,7 +51,15 @@
   <section class="card" aria-label="Indicator lamps">
     <header class="card-head">
       <h2>Indicator lamps</h2>
-      <button type="button" class="ghost" disabled={!customised} onclick={() => settings.resetLeds()}>
+      <button
+        type="button"
+        class="ghost"
+        disabled={!customised}
+        onclick={() => {
+          settings.resetLeds();
+          toast.success('Indicator lamps reset');
+        }}
+      >
         Reset
       </button>
     </header>

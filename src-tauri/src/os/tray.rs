@@ -12,11 +12,9 @@
 //! so [`update`] hops there with `run_on_main_thread`; it is called from the
 //! state pump, which is its own OS thread.
 //!
-//! Previous and Next are *relayed to the main window* rather than sent to the
-//! engine. What follows the current track is the frontend's stand-in playlist
-//! (`src/lib/stores/playlist.svelte.ts`) and not an engine-side queue, so the
-//! webview is the only thing that knows. Phase 6's `queue.rs` is what moves
-//! that answer into Rust; until then the relay is the honest shape.
+//! Previous and Next step the Rust queue directly — the queue has lived in
+//! Rust since phase 6, so the tray needs no window alive to know what
+//! follows the current track.
 
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -184,10 +182,9 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
 
     match id {
         ID_PLAY_PAUSE => send(app, EngineCommand::TogglePlay),
-        // Relayed, not sent: what plays next is the webview's to decide. See the
-        // module note.
-        ID_PREVIOUS => crate::relay_player_control(app, crate::PlayerControl::Previous),
-        ID_NEXT => crate::relay_player_control(app, crate::PlayerControl::Next),
+        // Stepped in Rust, restart rule included — see `commands::queue_step`.
+        ID_PREVIOUS => crate::commands::queue_step(app, -1),
+        ID_NEXT => crate::commands::queue_step(app, 1),
         ID_SHOW => window::show_main(app),
         ID_QUIT => window::quit(app),
         ID_NOW_PLAYING => {}

@@ -21,6 +21,7 @@
   import TransportButton from './player/TransportButton.svelte';
   import Menu, { type MenuItem } from './Menu.svelte';
   import { playlist } from './stores/playlist.svelte';
+  import { toast } from './stores/toast.svelte';
   import type { RepeatMode } from './stores/player.svelte';
 
   interface Props {
@@ -69,13 +70,28 @@
 
   function chooseRepeat(mode: RepeatMode) {
     playlist.setRepeat(mode);
+    toast.info(
+      mode === 'one'
+        ? 'Repeat: this song'
+        : mode === 'all'
+          ? 'Repeat: this category'
+          : 'Repeat: off'
+    );
     close();
   }
 
-  function chooseShuffle(choice: ShuffleChoice) {
-    if (choice === 'category') void playlist.shuffleLibrary();
-    else playlist.setShuffle(choice === 'songs');
+  async function chooseShuffle(choice: ShuffleChoice) {
     close();
+    if (choice === 'category') {
+      const result = await playlist.shuffleLibrary();
+      if (result === 'ok') toast.success('Shuffled the library');
+      else if (result === 'empty') toast.warning('Nothing in the library to shuffle');
+      else if (result === 'failed') toast.error('Could not shuffle the library');
+      return;
+    }
+    const on = choice === 'songs';
+    playlist.setShuffle(on);
+    toast.info(on ? 'Shuffle: songs' : 'Shuffle: off');
   }
 
   function close() {

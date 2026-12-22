@@ -1,6 +1,6 @@
 [package]
 name = "auvyrix"
-version = "2.1.0"
+version = "2.3.0"
 description = "Bit-perfect lossless music player for Windows"
 authors = ["Auvyrix contributors"]
 license = "GPL-3.0-or-later"

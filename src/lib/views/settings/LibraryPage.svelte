@@ -19,10 +19,10 @@
   import { scanProgressFraction, scanStatusText } from '../../ScanStatus.svelte';
   import { settings } from '../../stores/settings.svelte';
   import { library } from '../../stores/library.svelte';
+  import { toast } from '../../stores/toast.svelte';
   import { ipc, IpcUnavailableError, type SkippedFolder } from '../../ipc';
 
   let newFolders = $state('');
-  let libraryError = $state<string | null>(null);
   let skippedNotes = $state<SkippedFolder[]>([]);
   let busy = $state(false);
   let picking = $state(false);
@@ -52,10 +52,20 @@
       .filter((line) => line !== '')
   );
 
+  /** The last segment of a folder path, for a toast that stays readable. */
+  function folderLabel(target: string): string {
+    const trimmed = target.replace(/[\\/]+$/, '');
+    return trimmed.split(/[\\/]/).pop() || target;
+  }
+
+  function report(what: string, e: unknown) {
+    if (e instanceof IpcUnavailableError) return;
+    toast.error(`${what}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+
   async function addFolders(paths: string[]) {
     if (paths.length === 0 || busy || picking) return;
     busy = true;
-    libraryError = null;
     skippedNotes = [];
     try {
       const outcome = await settings.addFolders(paths);
@@ -69,11 +79,20 @@
       // Adding folders starts a scan on the Rust side; the browse lists and
       // the artwork memo are stale from this moment.
       library.invalidate();
+      if (outcome.added.length > 0) {
+        const count = outcome.added.length;
+        toast.success(
+          `Added ${count} ${count === 1 ? 'folder' : 'folders'} — scanning the library`
+        );
+      } else if (outcome.skipped.length > 0) {
+        toast.warning('No new folders added — they are already in the library');
+      }
     } catch (e) {
-      libraryError =
+      toast.error(
         e instanceof IpcUnavailableError
           ? 'Music folders need the desktop app; they are unavailable in a browser.'
-          : String(e);
+          : `could not add the folders: ${e instanceof Error ? e.message : String(e)}`
+      );
     } finally {
       busy = false;
     }
@@ -84,7 +103,6 @@
   async function browse() {
     if (busy || picking) return;
     picking = true;
-    libraryError = null;
     try {
       const start = parsedFolders.at(-1) ?? settings.folders.at(-1) ?? null;
       const chosen = await ipc.pickFolder(start);
@@ -94,7 +112,7 @@
       picking = false;
       if (chosen !== null) await addFolders([chosen]);
     } catch (e) {
-      if (!(e instanceof IpcUnavailableError)) libraryError = String(e);
+      report('could not choose a folder', e);
     } finally {
       picking = false;
     }
@@ -103,24 +121,33 @@
   async function removeFolder(path: string) {
     if (busy) return;
     busy = true;
-    libraryError = null;
     try {
       await settings.removeFolder(path);
       library.invalidate();
+      toast.success(`Removed “${folderLabel(path)}” and forgot its tracks`);
     } catch (e) {
-      if (!(e instanceof IpcUnavailableError)) libraryError = String(e);
+      report('could not remove the folder', e);
     } finally {
       busy = false;
     }
   }
 
   async function rescan() {
-    libraryError = null;
     try {
       await ipc.scanLibrary();
       await library.refreshStatus();
+      toast.info('Rescanning the library…');
     } catch (e) {
-      if (!(e instanceof IpcUnavailableError)) libraryError = String(e);
+      report('could not start a rescan', e);
+    }
+  }
+
+  async function stopScan() {
+    try {
+      await ipc.cancelScan();
+      toast.info('Stopping the scan…');
+    } catch (e) {
+      report('could not stop the scan', e);
     }
   }
 
@@ -289,15 +316,12 @@
       {#each skippedNotes as skipped (skipped.path)}
         <p class="warn" role="status">{skipped.path} — {skipped.reason}.</p>
       {/each}
-      {#if libraryError}
-        <p class="error" role="alert">{libraryError}</p>
-      {/if}
     </div>
   </SettingRow>
 
   <SettingRow label="Indexed" description={libraryStatus}>
     {#if library.scanning}
-      <button type="button" class="go" onclick={() => ipc.cancelScan()}>Stop</button>
+      <button type="button" class="go" onclick={stopScan}>Stop</button>
     {:else}
       <button
         type="button"
@@ -503,12 +527,6 @@
     margin: 0;
     font-size: 12px;
     color: var(--warning);
-  }
-
-  .error {
-    margin: 0;
-    font-size: 12px;
-    color: var(--danger);
   }
 
   /* --- running scan: bar, counters, log -------------------------------- */

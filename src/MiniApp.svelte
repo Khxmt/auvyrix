@@ -5,11 +5,11 @@
    *  too — and only those three. Everything else about the mini player is in
    *  `lib/player/MiniPlayer.svelte`.
    *
-   *  What it deliberately does **not** do is touch the playlist. Each webview
-   *  has its own copy of that store; advancing this one would move the track a
-   *  second time, on top of the main window's. Previous and Next are relayed to
-   *  that window instead — see `MiniPlayer.svelte`. This shell renders engine
-   *  state and nothing more. */
+   *  What it deliberately does **not** do is mirror the queue. The queue
+   *  lives in Rust and takes commands from any window, so there is nothing
+   *  here to keep in step — Previous and Next are queue commands, not
+   *  operations on a local list. This shell renders engine state and
+   *  nothing more. */
 
   import MiniPlayer from './lib/player/MiniPlayer.svelte';
   import { suppressNativeContextMenu } from './lib/contextmenu';

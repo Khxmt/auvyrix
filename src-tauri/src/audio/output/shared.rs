@@ -232,6 +232,18 @@ impl AudioSink for SharedSink {
         // Shared mode always traverses the Windows mixer.
         false
     }
+
+    /// cpal's own name for the device this sink resolved to, which is the
+    /// WASAPI endpoint's friendly name. Only while a stream is open: between
+    /// streams the sink still holds a device, but nothing is playing on it
+    /// and the UI must not name one as if something were.
+    fn device_name(&self) -> Option<String> {
+        self.stream.as_ref()?;
+        // `Display`, not `description()`: cpal 0.18 renders the device's name
+        // through it, and it is the same string this file matches a
+        // configured device against in `open`.
+        Some(self.device.to_string())
+    }
 }
 
 #[cfg(test)]

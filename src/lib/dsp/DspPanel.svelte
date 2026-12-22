@@ -27,6 +27,7 @@
   import Led from './Led.svelte';
   import { settings } from '../stores/settings.svelte';
   import { player } from '../stores/player.svelte';
+  import { toast } from '../stores/toast.svelte';
   import {
     BAND_FREQS,
     BAND_LABELS,
@@ -90,6 +91,22 @@
     return hz >= 1000 ? `${hz / 1000} kilohertz` : `${hz} hertz`;
   }
 
+  function resetAll() {
+    dsp.resetAll();
+    toast.success('Sound controls reset to defaults');
+  }
+
+  function applyPreset(name: string) {
+    if (!name) return;
+    dsp.applyPreset(name);
+    toast.success(`Applied preset “${name}”`);
+  }
+
+  function flattenEq() {
+    dsp.resetEq();
+    toast.info('Equaliser flattened');
+  }
+
   /** The band the parametric editor is placing. Panel-local selection, not a
    *  setting: which band you last touched is not worth persisting. */
   let selectedBand = $state(5);
@@ -137,7 +154,7 @@
       {dsp.enabled ? 'On' : 'Off'}
     </button>
 
-    <button type="button" class="ghost" onclick={() => dsp.resetAll()}>Reset all</button>
+    <button type="button" class="ghost" onclick={resetAll}>Reset all</button>
   </header>
 
   <!-- --- replaygain ----------------------------------------------------- -->
@@ -238,7 +255,7 @@
         class="preset"
         aria-label="Equaliser preset"
         value={dsp.preset ?? ''}
-        onchange={(e) => dsp.applyPreset(e.currentTarget.value)}
+        onchange={(e) => applyPreset(e.currentTarget.value)}
       >
         {#if dsp.preset === null}
           <option value="" disabled>Custom</option>
@@ -268,7 +285,7 @@
         </span>
       {/if}
 
-      <button type="button" class="ghost" onclick={() => dsp.resetEq()}>Flatten</button>
+      <button type="button" class="ghost" onclick={flattenEq}>Flatten</button>
     </div>
 
     <div class="bench">

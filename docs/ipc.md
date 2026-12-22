@@ -38,7 +38,6 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `window_exit_mini` | – | `Result<(), String>` | `os/window.rs` |
 | `window_quit` | – | – | `os/window.rs` |
 | `tray_available` | – | `bool` | `os/tray.rs` |
-| `player_relay` | `action: PlayerControl` | – | `lib.rs` |
 | `player_load` | `path: String`, `play: Option<bool>` | `Result<(), String>` | `audio/engine.rs` |
 | `player_play` | – | `Result<(), String>` | `audio/engine.rs` |
 | `player_pause` | – | `Result<(), String>` | `audio/engine.rs` |
@@ -46,12 +45,34 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `player_stop` | – | `Result<(), String>` | `audio/engine.rs` |
 | `player_seek` | `seconds: f64` | `Result<(), String>` | `audio/engine.rs` |
 | `player_set_volume` | `volume: f32` | `Result<(), String>` | `audio/engine.rs` |
-| `player_set_next` | `path: Option<String>` | `Result<(), String>` | `audio/engine.rs` |
 | `player_snapshot` | – | `EngineSnapshot` | `audio/engine.rs` |
+| `queue_state` | – | `QueueSnapshot` | `queue.rs` |
+| `queue_play_list` | `source`, `items: Vec<QueueItem>`, `index`, `already_shuffled` | `Result<QueueSnapshot, String>` | `queue.rs` + engine |
+| `queue_play_at` | `index` | `Result<QueueSnapshot, String>` | `queue.rs` + engine |
+| `queue_next` / `queue_previous` | – | `Result<QueueSnapshot, String>` | `queue.rs` + engine |
+| `queue_set_list` | `source`, `items` | `Result<QueueSnapshot, String>` | `queue.rs` |
+| `queue_update_item` | `path`, `title`, `subtitle`, `artwork_id` | `QueueSnapshot` | `queue.rs` |
+| `queue_enqueue` / `queue_remove` / `queue_move` / `queue_clear` | `items` / `index` / `from`,`to` / – | `QueueSnapshot` | `queue.rs` |
+| `queue_set_repeat` / `queue_set_shuffle` | `repeat` / `shuffle` | `Result<QueueSnapshot, String>` | `queue.rs` + `settings.rs` |
+| `playlist_list` | – | `Result<Vec<PlaylistSummary>, String>` | `library/db.rs` |
+| `playlist_create` | `name`, `items` | `Result<i64, String>` | `library/db.rs` |
+| `playlist_tracks` | `id` | `Result<Vec<PlaylistTrack>, String>` | `library/db.rs` |
+| `playlist_artworks` | `id`, `limit` | `Result<Vec<String>, String>` | `library/db.rs` |
+| `playlist_add` / `playlist_delete` | `id`, `items` / `id` | `Result<(), String>` | `library/db.rs` |
+| `playlist_remove_track` | `id`, `position` | `Result<Vec<PlaylistTrack>, String>` | `library/db.rs` |
+| `playlist_move_track` | `id`, `from`, `to` | `Result<Vec<PlaylistTrack>, String>` | `library/db.rs` |
+| `playlist_sort_tracks` | `id`, `sort`, `desc` | `Result<Vec<PlaylistTrack>, String>` | `library/db.rs` |
+| `playlist_play` | `id`, `index` | `Result<QueueSnapshot, String>` | `library/db.rs` + `queue.rs` |
+| `playlist_import_file` | `path` | `Result<PlaylistSummary, String>` | `queue.rs` + `library/db.rs` |
+| `playlist_export` / `queue_export` | `id, path` / `path` | `Result<(), String>` | `queue.rs` |
+| `recent_list` / `recent_clear` | — / — | `Result<Vec<RecentTrack>, String>` / `Result<(), String>` | `library/db.rs` |
 | `list_folder` | `path: String` | `Result<FolderListing, String>` | `library/mod.rs` |
 | `list_folder_places` | – | `Vec<FolderPlace>` | `library/mod.rs` |
 | `pick_folder` | `start` | `Result<Option<String>, String>` | `os/picker.rs` |
-| `folder_picker_available` | – | `bool` | `os/picker.rs` |
+| `pick_file` / `pick_save_file` | `start` / `name` | `Result<Option<String>, String>` | `os/picker.rs` |
+| `pick_image_file` | `start` | `Result<Option<String>, String>` | `os/picker.rs` |
+| `pick_lyrics_file` | `start` | `Result<Option<String>, String>` | `os/picker.rs` |
+| `folder_picker_available` / `file_picker_available` | – | `bool` | `os/picker.rs` |
 | `list_output_devices` | – | `Result<Vec<DeviceInfo>, String>` | `audio/output` |
 | `library_stats` | – | `Result<LibraryStats, String>` | `library/db.rs` |
 | `library_scan` | – | `Result<(), String>` | `library/scanner.rs` |
@@ -70,14 +91,25 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `library_artist_tracks` | `artist`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_genre_tracks` | `genre`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_track` | `path: String` | `Result<Option<Track>, String>` | `library/db.rs` |
+| `library_tracks_by_paths` | `paths: Vec<String>` | `Result<Vec<Track>, String>` | `library/db.rs` |
+| `library_track_tags` | `path: String` | `Result<TrackTagInfo, String>` | `library/tags.rs` |
+| `library_update_tags` | `path: String`, `edits: TrackTagEdits` | `Result<TrackTagInfo, String>` | `library/tags.rs` + `library/db.rs` |
 | `library_folder_tracks` | `folder`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_folder_indexed` | `folder: String` | `Result<bool, String>` | `library/db.rs` |
 | `library_search` | `query`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_artwork_path` | `key: String`, `large` | `Option<String>` | `library/artwork.rs` |
+| `library_preview_artwork` | `path: String` | `Result<String, String>` | `library/artwork.rs` |
+| `library_auto_artwork` | `path: String` | `Result<AutoArtworkOutcome, String>` | `commands` (iTunes/MusicBrainz search) |
+| `library_duplicates` | – | `Result<Vec<DuplicateGroup>, String>` | `library/db.rs` |
+| `library_delete_duplicate_tracks` | `paths: Vec<String>`, `permanent` | `Result<RemoveReport, String>` | `library/db.rs` + `os/recycle.rs` |
 | `set_lyrics_settings` | `lyrics: LyricsSettings` | `Result<(), String>` | `settings.rs` |
 | `set_streaming_settings` | `streaming: StreamingSettings` | `Result<(), String>` | `settings.rs` |
 | `lyrics_scan` | `path: String` | `LyricsResult` | `library/lyrics.rs` |
 | `lyrics_fetch_and_embed` | `path: String` | `LyricsFetchOutcome` | `library/lyrics.rs` + engine snapshot |
+| `library_embedded_lyrics` | `path: String` | `Result<EmbeddedLyricsInfo, String>` | `library/tags.rs` + `library/lyrics.rs` |
+| `library_update_embedded_lyrics` | `path: String`, `text: String` | `Result<EmbeddedLyricsOutcome, String>` | `library/tags.rs` + `library/lyrics.rs` |
+| `library_read_lyrics_file` | `path: String` | `Result<String, String>` | `library/lyrics.rs` (decode + bound) |
+| `library_write_lyrics_file` | `path: String`, `text: String` | `Result<(), String>` | — |
 
 Library reads are paged: `limit` is clamped to 2000 rows (`MAX_ROWS`), because nothing in the UI
 needs a 50k-row payload and serialising one would jank the bridge — with two exceptions that
@@ -118,9 +150,86 @@ the drives. The drives come from `GetLogicalDrives`, not from probing each lette
 optical drive with no disc can block for seconds and pop a "There is no disk in the drive"
 dialog the app never asked for.
 
-`player_set_next` is a hint for the
-gapless transition, not a queue — the engine pre-opens that file's decoder and forgets it at
-the boundary. The real queue is phase 6.
+The queue commands are the transport now. Each mutating one returns the `QueueSnapshot` after
+the change — loaded and with its gapless hint armed, where loading applies — so the webview
+renders from the answer rather than predicting it. The engine's `SetNext` hint still exists, but
+nothing in `src/` names it any more: the queue arms it, and the state pump re-arms it when the
+engine advances by itself. `player_load` remains for loading a single file outside the queue;
+the pump's sync then points the queue at it if the queue holds it, or at nothing if it does not.
+
+Recently played (schema v7) is history, not queue state. The state pump records a row when the
+engine actually starts a track (`commands::record_played`), keyed by path so a replay moves the
+row rather than duplicating it; plays driven from the tray or mini player are remembered too,
+and the webview never records what it clicked. `recent_list` returns the last 7 days of rows
+(newest first, bounded); older rows stay in the table, and `recent_clear` — the Queue page's
+Clear button — is the only thing that deletes them.
+
+`queue_play_list`, `queue_play_at` and `playlist_play` all go through `play_or_resume`:
+starting on the file the engine is **already holding** resumes it rather than reloading it,
+because picking the row you are listening to means "play this", not "play this from the
+beginning". Paused, it resumes where it stopped; playing, it is left alone; stopped or a
+different file is an ordinary load. The queue is still replaced around it, so the list that
+was picked is what plays next either way — only the decoder is spared. `previous` is
+deliberately outside this: restarting the track when more than three seconds in is that
+button's whole job.
+
+`queue_play_list`'s `already_shuffled` is the library-wide shuffle: the rows arrive randomised
+by SQLite, so the queue takes their order as given and records shuffle as on with nothing to
+restore. The frontend's old toggle-off-then-on dance around that call is gone.
+
+### `library_duplicates` / `library_delete_duplicate_tracks`
+
+```ts
+ipc.libraryDuplicates(): Promise<DuplicateGroup[]>
+ipc.deleteDuplicateTracks(paths: string[], permanent = false): Promise<RemoveReport>
+```
+
+The only pair on this surface that removes a file the user did not hand to Auvyrix, so both
+halves are deliberately lopsided: the first is read-only and says everything it knows, and the
+second does as little as it is told.
+
+`library_duplicates` groups indexed rows by normalized title and artist plus a **duration
+window** (`DURATION_TOLERANCE`, two seconds) — two rips of one track rarely agree to the
+sample, and matching on the rounded second missed every pair that straddled it. Normalization
+strips a leading track number and version words (`Remastered`, `2011 Mix`) as **whole words**;
+a substring test had folded "Stayin' Alive" into "Stayin".
+
+Version words come in two lists, and which list a word is on decides what the group *is*.
+`EDITION_WORDS` (remaster, reissue, deluxe, mono, a bare year) name a different pressing of
+the same performance. `PERFORMANCE_WORDS` (live, acoustic, unplugged, instrumental, demo,
+remix, karaoke, …) name a different recording. Both are stripped so the rows meet — otherwise
+the acoustic version never finds the studio cut and the user never learns the pair exists —
+but the performance markers are **remembered**, and a group whose members do not all carry the
+same ones is a `variant`:
+
+| `confidence` | what it is | advice |
+| --- | --- | --- |
+| `exact` | one album across the group | the spares are surplus; `keep` on the best copy only |
+| `release` | several albums, same performance — remaster, reissue, single cut | `keep` on every present copy |
+| `variant` | performance markers differ — acoustic, live, instrumental, demo, remix | `keep` on every present copy |
+
+`keep` therefore means *do not advise deleting this copy*, and the webview seeds its ticks from
+it directly rather than reasoning about `confidence` itself. A missing file is never flagged,
+and a group of nothing but missing files flags none.
+
+`quality_score` is **tiered, not weighted**: each tier is worth more than everything below it
+can add up to, so one integer carries a lexicographic comparison the UI can still sort by.
+On disk (`MISSING_PENALTY`) outranks belonging to an album folder (`ALBUM_FOLDER_WEIGHT`,
+1000), which outranks lossless (`LOSSLESS_WEIGHT`, 400), which outranks resolution (≤192) and
+measured bitrate (≤120). The album-folder tier is deliberately above every quality signal: a
+320 kbps copy whose folder holds the rest of the record beats a stray 24/96 copy of one track,
+because re-ripping a hole in an album is the expensive mistake and keeping a slightly worse
+file is the cheap one. `reasons[0]` is the tier that decided it. Each member also carries its
+measured size and bitrate and a `missing` flag for a row whose file is gone.
+
+`library_delete_duplicate_tracks` takes the paths the user ticked and nothing else. With
+`permanent` false — the default — the files go to the Recycle Bin as one undoable batch via
+`IFileOperation` (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE`, so a file that *cannot* be recycled
+fails instead of being destroyed quietly); `true` unlinks them. The `RemoveReport` is per path
+— `removed`, `already_gone`, `failed` — and a library row is dropped only for a file the
+filesystem confirms is gone, read back after the delete rather than taken from the shell's
+word. A file that would not go keeps its row: a row dropped for a file still on disk hides the
+track while it goes on taking up the space.
 
 ### `set_dsp_settings`
 
@@ -223,6 +332,54 @@ something played from the Folders view outside every configured music folder. Th
 guarded on the path, because engine state arrives at ~60 Hz and this must not become a query
 per frame.
 
+`library_tracks_by_paths` is the same question asked for a list, and exists for the player's
+queue pane. A queue row carries the title, artist and duration Rust copied into it when the list
+was played, but not the album or the year — a saved playlist and an imported m3u have no such
+columns to copy from — so the pane fetches those two facts by path. One query for the whole queue
+rather than one per row: 2000 rows would otherwise be 2000 round trips across the bridge. Paths
+are matched `COLLATE NOCASE`, like `library_track`, and an unscanned path is simply absent from
+the answer rather than null in it; the caller matches rows back to its own list by path, so the
+order is the database's. The query is chunked at 400 paths so a long queue cannot exceed SQLite's
+bound-parameter limit.
+
+`library_auto_artwork` backs the art editor's Auto search button. It searches iTunes first (the
+artwork URL upgraded to 640×640 — the label-supplied cover, no credentials needed; a Spotify
+*API* search would need app secrets this build cannot ship), falling back to MusicBrainz via the
+Cover Art Archive at 500px. Candidates are scored on title/artist/album agreement out of 100, and
+only a score of 70+ (exact title plus artist or album) counts as confident: that match is cached,
+embedded into every track of the same album (art-only writes; the loaded file defers through
+`PendingTagWrites`), and each mate's row repointed at the new key. A weaker match writes nothing
+and returns a preview key the editor stages like a picked image, embeddable on Save via the
+`art_key` field of `library_update_tags`.
+
+`library_track_tags` and `library_update_tags` back the main player's ⋯ tag editor.
+`library_track_tags` reads the file itself (the library row supplies only the cover key), so an
+unscanned file still shows its real tags. `library_update_tags` writes the file first when it is
+not loaded — a format that cannot hold a field fails the save with the database untouched — and
+updates the row either way. Editing the loaded track defers the file rewrite to
+`library::tags::PendingTagWrites` until the file unloads (the result's `deferred` says so),
+because rewriting a tag header under the streaming decoder would shift the audio under it; the
+state pump flushes the queue on the same transition as the lyrics embeds. Directory is reported
+read-only: moving a file is not a tag edit.
+
+`library_embedded_lyrics` / `library_update_embedded_lyrics` back the song-information dialog's
+Lyrics tab. The read returns the raw text (embedded tag first, then a `.lrc` sidecar) rather than
+a parsed scan, because the editor must round-trip metadata tags and untimed lines that
+`parse_lyrics` drops for playback. The write always lands in the embedded tag — starting from
+sidecar text copies it in — and defers through `PendingEmbeds` while the file is loaded, with
+`deferred` in the result saying so. Text past the readers' 1 MiB bound is rejected.
+
+Import and export ride the same tab: `pick_lyrics_file` (`.lrc`/`.krc`/`.srt`/`.txt`),
+`library_read_lyrics_file` (extension-checked, bounded to the same 1 MiB, lossy-decoded like a
+sidecar) and `library_write_lyrics_file` to whatever path the save dialog chose. Parsing into
+editor rows — LRC, word-timed karaoke LRC, KRC millisecond stamps rewritten as enhanced-LRC word
+tags, and SRT cues — is the webview's (`lrc.ts`), because it is presentation over a string the
+backend already bounded. An encrypted KRC matches no lyric line and imports as nothing, honestly
+reported, rather than as garbage rows. Format detection is content-first on both sides: import
+sniffs SRT/KRC/LRC shapes before trusting the file name, and export defaults to `.krc` (converted
+back to millisecond stamps) while the rows carry word timings, `.lrc` otherwise — renaming the
+export in the save dialog overrides the detection.
+
 `lyrics_scan` is `async` where most handlers are sync: reading and parsing a file belongs on a
 worker, not the main thread. It is the lyrics viewer's local backend — embedded tag (USLT,
 `©lyr`, `LYRICS`) and/or a `<stem>.lrc` sidecar, per the stored lyrics settings, parsed into
@@ -241,8 +398,8 @@ rewriting a header under the streaming decoder would shift the audio it is readi
 are returned either way. Network happens only here, in Rust, bounded (512 KiB, 12 s) — the webview
 makes no network calls and the CSP is unchanged.
 
-Phase 5 adds the DSP surface (EQ bands, tone, preamp, ReplayGain), phase 6 the queue and
-playlist commands that replace `player_set_next`.
+Phase 5 adds the DSP surface (EQ bands, tone, preamp, ReplayGain); phase 6 the queue and
+playlist commands above, which replace `player_set_next` and the `player:control` relay.
 
 ## Adding a command
 
@@ -289,7 +446,6 @@ is the one to copy.
 | Event | Payload | Emitted by |
 |---|---|---|
 | `player:state` | `EngineSnapshot` | the state pump in `lib.rs` |
-| `player:control` | `PlayerControl` | the tray menu and `player_relay` |
 | `window:mini-mode` | `MiniModeId` | `os/window.rs` |
 
 `player:state` is a **broadcast**: every webview receives it, so the mini-player window renders
@@ -306,14 +462,16 @@ sizes resizes that window rather than rebuilding it, so its document is not relo
 to be told which size it now is; a window built fresh reads the mode from the settings
 instead.
 
-`player:control` is the opposite — addressed to **one** window, `main`, and subscribed only
-there. It carries `previous` or `next` from the tray menu or from the mini player's arrows.
-Play, pause, seek and volume are not on it: those go straight to the engine, which knows what
-they mean. What follows the current track does not live in the engine — it is the frontend's
-stand-in playlist (`src/lib/stores/playlist.svelte.ts`) — and each webview has its own copy of
-that store, of which only the main window's holds the list being listened to. Broadcast, the
-mini player would advance a second, empty playlist and the track would move twice. Phase 6's
-queue is what moves the answer into Rust and makes this event unnecessary.
+There is no `player:control` event any more, and its absence is the point of phase 6's queue.
+Previous and Next used to be relayed to the main window because what follows the current track
+lived in that webview's stand-in playlist. The queue is Rust-side now, so the tray menu and the
+mini player's arrows call the same `queue_next` / `queue_previous` commands as the main
+window's transport — restart rule included — and the frontend's `playlist` store is a mirror
+that renders what the commands return. The pump completes the loop: on a track change, a loop
+or a track ending it applies the transition to the queue and re-arms the engine's hint, so a
+hidden app advances indefinitely without a webview. The one thing the pump cannot tell apart
+is a user pressing Stop from a track ending — identical snapshots — which is why `player_stop`
+records the request on the queue first, and the pump consumes it there.
 
 Engine state arrives as **one coalesced event at approximately 60 Hz**, not as per-frame IPC and
 not as one event per field.
@@ -332,11 +490,22 @@ in `ipc.ts`, called from `App.svelte`. A listener per component multiplies the s
 the number of mounted components and leaks on unmount.
 
 `EngineSnapshot` carries state, position, duration, volume, `bit_perfect`, `device_rate`,
-`device_bits`, `exclusive` and the track together. They travel as one object on purpose: split
-across events, the UI would render frames where the position belonged to the previous track.
-`device_bits` and `exclusive` are engine-reported facts for display (the settings status line,
-the badge tooltip); neither may be used to derive `bit_perfect` in TypeScript — that stays
-whatever the engine computed.
+`device_bits`, `exclusive`, `device_name` and the track together. They travel as one object on
+purpose: split across events, the UI would render frames where the position belonged to the
+previous track. `device_bits`, `exclusive` and `device_name` are engine-reported facts for
+display (the settings status line, the format and device badges); none may be used to derive
+`bit_perfect` in TypeScript — that stays whatever the engine computed.
+
+`device_name` is the device the stream is **actually** open on, taken from the sink rather than
+from the settings: an exclusive attempt a device refuses falls back to shared mode, and a
+configured device that has been unplugged falls back to the system default. Naming the
+configured device would be wrong in exactly the cases a listener opens the badge to understand.
+
+`TrackSnapshot` carries `bitrate_kbps` beside the codec, rate and depth: the encoded audio's own
+rate as the container declares it, read with the ReplayGain tags when the decoder opens
+(`library::tags::playback_facts`), and 0 when it cannot be known. It is deliberately not the
+file's size over its duration — that counts ID3 tags and embedded artwork as if they were audio
+and reads a 320 kbps MP3 as 326, a number no encoder ever wrote.
 
 ## No invoke outside ipc.ts
 

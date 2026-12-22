@@ -49,7 +49,9 @@ use crate::audio::dsp::replaygain::ReplayGainTags;
 /// - **3** — ReplayGain track/album gains and peaks are read. Existing rows
 ///   hold NULL in the new columns until their file is re-read, which is
 ///   exactly what the bump causes.
-pub const TAG_REV: i64 = 3;
+/// - **4** — composer and comment are read, for the player’s tag editor.
+///   Existing rows hold empty strings in the new columns until re-read.
+pub const TAG_REV: i64 = 4;
 
 /// Longest tag string kept. Well past any real title; short enough that a
 /// hostile file cannot grow the database or the UI with one field.
@@ -73,6 +75,8 @@ pub struct TrackTags {
     pub album_artist: Option<String>,
     pub album: Option<String>,
     pub genre: Option<String>,
+    pub composer: Option<String>,
+    pub comment: Option<String>,
     pub year: Option<i64>,
     pub track_no: Option<i64>,
     /// How many tracks the release declares. `None` when the file never said.
@@ -146,6 +150,8 @@ fn read_inner(path: &Path) -> Result<TrackTags, lofty::error::LoftyError> {
     out.artist = first(&sources, |tag| joined(tag, ItemKey::TrackArtist));
     out.album = first(&sources, |tag| clean(tag.album().as_deref()));
     out.genre = first(&sources, |tag| joined(tag, ItemKey::Genre));
+    out.composer = first(&sources, |tag| joined(tag, ItemKey::Composer));
+    out.comment = first(&sources, |tag| clean(tag.comment().as_deref()));
     out.album_artist = first(&sources, |tag| joined(tag, ItemKey::AlbumArtist));
     out.track_no = first(&sources, |tag| tag.track().map(i64::from));
     out.track_total = first(&sources, |tag| tag.track_total().map(i64::from));
@@ -250,6 +256,327 @@ pub(crate) fn write_embedded_lyrics(path: &Path, text: &str) -> Result<(), Strin
     file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
 }
 
+/// What the player’s tag editor (the main player’s ⋯ menu) overwrites in one
+/// file. Text fields are the whole new value: an empty string clears the tag
+/// rather than leaving the old one behind. `track_total`/`disc_total` are not
+/// edited in the UI; they ride along from the library row so writing a track
+/// number does not silently drop a declared “of 12” in containers that store
+/// the pair together (ID3’s `TRCK`).
+#[derive(Debug, Clone)]
+pub struct EditedTags {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub genre: String,
+    pub composer: String,
+    pub comment: String,
+    pub year: Option<i64>,
+    pub track_no: Option<i64>,
+    pub track_total: Option<i64>,
+    pub disc_no: Option<i64>,
+    pub disc_total: Option<i64>,
+    pub art: ArtEdit,
+}
+
+/// What happens to the embedded cover. `Replace` carries the chosen picture’s
+/// bytes, already size-checked by the caller, so a deferred write (see
+/// [`PendingTagWrites`]) does not depend on that file still existing.
+#[derive(Debug, Clone, Default)]
+pub enum ArtEdit {
+    #[default]
+    Keep,
+    Remove,
+    Replace(Vec<u8>),
+}
+
+impl EditedTags {
+    /// Trim, strip control characters and bound every text field, the same
+    /// treatment [`read`] gives a file written by other software. The editor’s
+    /// values crossed the IPC bridge, so they are untrusted in exactly the
+    /// same way.
+    pub fn sanitized(mut self) -> Self {
+        self.title = clean(Some(&self.title)).unwrap_or_default();
+        self.artist = clean(Some(&self.artist)).unwrap_or_default();
+        self.album = clean(Some(&self.album)).unwrap_or_default();
+        self.album_artist = clean(Some(&self.album_artist)).unwrap_or_default();
+        self.genre = clean(Some(&self.genre)).unwrap_or_default();
+        self.composer = clean(Some(&self.composer)).unwrap_or_default();
+        self.comment = clean(Some(&self.comment)).unwrap_or_default();
+        // A cleared numeric field arrives as None; a typed zero is the same
+        // answer, not track/disc/year zero, which no container means.
+        if self.year == Some(0) {
+            self.year = None;
+        }
+        if self.track_no == Some(0) {
+            self.track_no = None;
+        }
+        if self.disc_no == Some(0) {
+            self.disc_no = None;
+        }
+        self
+    }
+
+    /// Reject numbers no container can mean, before anything is written to
+    /// the file or the database — a save must not half-land.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(year) = self.year {
+            if !(1000..=2999).contains(&year) {
+                return Err(format!("year {year} is not a plausible release year"));
+            }
+        }
+        for (label, value) in [("track number", self.track_no), ("disc number", self.disc_no)] {
+            if let Some(n) = value {
+                if !(1..=99_999).contains(&n) {
+                    return Err(format!("{label} {n} is out of range"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write `edits` into `path`’s primary tag and save the file.
+///
+/// Mirrors [`write_embedded_lyrics`]: the primary tag is created when the
+/// container has none but accepts one, every field is removed before it is
+/// re-inserted so a stale secondary spelling cannot outrank the new value on
+/// the next read, and an empty value clears the field. A field the container
+/// cannot hold at all is an error rather than a silent drop — the editor
+/// reports it instead of claiming a save that did not happen.
+///
+/// Callers must not use this on a file loaded for playback; queue it in
+/// [`PendingTagWrites`] instead, for the same reason lyrics writes defer.
+pub fn write_tags(path: &Path, edits: &EditedTags) -> Result<(), String> {
+    edits.validate()?;
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(1024);
+    let mut file = probe_file(path, options).map_err(|e| e.to_string())?;
+
+    if file.primary_tag_mut().is_none() {
+        let tag_type = file.primary_tag_type();
+        if !file.tag_support(tag_type).is_writable() {
+            return Err(format!("{} cannot hold tags", path.display()));
+        }
+        file.insert_tag(lofty::tag::Tag::new(tag_type));
+    }
+
+    // The picture is validated before the tag is touched, so an unusable
+    // image fails the save without rewriting the file minus its cover.
+    let picture = match &edits.art {
+        ArtEdit::Replace(bytes) => Some(picture_from_bytes(bytes)?),
+        ArtEdit::Keep | ArtEdit::Remove => None,
+    };
+
+    let tag = file.primary_tag_mut().ok_or_else(|| "no writable tag".to_string())?;
+    set_text(tag, ItemKey::TrackTitle, &edits.title)?;
+    set_text(tag, ItemKey::TrackArtist, &edits.artist)?;
+    set_text(tag, ItemKey::AlbumTitle, &edits.album)?;
+    set_text(tag, ItemKey::AlbumArtist, &edits.album_artist)?;
+    set_text(tag, ItemKey::Genre, &edits.genre)?;
+    set_text(tag, ItemKey::Composer, &edits.composer)?;
+    set_text(tag, ItemKey::Comment, &edits.comment)?;
+
+    // Year is read back from `Year` first and `RecordingDate` second (see
+    // `read_inner`), so both spellings go before the new one is written.
+    tag.remove_key(ItemKey::Year);
+    tag.remove_key(ItemKey::RecordingDate);
+    if let Some(year) = edits.year {
+        if !tag.insert_text(ItemKey::RecordingDate, year.to_string()) {
+            return Err(format!("{} cannot hold a year tag", path.display()));
+        }
+    }
+
+    match edits.track_no {
+        Some(n) => tag.set_track(u32::try_from(n).map_err(|_| "track number out of range")?),
+        None => tag.remove_track(),
+    }
+    match edits.track_total {
+        Some(n) if n > 0 => {
+            tag.set_track_total(u32::try_from(n).map_err(|_| "track total out of range")?)
+        }
+        _ => {}
+    }
+    match edits.disc_no {
+        Some(n) => tag.set_disk(u32::try_from(n).map_err(|_| "disc number out of range")?),
+        None => tag.remove_disk(),
+    }
+    match edits.disc_total {
+        Some(n) if n > 0 => {
+            tag.set_disk_total(u32::try_from(n).map_err(|_| "disc total out of range")?)
+        }
+        _ => {}
+    }
+
+    if !matches!(edits.art, ArtEdit::Keep) {
+        set_tag_picture(tag, picture);
+    }
+
+    file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
+}
+
+/// Validate raw picture bytes and build the front-cover [`lofty::picture::Picture`]
+/// for them. Shared by [`write_tags`] and [`write_artwork`] so both fail the
+/// same way on an unusable image, before any file is touched.
+fn picture_from_bytes(bytes: &[u8]) -> Result<lofty::picture::Picture, String> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let mut picture = lofty::picture::Picture::from_reader(&mut cursor)
+        .map_err(|e| format!("that image cannot be embedded: {e}"))?;
+    picture.set_pic_type(lofty::picture::PictureType::CoverFront);
+    Ok(picture)
+}
+
+/// Replace a tag’s pictures with exactly `picture` (or none): one cover,
+/// deliberately — replacing or removing must not leave the booklet pages the
+/// file carried competing with the chosen picture on the next read.
+fn set_tag_picture(tag: &mut lofty::tag::Tag, picture: Option<lofty::picture::Picture>) {
+    while !tag.pictures().is_empty() {
+        tag.remove_picture(0);
+    }
+    if let Some(picture) = picture {
+        tag.push_picture(picture);
+    }
+}
+
+/// Write only the cover art into `path`’s primary tag, leaving every text
+/// field exactly as the file declares it.
+///
+/// The album-wide half of an auto art search: applying a matched cover to
+/// every track of an album must not rewrite those files’ other tags from a
+/// read-back snapshot (joined multi-values and a filename-stem title would
+/// otherwise be baked in as if declared). `Keep` is a no-op. Callers must
+/// not use this on a file loaded for playback; queue a full
+/// [`EditedTags`] edit for that one instead (see [`PendingTagWrites`]).
+pub fn write_artwork(path: &Path, art: &ArtEdit) -> Result<(), String> {
+    if matches!(art, ArtEdit::Keep) {
+        return Ok(());
+    }
+    let picture = match art {
+        ArtEdit::Replace(bytes) => Some(picture_from_bytes(bytes)?),
+        ArtEdit::Keep | ArtEdit::Remove => None,
+    };
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(1024);
+    let mut file = probe_file(path, options).map_err(|e| e.to_string())?;
+
+    if file.primary_tag_mut().is_none() {
+        let tag_type = file.primary_tag_type();
+        if !file.tag_support(tag_type).is_writable() {
+            return Err(format!("{} cannot hold tags", path.display()));
+        }
+        file.insert_tag(lofty::tag::Tag::new(tag_type));
+    }
+
+    let tag = file.primary_tag_mut().ok_or_else(|| "no writable tag".to_string())?;
+    set_tag_picture(tag, picture);
+    file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
+}
+
+/// Remove `key` and re-insert `value` when non-empty; an error when the
+/// container has no spelling for the key at all.
+fn set_text(tag: &mut lofty::tag::Tag, key: ItemKey, value: &str) -> Result<(), String> {
+    tag.remove_key(key);
+    if value.is_empty() {
+        return Ok(());
+    }
+    if tag.insert_text(key, value.to_string()) {
+        Ok(())
+    } else {
+        Err(format!("the file's format cannot hold a {key:?} tag"))
+    }
+}
+
+/// Tag edits whose write into the audio file is waiting for that file to
+/// unload — the tag-editor twin of `library::lyrics::PendingEmbeds`.
+///
+/// The command applies the edit to the library database immediately, so the
+/// UI reflects it at once; only the file rewrite defers, because rewriting a
+/// tag header under the streaming decoder would shift the audio bytes under
+/// it. The state pump calls [`flush_ready`](Self::flush_ready) when the
+/// engine’s track changes; entries for unloaded files are written on their
+/// own threads, with bounded retries like the lyrics queue.
+#[derive(Debug, Default, Clone)]
+pub struct PendingTagWrites {
+    entries: std::sync::Arc<std::sync::Mutex<Vec<PendingTagWrite>>>,
+}
+
+#[derive(Debug)]
+struct PendingTagWrite {
+    path: std::path::PathBuf,
+    edits: EditedTags,
+    attempts: u8,
+}
+
+impl PendingTagWrites {
+    /// Queue (or replace) the pending edit for one file.
+    pub fn queue(&self, path: std::path::PathBuf, edits: EditedTags) {
+        let mut queue = self.entries.lock().expect("pending tag writes lock");
+        queue.retain(|entry| entry.path != path);
+        queue.push(PendingTagWrite { path, edits, attempts: 0 });
+    }
+
+    /// Write every queued file the engine has unloaded, each on its own
+    /// thread so one large FLAC rewrite cannot stall the state pump.
+    pub fn flush_ready(&self, current_path: Option<&str>, stopped: bool) {
+        let ready: Vec<PendingTagWrite> = {
+            let mut queue = self.entries.lock().expect("pending tag writes lock");
+            let mut taken = Vec::new();
+            let mut kept = Vec::new();
+            for entry in queue.drain(..) {
+                let unloaded = stopped
+                    || current_path.is_none_or(|current| {
+                        !entry.path.to_string_lossy().eq_ignore_ascii_case(current)
+                    });
+                if unloaded {
+                    taken.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            *queue = kept;
+            taken
+        };
+
+        for mut entry in ready {
+            let entries = std::sync::Arc::clone(&self.entries);
+            let write_path = entry.path.clone();
+            let write_edits = entry.edits.clone();
+            let attempts = entry.attempts;
+            let spawned = std::thread::Builder::new()
+                .name("auvyrix-tag-write".into())
+                .spawn(move || match write_tags(&write_path, &write_edits) {
+                    Ok(()) => {
+                        tracing::info!(path = %write_path.display(), "edited tags written into file");
+                    }
+                    Err(e) => {
+                        if attempts + 1 < 3 {
+                            entries
+                                .lock()
+                                .expect("pending tag writes lock")
+                                .push(PendingTagWrite {
+                                    path: write_path.clone(),
+                                    edits: write_edits,
+                                    attempts: attempts + 1,
+                                });
+                        } else {
+                            tracing::warn!(path = %write_path.display(), error = %e, "giving up on writing edited tags");
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                entry.attempts += 1;
+                if entry.attempts < 3 {
+                    self.entries.lock().expect("pending tag writes lock").push(entry);
+                }
+            }
+        }
+    }
+}
+
 /// Every tag the file carries, best first.
 ///
 /// A file routinely carries more than one, and they do not agree about what
@@ -303,22 +630,47 @@ fn replay_gain_from(sources: &[&lofty::tag::Tag]) -> ReplayGainTags {
     }
 }
 
-/// Read only the ReplayGain values from `path`.
+/// What a file says about itself that playback has to show or act on.
 ///
-/// The engine calls this when a track loads: it needs the gain for the file
-/// actually playing — indexed or not — and must not pay for a full tag read
-/// (properties, artwork bytes) to get four short strings. Properties are
-/// switched off for the same reason. An unreadable file gets the defaults,
-/// which is to say no gain, which is to say unity: a tag failure must never
-/// stop music from playing.
-pub fn replay_gain(path: &Path) -> ReplayGainTags {
+/// Read in one pass: the engine wants both of these at the same moment — when
+/// a decoder opens — and two probes of the same file to collect them would be
+/// two parses of the same headers.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlaybackFacts {
+    /// The ReplayGain values the file declares, as written.
+    pub replay: ReplayGainTags,
+    /// Audio bitrate in kbps, as the container declares or lofty derives it,
+    /// and 0 when it cannot be known. The *audio* rate, not the file's
+    /// overall one: tags and embedded artwork are not part of what was
+    /// encoded, and a size-over-duration figure counts them — a 320 kbps MP3
+    /// carrying a cover reads as 326 that way, which is a number no encoder
+    /// ever wrote.
+    pub bitrate_kbps: u32,
+}
+
+/// Read what playback needs from `path`: the declared ReplayGain, and the
+/// bitrate the badge shows.
+///
+/// The engine calls this when a track loads and again when it pre-opens the
+/// next one: it needs these for the file actually playing — indexed or not —
+/// so the library's copy is never consulted for playback.
+///
+/// Properties are read, unlike the rest of this module's cheap paths, because
+/// the bitrate is one of them. That is a header parse (and, for an MP3 with no
+/// Xing header, a scan for the last frame), paid once per track on the engine
+/// thread, never on the output callback. An unreadable file gets the defaults:
+/// no gain, no bitrate. A tag failure must never stop music from playing.
+pub fn playback_facts(path: &Path) -> PlaybackFacts {
     let options = ParseOptions::new()
-        .read_properties(false)
+        .read_properties(true)
         .parsing_mode(ParsingMode::Relaxed)
         .max_junk_bytes(1024);
     match probe_file(path, options) {
-        Ok(file) => replay_gain_from(&tag_sources(&file)),
-        Err(_) => ReplayGainTags::default(),
+        Ok(file) => PlaybackFacts {
+            replay: replay_gain_from(&tag_sources(&file)),
+            bitrate_kbps: file.properties().audio_bitrate().unwrap_or(0),
+        },
+        Err(_) => PlaybackFacts::default(),
     }
 }
 
@@ -826,7 +1178,81 @@ mod tests {
         let path = mp3_with_tags(dir.path(), "Unit", "1989", Some("-6.12 dB"));
 
         assert_eq!(read(&path).replay_gain.track_gain_db, Some(-6.12));
-        assert_eq!(replay_gain(&path).track_gain_db, Some(-6.12));
+        assert_eq!(playback_facts(&path).replay.track_gain_db, Some(-6.12));
+    }
+
+    /// The bitrate the badge shows is the *audio* bitrate, read from the frame
+    /// header — not the file's size over its duration.
+    ///
+    /// This fixture is the case that tells the two apart: four 128 kbps frames
+    /// (1668 bytes of audio) wrapped in ID3v2 and ID3v1 tags, so size over
+    /// duration would report something close to twice the truth. A real
+    /// library makes the same mistake more quietly — an MP3 with a cover in it
+    /// reads as 326 kbps instead of 320, a number no encoder ever wrote.
+    #[test]
+    fn the_bitrate_is_the_encoded_audios_own_not_the_files_size_over_its_duration() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_tags(dir.path(), "Unit", "1989", None);
+
+        assert_eq!(playback_facts(&path).bitrate_kbps, 128, "the frame header declares 128 kbps");
+    }
+
+    /// The tag editor's write, end to end through a real MP3: every field it
+    /// owns round-trips through [`read`], a cleared field reads back cleared,
+    /// and a replacement cover becomes the file's only picture — then a
+    /// removal leaves none.
+    #[test]
+    fn edited_tags_round_trip_through_a_real_mp3_including_art() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+
+        // A tiny PNG, encoded in-test like the artwork module's fixtures.
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([200, 30, 30]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encoding the fixture cover");
+
+        let edits = EditedTags {
+            title: "Temptation".into(),
+            artist: "New Order".into(),
+            album: "Power, Corruption & Lies".into(),
+            album_artist: "New Order".into(),
+            genre: "Synth-pop".into(),
+            composer: "Bernard Sumner".into(),
+            comment: "edited in a test".into(),
+            year: Some(1983),
+            track_no: Some(3),
+            track_total: Some(8),
+            disc_no: Some(1),
+            disc_total: None,
+            art: ArtEdit::Replace(png),
+        };
+        write_tags(&path, &edits).expect("writing the edits");
+
+        let read_back = read(&path);
+        assert_eq!(read_back.title.as_deref(), Some("Temptation"));
+        assert_eq!(read_back.artist.as_deref(), Some("New Order"));
+        assert_eq!(read_back.album.as_deref(), Some("Power, Corruption & Lies"));
+        assert_eq!(read_back.album_artist.as_deref(), Some("New Order"));
+        assert_eq!(read_back.genre.as_deref(), Some("Synth-pop"));
+        assert_eq!(read_back.composer.as_deref(), Some("Bernard Sumner"));
+        assert_eq!(read_back.comment.as_deref(), Some("edited in a test"));
+        assert_eq!(read_back.year, Some(1983));
+        assert_eq!(read_back.track_no, Some(3));
+        assert_eq!(read_back.track_total, Some(8), "the declared total survives the write");
+        assert_eq!(read_back.disc_no, Some(1));
+        assert!(read_back.art.is_some(), "the replacement cover is embedded");
+
+        let cleared = EditedTags { comment: String::new(), art: ArtEdit::Remove, ..edits.clone() };
+        write_tags(&path, &cleared).expect("clearing the comment and cover");
+        let read_back = read(&path);
+        assert_eq!(read_back.comment, None, "an emptied field clears the tag");
+        assert!(read_back.art.is_none(), "removing the cover leaves no picture");
+        assert_eq!(read_back.title.as_deref(), Some("Temptation"), "untouched fields stay");
     }
 
     /// An MP4 container holds AAC or ALAC, and labelling both `aac` made a

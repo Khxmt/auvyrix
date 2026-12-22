@@ -10,6 +10,7 @@
    *  itself — as DSP does with ReplayGain — rather than being hidden (which
    *  would leave no sign it is coming) or enabled (which would be a lie). */
 
+  import PulseMark from '../PulseMark.svelte';
   import SettingsNavRow from '../settings/SettingsNavRow.svelte';
   import LookAndFeelPage from './settings/LookAndFeelPage.svelte';
   import LyricsPage from './settings/LyricsPage.svelte';
@@ -189,6 +190,10 @@
         </nav>
 
         <footer class="about">
+          <!-- Lit from the same setting as the title bar's and the player's, so
+               the switch on the Look and Feel page is visibly in force on the
+               screen you reach it from. The name is in the line under it. -->
+          <span class="mark"><PulseMark size={22} breathing={settings.pulseBreathing} /></span>
           <span>Auvyrix {info?.version ?? ''}</span>
           <span>GPL-3.0-or-later · an independent clean-room implementation</span>
         </footer>
@@ -256,10 +261,19 @@
   .about {
     display: flex;
     flex-direction: column;
+    /* Centred rather than stretched: the mark is a fixed square and would sit
+       against the left edge under the default `stretch`, while the two lines
+       of text are centred by `text-align`. */
+    align-items: center;
     gap: 2px;
     padding-top: 6px;
     font-size: 11.5px;
     color: var(--text-faint);
     text-align: center;
+  }
+
+  .mark {
+    display: block;
+    margin-bottom: 6px;
   }
 </style>

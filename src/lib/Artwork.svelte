@@ -32,6 +32,15 @@
      *  up when the large one lands, so opening the player never flashes
      *  an empty box while the larger file decodes. */
     large?: boolean;
+    /** Load the image immediately instead of lazily.
+     *
+     *  For a tile the browser cannot see is coming: the playlist mosaic keeps
+     *  its next pages inside an `overflow: hidden` box, translated out of
+     *  frame, and a lazy `<img>` there never intersects the viewport — the
+     *  cover would only start loading once the slide had already uncovered
+     *  it, so the tile slid in empty. A handful of 320px thumbnails per
+     *  mosaic is a cheap thing to load up front. */
+    eager?: boolean;
     class?: string;
   }
 
@@ -42,6 +51,7 @@
     fallback = 'album',
     radius = 'var(--art-radius)',
     large = false,
+    eager = false,
     class: className = ''
   }: Props = $props();
 
@@ -109,7 +119,13 @@
          cover is a surface here rather than a file: in the mini player it is
          the window's drag handle, and in a grid a ghost image torn off a tile
          is the one thing a press-and-move there must not produce. -->
-    <img src={url} alt="" loading="lazy" decoding="async" draggable="false" />
+    <img
+      src={url}
+      alt=""
+      loading={eager ? 'eager' : 'lazy'}
+      decoding="async"
+      draggable="false"
+    />
   {:else}
     <span class="empty">
       <Icon name={fallback} size={Math.round(size * 0.34)} weight={1.3} />

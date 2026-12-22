@@ -18,11 +18,28 @@
   import FastScroller from '../FastScroller.svelte';
   import LibraryShell from './LibraryShell.svelte';
   import Select from '../settings/Select.svelte';
+  import DuplicatesPanel from './DuplicatesPanel.svelte';
   import { library, type SongQuality, type SongSort } from '../stores/library.svelte';
   import { letterAtIndex, letterStops } from '../letters';
 
   let list = $state<TrackList | undefined>();
   let firstVisible = $state(0);
+
+  /** Whether the duplicate review is open. The review owns its own selection,
+   *  confirmation and reporting — this screen only launches it, so that a
+   *  task with an irreversible end is not an appendix to a 50k-row list. */
+  let reviewing = $state(false);
+
+  /** Open the review, scanning first when there is nothing to review yet.
+   *
+   *  The panel opens before the scan rather than after, so the wait is shown
+   *  where its result will appear instead of in a button that looks stuck. */
+  async function review() {
+    reviewing = true;
+    if (library.duplicates.length === 0 && !library.duplicatesLoading) {
+      await library.findDuplicates();
+    }
+  }
 
   const sorts: { value: SongSort; label: string }[] = [
     { value: 'title', label: 'Title' },
@@ -137,6 +154,25 @@
         <Icon name="chevronDown" size={15} />
       </span>
     </button>
+    <!-- Icon and a count, not a sentence: the toolbar already carries three
+         pickers and a direction toggle, and the button's job is to open a
+         review that explains itself. -->
+    <button
+      class="dup"
+      onclick={review}
+      disabled={library.duplicatesLoading}
+      title={library.duplicatesLoading
+        ? 'Scanning the library for duplicates…'
+        : library.duplicates.length > 0
+          ? `Review ${library.duplicates.length} duplicate group${library.duplicates.length === 1 ? '' : 's'}`
+          : 'Find duplicate songs across the library'}
+      aria-label={library.duplicatesLoading ? 'Finding duplicates' : 'Find duplicate songs'}
+    >
+      <Icon name="copies" size={15} />
+      {#if library.duplicates.length > 0}
+        <span class="badge">{library.duplicates.length}</span>
+      {/if}
+    </button>
   {/snippet}
 
   {#snippet browse()}
@@ -159,6 +195,10 @@
         />
       {/if}
     </div>
+
+    {#if reviewing}
+      <DuplicatesPanel onClose={() => (reviewing = false)} />
+    {/if}
   {/snippet}
 </LibraryShell>
 
@@ -232,5 +272,54 @@
 
   .reset:active {
     scale: var(--press-scale);
+  }
+
+  /* The duplicate review's launcher: the same square control as the sort
+     direction, with a count once a scan has found something. */
+  .dup {
+    flex: none;
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: var(--ctl-size);
+    height: var(--ctl-size);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    color: var(--text-muted);
+    transition:
+      background var(--t-fast) var(--ease-out),
+      color var(--t-fast) var(--ease-out),
+      scale var(--t-fast) var(--ease-spring);
+  }
+
+  .dup:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .dup:active:not(:disabled) {
+    scale: var(--press-scale);
+  }
+
+  .dup:disabled {
+    opacity: 0.5;
+  }
+
+  /* Over the glyph's corner rather than beside it, so a found-duplicates count
+     cannot widen the toolbar and reflow the pickers next to it. */
+  .badge {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: var(--r-full);
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 16px;
+    font-variant-numeric: tabular-nums;
   }
 </style>

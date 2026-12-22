@@ -24,6 +24,7 @@ import type {
   LyricsSettings,
   MiniModeId,
   MotionId,
+  QueuePlacementId,
   SeekStyleId,
   SkinId,
   SkippedFolder,
@@ -48,6 +49,7 @@ export type {
   LyricsSettings,
   MiniModeId,
   MotionId,
+  QueuePlacementId,
   SeekStyleId,
   SkinId,
   ThemeId,
@@ -166,6 +168,17 @@ class SettingsState {
 
   /** Whether the now-playing bar draws its cover as a turning disc. */
   footerArtDisc = $state(false);
+
+  /** Whether the full-screen player offers its queue pane: the collapsible
+   *  listing of the queue, as text in columns. Off hides the pane's key in the
+   *  player header too — this says whether the deck has a list in it at all.
+   *  Whether an offered pane is open is the player's own state, not stored. */
+  playerQueuePane = $state(false);
+
+  /** Where that pane sits when it is open: `under` is the band across the deck,
+   *  `side` stands it against the nav rail. Only means anything with
+   *  {@link playerQueuePane} on. */
+  queuePanePlacement = $state<QueuePlacementId>('under');
 
   /** Whether the nav rail's and Settings' icons each take a colour of their
    *  own rather than following the text around them. The colour per icon is
@@ -312,8 +325,9 @@ class SettingsState {
 
   /** Whether the brand mark is actually lit and cycling.
    *
-   *  Resolved here so neither surface that draws it has to know what the
-   *  switch means, and so the title bar and the player can never disagree.
+   *  Resolved here so no surface that draws it has to know what the switch
+   *  means, and so the four that do — the title bar, the player's deck, the
+   *  mini player and Settings — can never disagree.
    *  Reduced motion wins over the switch in both directions it can: the OS
    *  preference and Settings' own Motion axis both stop it, and there is no
    *  forcing it back on — the same rule as `reduced-motion.css`. */
@@ -391,6 +405,8 @@ class SettingsState {
       this.artHideCarousel = stored.ui.art_hide_carousel ?? false;
       this.seekStyle = stored.ui.seek_style ?? 'default';
       this.footerArtDisc = stored.ui.footer_art_disc ?? false;
+      this.playerQueuePane = stored.ui.player_queue_pane ?? false;
+      this.queuePanePlacement = stored.ui.queue_pane_placement ?? 'under';
       this.iconColors = stored.ui.icon_colors ?? false;
       this.pulseBreathOff = stored.ui.pulse_breath_off ?? false;
       this.accent = stored.ui.accent ?? null;
@@ -511,6 +527,16 @@ class SettingsState {
     this.persist();
   }
 
+  setPlayerQueuePane(playerQueuePane: boolean) {
+    this.playerQueuePane = playerQueuePane;
+    this.persist();
+  }
+
+  setQueuePanePlacement(queuePanePlacement: QueuePlacementId) {
+    this.queuePanePlacement = queuePanePlacement;
+    this.persist();
+  }
+
   setIconColors(iconColors: boolean) {
     this.iconColors = iconColors;
     this.persist();
@@ -616,6 +642,8 @@ class SettingsState {
       art_hide_carousel: this.artHideCarousel,
       seek_style: this.seekStyle,
       footer_art_disc: this.footerArtDisc,
+      player_queue_pane: this.playerQueuePane,
+      queue_pane_placement: this.queuePanePlacement,
       icon_colors: this.iconColors,
       pulse_breath_off: this.pulseBreathOff,
       accent: this.accent,

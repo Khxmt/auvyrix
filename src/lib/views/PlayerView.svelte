@@ -17,7 +17,9 @@
   import TransportModes from '../TransportModes.svelte';
   import TransportButton from '../player/TransportButton.svelte';
   import VolumeKnob from '../player/VolumeKnob.svelte';
+  import CyclingLabel from '../player/CyclingLabel.svelte';
   import LyricsPanel from '../player/LyricsPanel.svelte';
+  import QueuePane from '../player/QueuePane.svelte';
   import DspPanel from '../dsp/DspPanel.svelte';
   import Led from '../dsp/Led.svelte';
   import PulseMark from '../PulseMark.svelte';
@@ -28,7 +30,10 @@
   import { ui } from '../stores/ui.svelte';
   import { settings } from '../stores/settings.svelte';
   import { dsp } from '../stores/dsp.svelte';
+  import { toast } from '../stores/toast.svelte';
   import { playSharedArt } from '../shared-art';
+  import { displayTitle } from '../display-title';
+  import TrackInfoDialog from '../player/TrackInfoDialog.svelte';
 
   interface Props {
     /** Exit animation in flight. The shell owns the timer that unmounts
@@ -91,12 +96,106 @@
    *  fallback, for a file the scanner has never seen, whose row carries no
    *  key of its own. */
   const artworkId = $derived(
-    playlist.current?.artworkId ?? library.nowPlaying?.artwork_id ?? null
+    playlist.current?.artwork_id ?? library.nowPlaying?.artwork_id ?? null
   );
   const artist = $derived(
     player.track?.artist || library.nowPlaying?.artist || playlist.current?.subtitle || ''
   );
   const album = $derived(player.track?.album || library.nowPlaying?.album || '');
+
+  /** Both halves of a cycling badge in one hover, so a reader never has to
+   *  wait for the phase that answers their question. */
+  const sourceTitle = $derived(
+    [player.codecBitrateLabel, player.sourceFormatLabel].filter(Boolean).join(' · ') ||
+      'Source format'
+  );
+  const deviceTitle = $derived(
+    player.deviceName
+      ? `Output device: ${player.deviceName}${
+          player.deviceRateLabel ? `, open at ${player.deviceRateLabel}` : ''
+        }`
+      : 'The output device the engine has open'
+  );
+
+  function toggleMute() {
+    player.toggleMute();
+    toast.info(player.muted ? 'Muted' : `Volume ${Math.round(player.volume * 100)}%`);
+  }
+
+  /** The main title, without its track number: the library row’s tagged
+   *  title first, then the engine’s file-name title for a file never
+   *  scanned, with the leading number display-stripped either way (see
+   *  `display-title.ts`). The stored title is unchanged — the tag editor
+   *  below edits it, number and all. */
+  const mainTitle = $derived(
+    displayTitle(
+      library.nowPlaying?.title || player.track?.title || '',
+      library.nowPlaying?.track_no ?? null
+    )
+  );
+
+  /** The ⋯ menu: view and edit the playing file’s tags and cover art.
+   *
+   *  The path is frozen into a plain string when the menu opens, and the
+   *  callbacks passed down are these named functions — deliberately. This
+   *  view re-renders on every engine tick while playing (the seek bar, the
+   *  position read-out), and anything handed to the dialog as a fresh
+   *  identity each tick — a live `player.track.path` getter, an inline
+   *  `onClose` arrow — re-runs the dialog’s effects and tears its portal
+   *  node down and back up with them, restarting its animations every tick:
+   *  the modal visibly blinked at 60 Hz. Frozen path, stable functions, and
+   *  the dialog has nothing left to react to while it stands open. */
+  let tagEditorPath = $state<string | null>(null);
+
+  function openTagEditor() {
+    if (player.track) tagEditorPath = player.track.path;
+  }
+
+  function closeTagEditor() {
+    tagEditorPath = null;
+  }
+
+  /** Playback position for the tag editor’s Lyrics “now” stamp, read on
+   *  click. A named function, for the same frozen-props reason as the paths
+   *  and callbacks above: the value itself changes every engine tick and
+   *  must never travel down as a prop. */
+  function tagEditorPosition() {
+    return player.displayPosition;
+  }
+
+  function onTagsSaved(info: {
+    path: string;
+    deferred: boolean;
+    title: string;
+    artist: string;
+    artwork_id: string | null;
+  }) {
+    library.reloadNowPlaying(info.path);
+    // The queue rows copied this file's old title and cover when the list
+    // was played; refresh them in Rust so what the player paints — cover
+    // above all — is the edited file, not the copy.
+    playlist.retitle(info.path, info.title, info.artist, info.artwork_id);
+    toast.info(
+      info.deferred
+        ? 'Saved to your library — it will be written to the file when this track unloads'
+        : 'Tags saved'
+    );
+  }
+
+  /** An auto art search already wrote its match into this file and its
+   *  album mates, so there is no Save to funnel through: refresh the same
+   *  two copies `onTagsSaved` does — the library row and the queue rows the
+   *  deck paints its covers from. */
+  function onAutoArtworkApplied(artworkId: string) {
+    if (!tagEditorPath) return;
+    library.reloadNowPlaying(tagEditorPath);
+    playlist.retitle(
+      tagEditorPath,
+      library.nowPlaying?.title || player.track?.title || '',
+      artist,
+      artworkId
+    );
+  }
 
   // --- backdrop ------------------------------------------------------------
   // The blurred cover is the same 320px thumbnail, scaled up and blurred. A
@@ -246,7 +345,7 @@
   // Decode the neighbours' large renditions before a drag asks for them.
   $effect(() => {
     void playlist.index;
-    for (const entry of windowItems) preloadArtwork(entry.item.artworkId, true);
+    for (const entry of windowItems) preloadArtwork(entry.item.artwork_id, true);
   });
 
   function onPointerDown(e: PointerEvent) {
@@ -366,6 +465,8 @@
       ui.closePlayer();
     } else if ((e.key === 'l' || e.key === 'L') && player.hasTrack) {
       toggleLyrics();
+    } else if ((e.key === 'q' || e.key === 'Q') && settings.playerQueuePane) {
+      toggleQueue();
     } else if (e.key === 'ArrowRight' && playlist.hasNext) {
       playlist.next();
     } else if (e.key === 'ArrowLeft' && playlist.hasPrevious) {
@@ -440,6 +541,31 @@
     soundOpen = !soundOpen;
   }
 
+  // --- queue ---------------------------------------------------------------
+  //
+  // The queue pane shares the band under the stage with the sound panel, and
+  // opens shut for the same reason: a deck is for the track playing, and a
+  // list of the next forty is something you ask for. Offered at all only when
+  // the setting says so (Look and Feel → "Queue pane"), and the key goes with
+  // it — a header key that opens nothing is worse than no key.
+  //
+  // Not stored, like `soundOpen`: whether a pane is open is where you are in a
+  // session, not a preference.
+  let queueOpen = $state(false);
+
+  const queueShown = $derived(settings.playerQueuePane && queueOpen);
+
+  /** Standing against the nav rail rather than lying under the artwork.
+   *
+   *  The pane is the same component either way — it measures its own box and
+   *  drops columns to fit (see `player/QueuePane.svelte`) — so a placement is
+   *  only ever a question of which slot renders it. */
+  const queueSide = $derived(queueShown && settings.queuePanePlacement === 'side');
+
+  function toggleQueue() {
+    queueOpen = !queueOpen;
+  }
+
   function toggleLyrics() {
     lyricsOpen = !lyricsOpen;
   }
@@ -485,6 +611,27 @@
       onclick={toggleLyrics}
     >
       <Icon name="lyrics" size={19} />
+    </TransportButton>
+    {#if settings.playerQueuePane}
+      <!-- Enabled rather than always present: see `queueOpen` above. Not
+           disabled without a track — a queue can be read, and played from,
+           before anything is playing. -->
+      <TransportButton
+        label={queueOpen ? 'Hide the queue' : 'Show the queue'}
+        active={queueOpen}
+        onclick={toggleQueue}
+      >
+        <Icon name="queue" size={19} />
+      </TransportButton>
+    {/if}
+    <!-- The ⋯ menu: the playing file’s tags and cover art, in one editor. -->
+    <TransportButton
+      label="Song information and tag editor"
+      active={tagEditorPath !== null}
+      disabled={!player.hasTrack}
+      onclick={openTagEditor}
+    >
+      <Icon name="more" size={19} />
     </TransportButton>
     <!-- Not disabled without a track: the chain is a setting, and someone who
          wants to flatten an EQ before pressing play should not have to press
@@ -549,7 +696,7 @@
                  all defers to the library, and then only the current one,
                  which is the only row the library has been asked about. -->
             <Artwork
-              artworkId={cover.item.artworkId ??
+              artworkId={cover.item.artwork_id ??
                 (cover.index === playlist.index ? artworkId : null)}
               size={edge}
               large
@@ -584,8 +731,21 @@
     </div>
   {/if}
 
+  {#if queueShown}
+    <!-- One slot, two placements. Lying in the band it is a bounded, scrolling
+         row of the column — its own scroll region for the reason the sound
+         panel has one, so a list never pushes the transport off the bottom of
+         the window. Docked, it leaves the flow entirely and stands against the
+         left edge; it stays *here* in the markup rather than at the end of the
+         player because the narrow-window fallback puts it back in the flow,
+         and this is the place in the column it belongs. -->
+    <div class="queue-slot" class:docked={queueSide}>
+      <QueuePane />
+    </div>
+  {/if}
+
   <div class="meta">
-    <h1 class="truncate">{player.track?.title ?? 'Nothing playing'}</h1>
+    <h1 class="truncate">{player.hasTrack ? mainTitle : 'Nothing playing'}</h1>
     <p class="truncate">
       {artist || 'Unknown artist'}{album ? ` — ${album}` : ''}
     </p>
@@ -642,7 +802,7 @@
     <TransportButton
       label={player.muted ? 'Unmute' : 'Mute'}
       size="sm"
-      onclick={() => player.toggleMute()}
+      onclick={toggleMute}
     >
       <Icon name={player.muted || player.volume === 0 ? 'volumeMute' : 'volume'} size={18} />
     </TransportButton>
@@ -651,13 +811,25 @@
 
   <div class="badges">
     {#if player.formatLabel}
-      <span class="badge">{player.formatLabel}</span>
+      <!-- What the file is: the rate it was encoded at, then the samples
+           themselves. Two facts, one badge, because the row is one line tall
+           by design (see `.badges`) and a second chip per fact would push the
+           bit-perfect mark off the end of it. -->
+      <span class="badge" title={sourceTitle}>
+        <CyclingLabel items={[player.codecBitrateLabel, player.sourceFormatLabel]} />
+      </span>
     {/if}
     {#if player.deviceRate > 0}
-      <span class="badge">
-        Device {player.deviceRate % 1000 === 0
-          ? player.deviceRate / 1000
-          : (player.deviceRate / 1000).toFixed(1)} kHz
+      <!-- And what is playing it. The word stays put while the value cycles,
+           so the badge still reads as a sentence in either phase: the rate the
+           device was opened at, then the device that answered. -->
+      <span class="badge" title={deviceTitle}>
+        Device
+        <CyclingLabel
+          items={[player.deviceRateLabel, player.deviceName]}
+          maxWidth="200px"
+          align="start"
+        />
       </span>
     {/if}
     {#if player.bitPerfect}
@@ -669,10 +841,23 @@
       <span class="badge warn">Resampled by the mixer</span>
     {/if}
   </div>
+
+  {#if tagEditorPath !== null}
+    <TrackInfoDialog
+      path={tagEditorPath}
+      onClose={closeTagEditor}
+      onSaved={onTagsSaved}
+      getPosition={tagEditorPosition}
+      onArtworkApplied={onAutoArtworkApplied}
+    />
+  {/if}
 </div>
 
 <style>
   .player {
+    /* The header's height, shared: the docked queue pane starts where the bar
+       ends, and two numbers that have to agree should be one number. */
+    --player-bar-h: 56px;
     position: absolute;
     inset: 0;
     z-index: 20;
@@ -786,7 +971,7 @@
     align-items: center;
     gap: 12px;
     width: 100%;
-    height: 56px;
+    height: var(--player-bar-h);
   }
 
   .source {
@@ -886,10 +1071,101 @@
     }
   }
 
-  /* With the panel up the stage gives ground rather than the transport: the
-     covers shrink, the keys stay where the hand expects them. */
-  .player:has(.sound-slot) .stage-row {
+  /* The queue pane, in the same band as the sound panel and sized the same
+     way. Flex column with its own height so the virtual list inside can bound
+     its viewport — a list in an unbounded box renders every row. */
+  .queue-slot {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    min-height: 0;
+    height: min(34vh, 320px);
+    animation: sound-in var(--t-med) var(--ease-out);
+  }
+
+  /* With a panel up the stage gives ground rather than the transport: the
+     covers shrink, the keys stay where the hand expects them. A docked queue
+     pane is exempt — it takes width, not height, so the stage has nothing to
+     give it. */
+  .player:has(.sound-slot) .stage-row,
+  .player:has(.queue-slot:not(.docked)) .stage-row {
     min-height: 120px;
+  }
+
+  /* The portrait placement: a column down the left edge, under the header and
+     down to the player's own bottom padding.
+
+     Its width is a custom property because two rules need the same number —
+     this box and the padding that keeps the deck clear of it — and a docked
+     pane whose width and whose reserved space disagree is a pane that overlaps
+     the artwork or leaves a gap beside it. Clamped rather than a flat
+     percentage: below ~280px the listing is down to two columns and says
+     little, and past ~480px it is taking width off the thing the screen is
+     for. */
+  .player {
+    --queue-side-w: clamp(280px, 34%, 480px);
+  }
+
+  .queue-slot.docked {
+    position: absolute;
+    /* Under the header, which is the one band that still spans the whole
+       player, and down to the player's own bottom padding. */
+    top: var(--player-bar-h);
+    bottom: 26px;
+    left: 0;
+    width: var(--queue-side-w);
+    height: auto;
+    /* Above the stage: the covers sit in their own stacking context and this
+       is a positioned sibling, but saying so beats leaving it to document
+       order. */
+    z-index: 1;
+    padding-left: 12px;
+    animation-name: queue-side-in;
+  }
+
+  @keyframes queue-side-in {
+    from {
+      opacity: 0;
+      translate: -12px 0;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  /* The deck steps aside for the dock. Padding, so the centred column below is
+     centred in what is left rather than in the whole player — the title, the
+     seek bar and the transport stay centred on the artwork, which is what the
+     eye lines them up against. Not animated: it is layout, and layout is the
+     one thing WebView2 cannot animate at 60 fps (`docs/ui-skins.md`). */
+  .player:has(.queue-slot.docked) {
+    padding-left: calc(var(--queue-side-w) + 10px);
+  }
+
+  /* Too narrow to hold a dock and a deck at once: the pane keeps its minimum
+     and the artwork would be left a strip. The band placement is the one that
+     works at this width, and the pane switches to it until there is room
+     again — the stored choice is untouched, exactly as reduced motion does not
+     rewrite `ui.motion`. */
+  @media (width < 820px) {
+    .queue-slot.docked {
+      position: static;
+      width: 100%;
+      height: min(34vh, 320px);
+      padding-left: 0;
+      animation-name: sound-in;
+    }
+
+    .player:has(.queue-slot.docked) {
+      padding-left: 24px;
+    }
+
+    /* Back in the flow, so it wants the height the band placement gets. */
+    .player:has(.queue-slot.docked) .stage-row {
+      min-height: 120px;
+    }
   }
 
   /* Shrinking window, two steps. First the lyrics column gives ground

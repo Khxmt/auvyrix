@@ -37,7 +37,7 @@ use serde::Serialize;
 
 use super::decoder::{DecodedBlock, Decoder, SourceSpec};
 use super::dsp::crossfade::Fade;
-use super::dsp::replaygain::{effective_gain_db, ReplayGain, ReplayGainTags};
+use super::dsp::replaygain::{effective_gain_db, ReplayGain};
 use super::dsp::{DspChain, DspConfig};
 use super::output::{
     encode_f32_into, encode_i32_into, i32_to_f32, smallest_format_for_bits, AudioSink,
@@ -45,7 +45,7 @@ use super::output::{
 };
 use super::resample::WindowedSincResampler;
 use super::ring::{self, Producer};
-use crate::library::tags as library_tags;
+use crate::library::tags::{self as library_tags, PlaybackFacts};
 
 /// How much audio the ring holds. Long enough to absorb a slow decode or a
 /// scheduling hiccup, short enough that a seek does not have to discard much.
@@ -110,6 +110,14 @@ pub struct TrackSnapshot {
     /// Significant bits, or 0 for a lossy codec.
     pub bit_depth: u32,
     pub codec: String,
+    /// Audio bitrate in kbps as the file declares it, 0 when unknown.
+    ///
+    /// The encoded audio's rate, not the file's size over its duration: tags
+    /// and embedded artwork are not part of what was encoded, and counting
+    /// them reads a 320 kbps MP3 as 326. Constant for the whole track even
+    /// when the encoding is variable — it is the average the container
+    /// declares, which is what every other player calls a VBR file's bitrate.
+    pub bitrate_kbps: u32,
     /// The file's declared ReplayGain track gain in decibels, as written.
     /// `None` when undeclared — a fact about the file, reported whether or
     /// not ReplayGain mode is on. What is *applied* is `replay_gain_db` on
@@ -141,6 +149,15 @@ pub struct EngineSnapshot {
     /// Exclusive is not bit-perfect (the depth may have been widened, or
     /// the DSP chain engaged); this only says the mixer was bypassed.
     pub exclusive: bool,
+    /// Friendly name of the device the stream is actually open on, `None`
+    /// when nothing is open.
+    ///
+    /// What was opened, not what was asked for: the settings name a device
+    /// that may be gone, and an exclusive attempt that a device refuses
+    /// falls back — to shared mode on the same device, then to the system
+    /// default. Reporting the configured device would name the wrong one in
+    /// exactly the cases where it matters.
+    pub device_name: Option<String>,
     /// The ReplayGain actually applied to the track being decoded, in
     /// decibels, after mode, preamp and the clipping cap. `None` when nothing
     /// is applied: mode off, or the file declares no gain for the mode.
@@ -206,9 +223,11 @@ pub enum EngineCommand {
     /// sits inside the stream, not around it.
     SetDsp(DspConfig),
     /// Name the track to transition into gaplessly at the end of the
-    /// current one (`None` clears the hint). The queue proper is phase 6;
-    /// this is only the frontend telling the engine what it already knows
-    /// is next, early enough to pre-open its decoder.
+    /// current one (`None` clears the hint). The queue
+    /// ([`crate::queue`]) is what decides it; this only tells the engine
+    /// early enough to pre-open its decoder. Naming the current file is
+    /// allowed: that is repeat-one looping, and a second decoder on the
+    /// same file crosses the boundary like any other swap.
     SetNext(Option<PathBuf>),
     Shutdown,
 }
@@ -228,6 +247,10 @@ struct SharedState {
     device_rate: AtomicU32,
     device_bits: AtomicU32,
     exclusive: AtomicBool,
+    /// Name of the open device. A mutex rather than an atomic for the same
+    /// reason `track` is one: it is a string that changes when a stream
+    /// opens, read on the command thread and never on the output callback.
+    device_name: Mutex<Option<String>>,
     /// Applied ReplayGain in thousandths of a decibel, or `i32::MIN` for
     /// "nothing applied". An integer milli-unit rather than an atomic float
     /// (there is no stable `AtomicF32`): a decibel is a display value here,
@@ -251,6 +274,7 @@ impl SharedState {
             device_rate: AtomicU32::new(0),
             device_bits: AtomicU32::new(0),
             exclusive: AtomicBool::new(false),
+            device_name: Mutex::new(None),
             replay_gain_milli_db: std::sync::atomic::AtomicI32::new(i32::MIN),
             track: Mutex::new(None),
         }
@@ -266,6 +290,7 @@ impl SharedState {
             device_rate: self.device_rate.load(Ordering::Relaxed),
             device_bits: self.device_bits.load(Ordering::Relaxed),
             exclusive: self.exclusive.load(Ordering::Relaxed),
+            device_name: self.device_name.lock().clone(),
             replay_gain_db: {
                 let milli = self.replay_gain_milli_db.load(Ordering::Relaxed);
                 if milli == i32::MIN {
@@ -394,13 +419,15 @@ struct Worker {
     /// signal. Owned here rather than by the chain because a crossfade's
     /// incoming side needs its own — see `dsp::replaygain`.
     replay_gain: ReplayGain,
-    /// The decoded track's declared ReplayGain values, read when it was
-    /// opened. Kept so a settings change can re-derive the gain for the track
-    /// actually playing without re-reading the file.
-    replay_tags: ReplayGainTags,
-    /// The pre-opened next track's declared values, read in `set_next` when
-    /// its decoder was opened, for the same reason.
-    next_replay_tags: ReplayGainTags,
+    /// What the decoded track's file declares — ReplayGain and bitrate —
+    /// read when it was opened. Kept so a settings change can re-derive the
+    /// gain for the track actually playing without re-reading the file, and
+    /// so the badge keeps a bitrate nothing else on the engine thread knows.
+    facts: PlaybackFacts,
+    /// The pre-opened next track's, read in `set_next` when its decoder was
+    /// opened, for the same reason. Promoted to `facts` at the boundary, so
+    /// the two can never describe different files.
+    next_facts: PlaybackFacts,
     /// The incoming track and the curve, while a crossfade is in flight.
     crossfade: Option<Crossfade>,
     /// Device-format floats decoded ahead of the current track: what the
@@ -475,10 +502,10 @@ struct Crossfade {
     /// its gain to the outgoing side. Becomes the main stage in
     /// `finish_crossfade`, ramp state included.
     replay_gain: ReplayGain,
-    /// The incoming track's declared values, kept for the same reason the
-    /// worker keeps its own: a settings change mid-fade re-derives from
-    /// these rather than re-reading the file.
-    replay_tags: ReplayGainTags,
+    /// The incoming track's own, kept for the same reason the worker keeps
+    /// its own: a settings change mid-fade re-derives from these rather than
+    /// re-reading the file.
+    facts: PlaybackFacts,
     resampler: WindowedSincResampler,
     fade: Fade,
     /// Device-format floats decoded but not yet mixed.
@@ -512,8 +539,8 @@ impl Worker {
             source_spec: None,
             dsp: DspChain::new(),
             replay_gain: ReplayGain::new(),
-            replay_tags: ReplayGainTags::default(),
-            next_replay_tags: ReplayGainTags::default(),
+            facts: PlaybackFacts::default(),
+            next_facts: PlaybackFacts::default(),
             crossfade: None,
             carry: Vec::new(),
             mapped: Vec::new(),
@@ -614,13 +641,13 @@ impl Worker {
         self.pending.clear();
         self.pending_at = 0;
 
-        // The gain this file declares, read here on the engine thread: the
-        // file actually playing is the authority, indexed or not, so the
-        // library's copy is never consulted for playback.
-        self.replay_tags = library_tags::replay_gain(path);
+        // What this file declares, read here on the engine thread: the file
+        // actually playing is the authority, indexed or not, so the library's
+        // copy is never consulted for playback.
+        self.facts = library_tags::playback_facts(path);
         self.refresh_replay_gain(true);
 
-        let track = track_snapshot(path, &spec, &self.replay_tags);
+        let track = track_snapshot(path, &spec, &self.facts);
         self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
         *self.shared.track.lock() = Some(track);
 
@@ -669,8 +696,8 @@ impl Worker {
         self.decoder_eof = false;
         self.dsp.reset();
         self.replay_gain.reset();
-        self.replay_tags = ReplayGainTags::default();
-        self.next_replay_tags = ReplayGainTags::default();
+        self.facts = PlaybackFacts::default();
+        self.next_facts = PlaybackFacts::default();
         self.shared.replay_gain_milli_db.store(i32::MIN, Ordering::Relaxed);
 
         *self.shared.track.lock() = None;
@@ -679,6 +706,7 @@ impl Worker {
         self.shared.device_rate.store(0, Ordering::Relaxed);
         self.shared.device_bits.store(0, Ordering::Relaxed);
         self.shared.exclusive.store(false, Ordering::Relaxed);
+        *self.shared.device_name.lock() = None;
         self.shared.bit_perfect.store(false, Ordering::Relaxed);
     }
 
@@ -756,7 +784,7 @@ impl Worker {
         // walking from wherever it was.
         self.refresh_replay_gain(true);
         if let Some(spec) = self.source_spec.clone() {
-            let track = track_snapshot(&self.current_path.clone(), &spec, &self.replay_tags);
+            let track = track_snapshot(&self.current_path.clone(), &spec, &self.facts);
             *self.shared.track.lock() = Some(track);
         }
         self.shared.position_ms.store((reached * 1000.0) as u64, Ordering::Relaxed);
@@ -1164,7 +1192,7 @@ impl Worker {
             cfg.replay_gain_mode,
             cfg.replay_gain_preamp_db,
             cfg.replay_gain_prevent_clipping,
-            &self.next_replay_tags,
+            &self.next_facts.replay,
         ));
         incoming_gain.snap_to_target();
 
@@ -1173,7 +1201,7 @@ impl Worker {
             spec: next_spec,
             path,
             replay_gain: incoming_gain,
-            replay_tags: self.next_replay_tags,
+            facts: self.next_facts,
             resampler,
             fade: Fade::new(frames),
             ready: Vec::new(),
@@ -1253,7 +1281,7 @@ impl Worker {
         // it has been applying this track's gain since the fade began, and
         // the blocks already decoded past the fade's end carry it. The
         // `carry` below is encoded without the stage for exactly that reason.
-        self.replay_tags = crossfade.replay_tags;
+        self.facts = crossfade.facts;
         self.replay_gain = crossfade.replay_gain;
         self.refresh_replay_gain(false);
 
@@ -1273,7 +1301,7 @@ impl Worker {
         // in, which is exactly how far into it the listener is.
         if let Some(spec) = self.source_spec.as_ref() {
             self.boundary_pushed = Some(self.pushed);
-            self.pending_shown = Some(track_snapshot(&self.current_path, spec, &self.replay_tags));
+            self.pending_shown = Some(track_snapshot(&self.current_path, spec, &self.facts));
         }
         // Whatever it had decoded past the end of the fade: encoded first,
         // before anything else is pulled from the decoder it came from.
@@ -1403,7 +1431,7 @@ impl Worker {
                 cfg.replay_gain_mode,
                 cfg.replay_gain_preamp_db,
                 cfg.replay_gain_prevent_clipping,
-                &crossfade.replay_tags,
+                &crossfade.facts.replay,
             );
             crossfade.replay_gain.set_target_db(effective);
         }
@@ -1424,7 +1452,7 @@ impl Worker {
             cfg.replay_gain_mode,
             cfg.replay_gain_preamp_db,
             cfg.replay_gain_prevent_clipping,
-            &self.replay_tags,
+            &self.facts.replay,
         );
         self.replay_gain.set_target_db(effective);
         if instant {
@@ -1456,14 +1484,14 @@ impl Worker {
         let Some(path) = path else {
             self.next_path = None;
             self.next_decoder = None;
-            self.next_replay_tags = ReplayGainTags::default();
+            self.next_facts = PlaybackFacts::default();
             return;
         };
-        if path == self.current_path {
-            // Repeating the current file gaplessly would need a rewind,
-            // not a second decoder; leave the end-of-track stop in place.
-            return;
-        }
+        // The current file itself is a legitimate hint — repeat-one (and a
+        // one-track queue under repeat-all) loops on it. A second decoder on
+        // the same file is independent of the playing one, so the boundary
+        // crosses exactly like any other gapless swap; the refusal this used
+        // to carry is what forced repeat-one to stop, reload and gap.
         if self.next_path.as_deref() == Some(path.as_path()) && self.next_decoder.is_some() {
             return;
         }
@@ -1474,13 +1502,13 @@ impl Worker {
                     tracing::warn!(path = %path.display(), "next track has an unusable spec; ignoring it");
                     self.next_path = None;
                     self.next_decoder = None;
-                    self.next_replay_tags = ReplayGainTags::default();
+                    self.next_facts = PlaybackFacts::default();
                     return;
                 }
                 // Read now, alongside opening the decoder: the transition
                 // that consumes these runs inside the decode loop, where a
                 // file read for tags would stall the ring refill.
-                self.next_replay_tags = library_tags::replay_gain(&path);
+                self.next_facts = library_tags::playback_facts(&path);
                 self.next_path = Some(path);
                 self.next_decoder = Some(decoder);
             }
@@ -1488,7 +1516,7 @@ impl Worker {
                 tracing::warn!(path = %path.display(), error = %e, "could not pre-open the next track");
                 self.next_path = None;
                 self.next_decoder = None;
-                self.next_replay_tags = ReplayGainTags::default();
+                self.next_facts = PlaybackFacts::default();
             }
         }
     }
@@ -1527,10 +1555,10 @@ impl Worker {
         // The incoming track's tags become the current ones, and its gain is
         // walked to over the usual ramp: the outgoing tail may still be
         // sounding from the ring when the new track's first block encodes.
-        self.replay_tags = self.next_replay_tags;
-        self.next_replay_tags = ReplayGainTags::default();
+        self.facts = self.next_facts;
+        self.next_facts = PlaybackFacts::default();
         self.refresh_replay_gain(false);
-        self.pending_shown = Some(track_snapshot(&path, &spec, &self.replay_tags));
+        self.pending_shown = Some(track_snapshot(&path, &spec, &self.facts));
 
         self.current_path = path;
         self.source_spec = Some(spec.clone());
@@ -1579,11 +1607,11 @@ impl Worker {
 
         // The stream was torn down to switch clocks, so there is no tail for
         // a ramp to protect: arrive at this track's gain in its first sample.
-        self.replay_tags = self.next_replay_tags;
-        self.next_replay_tags = ReplayGainTags::default();
+        self.facts = self.next_facts;
+        self.next_facts = PlaybackFacts::default();
         self.refresh_replay_gain(true);
 
-        let track = track_snapshot(&path, &spec, &self.replay_tags);
+        let track = track_snapshot(&path, &spec, &self.facts);
         self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
         *self.shared.track.lock() = Some(track);
 
@@ -1761,6 +1789,9 @@ impl Worker {
         }
         let exclusive = self.sink.as_ref().is_some_and(|s| s.is_exclusive());
         self.shared.exclusive.store(exclusive, Ordering::Relaxed);
+        // From the sink, so it names the device that answered rather than the
+        // one the settings asked for — the two differ on every fallback.
+        *self.shared.device_name.lock() = self.sink.as_ref().and_then(|s| s.device_name());
     }
 
     fn set_state(&mut self, state: PlayState) {
@@ -1909,7 +1940,7 @@ fn to_device_floats(
 fn track_snapshot(
     path: &std::path::Path,
     spec: &SourceSpec,
-    replay_tags: &ReplayGainTags,
+    facts: &PlaybackFacts,
 ) -> TrackSnapshot {
     TrackSnapshot {
         path: path.display().to_string(),
@@ -1922,8 +1953,9 @@ fn track_snapshot(
         sample_rate: spec.sample_rate,
         bit_depth: spec.bit_depth,
         codec: spec.codec.to_uppercase(),
-        replay_gain_track_db: replay_tags.track_gain_db,
-        replay_gain_album_db: replay_tags.album_gain_db,
+        bitrate_kbps: facts.bitrate_kbps,
+        replay_gain_track_db: facts.replay.track_gain_db,
+        replay_gain_album_db: facts.replay.album_gain_db,
     }
 }
 
@@ -2341,6 +2373,59 @@ mod null_and_gapless {
             a_frames as usize * 2,
             rendered.get(first_mismatch.saturating_sub(2)..first_mismatch + 3),
             expected.get(first_mismatch.saturating_sub(2)..first_mismatch + 3)
+        );
+    }
+
+    /// Repeat-one: naming the playing file as its own next track loops it
+    /// gaplessly. A second decoder on the same file starts at zero while
+    /// the first finishes, so the render is the track twice through with no
+    /// stop between — the boundary the frontend stand-in used to cross by
+    /// stopping and reloading.
+    #[test]
+    fn naming_the_playing_file_as_next_loops_it_without_a_stop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a_path = dir.path().join("a.wav");
+        let out_path = dir.path().join("rendered.wav");
+        let a_frames = 44_100;
+        write_pattern_wav(&a_path, 44_100, 2, 16, a_frames);
+
+        let engine = Engine::spawn_with_file_sink(out_path.clone());
+        engine.send(EngineCommand::SetVolume(1.0)).expect("sending SetVolume");
+
+        // Load paused, name the file itself, then play — the same ordering
+        // as the gapless test, so the unpaced render cannot race the hint.
+        engine
+            .send(EngineCommand::Load { path: a_path.clone(), play: false })
+            .expect("sending Load");
+        wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .unwrap_or_else(|| panic!("track never loaded: {:?}", engine.snapshot()));
+        engine.send(EngineCommand::SetNext(Some(a_path.clone()))).expect("sending SetNext");
+        engine.send(EngineCommand::Play).expect("sending Play");
+
+        // No hint is re-armed, so the second pass ends the playback: the
+        // engine stops with nothing loaded, same as any track's end.
+        wait_for(&engine, Duration::from_secs(30), |s| {
+            s.state == PlayState::Stopped && s.track.is_none()
+        })
+        .unwrap_or_else(|| panic!("looped playback never stopped: {:?}", engine.snapshot()));
+
+        let (_, _, _, data) = read_output_wav(&out_path);
+        let one_pass = expected_samples(16, a_frames as usize * 2);
+        let mut expected = one_pass.clone();
+        expected.extend(one_pass);
+        let rendered = output_samples(&data, 16);
+        assert_eq!(
+            rendered.len(),
+            expected.len(),
+            "two passes rendered ({} samples, want {})",
+            rendered.len(),
+            expected.len()
+        );
+        let first_mismatch = rendered.iter().zip(&expected).position(|(a, b)| a != b);
+        assert!(
+            first_mismatch.is_none(),
+            "the loop must be the track again sample for sample; first mismatch at {:?}",
+            first_mismatch
         );
     }
 

@@ -31,6 +31,7 @@
 //! search query is the one that looks like an exception and is handled in
 //! [`fts_query`].
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::types::Value;
@@ -185,6 +186,59 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE tracks ADD COLUMN replay_album_gain REAL;
     ALTER TABLE tracks ADD COLUMN replay_album_peak REAL;
     "#,
+    // v6 — saved playlists (phase 6). A playlist stores the queue row as it
+    // was saved — path plus the display fields, copied rather than joined to
+    // `tracks` — because a playlist must keep working for files outside
+    // every configured folder and after the library forgets them. `position`
+    // is the playlist's own order; the same file may appear twice, at two
+    // positions, which is why the key is (playlist, position) and not path.
+    // Deleting a playlist takes its rows with it (foreign_keys is on).
+    r#"
+    CREATE TABLE playlists (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT    NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE playlist_tracks (
+        playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+        position    INTEGER NOT NULL,
+        path        TEXT    NOT NULL,
+        title       TEXT    NOT NULL DEFAULT '',
+        subtitle    TEXT    NOT NULL DEFAULT '',
+        artwork_id  TEXT,
+        duration    REAL    NOT NULL DEFAULT 0,
+        PRIMARY KEY (playlist_id, position)
+    );
+    "#,
+    // v7 — recently played (phase 6). One row per file, stamped with when it
+    // last started playing; playing it again bumps the stamp rather than
+    // adding a second row. Like a playlist row it copies the display fields
+    // instead of joining `tracks`, so a file opened from Explorer and never
+    // scanned is remembered too. The path is NOCASE because Windows paths
+    // are, and the history is never pruned automatically — the tab reads the
+    // last 7 days of it and the user's Clear is the only thing that deletes.
+    r#"
+    CREATE TABLE recent_tracks (
+        path       TEXT    NOT NULL PRIMARY KEY COLLATE NOCASE,
+        title      TEXT    NOT NULL DEFAULT '',
+        subtitle   TEXT    NOT NULL DEFAULT '',
+        artwork_id TEXT,
+        duration   REAL    NOT NULL DEFAULT 0,
+        played_at  INTEGER NOT NULL
+    );
+
+    CREATE INDEX recent_tracks_played_at ON recent_tracks(played_at DESC);
+    "#,
+    // v8 — composer and comment, read for the main player's tag editor (the
+    // ⋯ menu). Text with an empty default: a file that never declared either
+    // reads as blank, and existing rows fill in on the rescan `TAG_REV` 4
+    // forces.
+    r#"
+    ALTER TABLE tracks ADD COLUMN composer TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tracks ADD COLUMN comment  TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 /// Columns every track query selects, in the order [`track_from_row`] reads.
@@ -197,7 +251,8 @@ const TRACK_COLUMNS: &str = "tracks.id, tracks.path, tracks.title, tracks.artist
      tracks.track_total, tracks.disc_no, tracks.disc_total, tracks.duration, \
      tracks.sample_rate, tracks.bit_depth, tracks.channels, tracks.codec, \
      tracks.artwork_id, tracks.replay_track_gain, tracks.replay_track_peak, \
-     tracks.replay_album_gain, tracks.replay_album_peak";
+     tracks.replay_album_gain, tracks.replay_album_peak, \
+     tracks.composer, tracks.comment";
 
 /// Disc and track number, with the files that declared neither at the end.
 ///
@@ -260,6 +315,10 @@ pub struct Track {
     pub replay_track_peak: Option<f64>,
     pub replay_album_gain: Option<f64>,
     pub replay_album_peak: Option<f64>,
+    /// Composer as tagged (schema v8); empty when the file never declared one.
+    pub composer: String,
+    /// Comment as tagged (schema v8); empty when the file never declared one.
+    pub comment: String,
 }
 
 /// One row of the album browse: the grouping key plus what the grid shows.
@@ -432,6 +491,9 @@ pub struct TrackRecord {
     pub replay_track_peak: Option<f32>,
     pub replay_album_gain: Option<f32>,
     pub replay_album_peak: Option<f32>,
+    /// Composer and comment as tagged (schema v8). Empty when undeclared.
+    pub composer: String,
+    pub comment: String,
     /// Revision of the tag reader that produced this row. See
     /// [`super::tags::TAG_REV`].
     pub tag_rev: i64,
@@ -454,10 +516,10 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                  sample_rate, bit_depth, channels, codec, size_bytes, mtime,
                  artwork_id, tag_rev,
                  replay_track_gain, replay_track_peak,
-                 replay_album_gain, replay_album_peak, added_at
+                 replay_album_gain, replay_album_peak, composer, comment, added_at
              ) VALUES (
                  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, unixepoch()
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, unixepoch()
              )
              ON CONFLICT(path) DO UPDATE SET
                  folder = excluded.folder,
@@ -483,7 +545,9 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                  replay_track_gain = excluded.replay_track_gain,
                  replay_track_peak = excluded.replay_track_peak,
                  replay_album_gain = excluded.replay_album_gain,
-                 replay_album_peak = excluded.replay_album_peak",
+                 replay_album_peak = excluded.replay_album_peak,
+                 composer = excluded.composer,
+                 comment = excluded.comment",
         )?;
         for r in records {
             written += stmt.execute(params![
@@ -512,6 +576,8 @@ pub fn upsert_batch(conn: &mut Connection, records: &[TrackRecord]) -> Result<us
                 r.replay_track_peak.map(f64::from),
                 r.replay_album_gain.map(f64::from),
                 r.replay_album_peak.map(f64::from),
+                r.composer,
+                r.comment,
             ])?;
         }
     }
@@ -568,6 +634,82 @@ pub fn delete_under(conn: &Connection, root: &str) -> Result<usize, DbError> {
     Ok(conn.execute("DELETE FROM tracks WHERE path LIKE ?1 ESCAPE '\\'", params![pattern])?)
 }
 
+/// One path that would not go, and why. Its row is left in the index.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoveFailure {
+    pub path: String,
+    pub error: String,
+}
+
+/// What [`remove_tracks`] did, per path.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoveReport {
+    /// Files this call removed from disk. Their rows are gone from the index.
+    pub removed: Vec<String>,
+    /// Paths that were already missing before the call. The file could not be
+    /// deleted because it was not there; the stale row is dropped, which is
+    /// what a rescan would have done.
+    pub already_gone: Vec<String>,
+    /// Paths still on disk, with the reason. **Their rows are kept** — a row
+    /// dropped for a file that is still there would hide the track from the
+    /// library while it went on taking up the space.
+    pub failed: Vec<RemoveFailure>,
+}
+
+/// Delete `paths` with `delete`, then drop the rows of whatever actually left
+/// the disk.
+///
+/// The deleter is injected rather than hard-coded: the shell's Recycle Bin
+/// (`os::recycle`) is the route a user's files take, a permanent unlink is the
+/// route they have to ask for, and the tests want neither. Nothing about
+/// *which* bin is used belongs in the library.
+///
+/// Whether a file is gone is read back from the filesystem, not taken from
+/// the deleter's word, because the two can disagree — the shell reports
+/// success for an operation the user then cancelled at a consent prompt. The
+/// index is only ever told about files that are genuinely no longer there.
+pub fn remove_tracks<F>(
+    conn: &mut Connection,
+    paths: &[String],
+    delete: F,
+) -> Result<RemoveReport, DbError>
+where
+    F: FnOnce(&[String]) -> Vec<RemoveFailure>,
+{
+    let mut already_gone: Vec<String> = Vec::new();
+    let mut present: Vec<String> = Vec::new();
+    for path in paths {
+        if Path::new(path).exists() {
+            present.push(path.clone());
+        } else {
+            already_gone.push(path.clone());
+        }
+    }
+
+    let reported = if present.is_empty() { Vec::new() } else { delete(&present) };
+
+    let mut removed: Vec<String> = Vec::new();
+    let mut failed: Vec<RemoveFailure> = Vec::new();
+    for path in present {
+        if Path::new(&path).exists() {
+            let error = reported
+                .iter()
+                .find(|f| f.path == path)
+                .map(|f| f.error.clone())
+                .unwrap_or_else(|| "the file is still on disk".to_string());
+            failed.push(RemoveFailure { path, error });
+        } else {
+            removed.push(path);
+        }
+    }
+
+    let mut gone = removed.clone();
+    gone.extend(already_gone.iter().cloned());
+    delete_paths(conn, &gone)?;
+
+    Ok(RemoveReport { removed, already_gone, failed })
+}
+
 /// Counts for the library header.
 ///
 /// `albums` counts what the album grid *shows* — one row per (album,
@@ -599,6 +741,373 @@ pub fn stats(conn: &Connection) -> Result<LibraryStats, DbError> {
     })?)
 }
 
+/// One line of the playlist list: the name, how much is in it, and when it
+/// last changed. `updated_at` and `created_at` are seconds since the epoch.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlaylistSummary {
+    pub id: i64,
+    pub name: String,
+    pub track_count: i64,
+    /// Sum of every entry's duration, in seconds — how long playing the
+    /// whole playlist takes. Entries saved without a known duration carry
+    /// 0, so this is 0 for an empty playlist or one with no known lengths.
+    pub total_duration: f64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One saved playlist entry: the queue row as it was when saved. Same fields
+/// as `queue::QueueItem`, defined here so storage does not depend on the
+/// queue module; the command layer converts between the two.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PlaylistTrack {
+    pub path: String,
+    pub title: String,
+    pub subtitle: String,
+    pub artwork_id: Option<String>,
+    /// Seconds; 0 when not known.
+    pub duration: f64,
+}
+
+/// Create a playlist holding `items` in order, stamped at `now` (seconds
+/// since the epoch, passed in so tests are deterministic). Returns its id.
+pub fn create_playlist(
+    conn: &mut Connection,
+    name: &str,
+    items: &[PlaylistTrack],
+    now: i64,
+) -> Result<i64, DbError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO playlists (name, created_at, updated_at) VALUES (?1, ?2, ?2)",
+        params![name, now],
+    )?;
+    let id = tx.last_insert_rowid();
+    insert_playlist_tracks(&tx, id, 0, items)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Append `items` to a playlist, continuing its positions, and stamp it.
+/// Appending to a playlist that does not exist writes nothing — a stale id
+/// from the UI is an outcome to report, not rows to attach to nothing.
+pub fn add_to_playlist(
+    conn: &mut Connection,
+    playlist_id: i64,
+    items: &[PlaylistTrack],
+    now: i64,
+) -> Result<(), DbError> {
+    let tx = conn.transaction()?;
+    let next: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
+        params![playlist_id],
+        |row| row.get(0),
+    )?;
+    let stamped = tx
+        .execute("UPDATE playlists SET updated_at = ?1 WHERE id = ?2", params![now, playlist_id])?;
+    if stamped == 0 {
+        return Ok(());
+    }
+    insert_playlist_tracks(&tx, playlist_id, next, items)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_playlist_tracks(
+    tx: &rusqlite::Transaction<'_>,
+    playlist_id: i64,
+    first_position: i64,
+    items: &[PlaylistTrack],
+) -> Result<(), DbError> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO playlist_tracks (playlist_id, position, path, title, subtitle, artwork_id, duration)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for (offset, item) in items.iter().enumerate() {
+        stmt.execute(params![
+            playlist_id,
+            first_position + offset as i64,
+            item.path,
+            item.title,
+            item.subtitle,
+            item.artwork_id,
+            item.duration,
+        ])?;
+    }
+    Ok(())
+}
+
+/// Every playlist, most recently changed first. `track_count` and
+/// `total_duration` are subqueries rather than a join so a playlist with no
+/// tracks still lists — an empty imported file is a playlist the user made,
+/// and hiding it would read as the import having failed silently.
+pub fn list_playlists(conn: &Connection) -> Result<Vec<PlaylistSummary>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.name, p.created_at, p.updated_at,
+                (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id),
+                COALESCE(
+                    (SELECT SUM(duration) FROM playlist_tracks t WHERE t.playlist_id = p.id),
+                    0
+                )
+         FROM playlists p
+         ORDER BY p.updated_at DESC, p.id DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(PlaylistSummary {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            created_at: row.get(2)?,
+            updated_at: row.get(3)?,
+            track_count: row.get(4)?,
+            total_duration: row.get(5)?,
+        })
+    })?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+/// One playlist's name, or `None` when there is no playlist by that id.
+pub fn playlist_name(conn: &Connection, playlist_id: i64) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row("SELECT name FROM playlists WHERE id = ?1", params![playlist_id], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+/// One playlist's tracks in their saved order. Empty for a playlist with no
+/// tracks and for one that does not exist; [`playlist_name`] tells them apart.
+pub fn playlist_tracks(conn: &Connection, playlist_id: i64) -> Result<Vec<PlaylistTrack>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT path, title, subtitle, artwork_id, duration
+         FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![playlist_id], |row| {
+        Ok(PlaylistTrack {
+            path: row.get(0)?,
+            title: row.get(1)?,
+            subtitle: row.get(2)?,
+            artwork_id: row.get(3)?,
+            duration: row.get(4)?,
+        })
+    })?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+/// Up to `limit` distinct artwork keys carried by a playlist's songs, in
+/// random order. Entries with no cover are skipped; an empty or missing
+/// playlist gives an empty list.
+pub fn playlist_artworks(
+    conn: &Connection,
+    playlist_id: i64,
+    limit: usize,
+) -> Result<Vec<String>, DbError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT artwork_id FROM (
+             SELECT DISTINCT artwork_id FROM playlist_tracks
+             WHERE playlist_id = ?1 AND artwork_id IS NOT NULL AND artwork_id <> ''
+         ) ORDER BY RANDOM() LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![playlist_id, limit as i64], |row| row.get(0))?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+/// Delete a playlist and its saved rows (the foreign key cascades to
+/// `playlist_tracks`). Database rows only: this never touches the audio files
+/// those rows name.
+pub fn delete_playlist(conn: &Connection, playlist_id: i64) -> Result<(), DbError> {
+    conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+    Ok(())
+}
+
+/// Replace a playlist's tracks with `items` in the given order and stamp it.
+/// The whole list is rewritten inside one transaction so positions stay dense
+/// from zero after a removal, move or sort. A missing playlist id writes
+/// nothing and returns an empty list rather than creating orphan rows.
+pub fn replace_playlist_tracks(
+    conn: &mut Connection,
+    playlist_id: i64,
+    items: &[PlaylistTrack],
+    now: i64,
+) -> Result<Vec<PlaylistTrack>, DbError> {
+    let tx = conn.transaction()?;
+    let stamped = tx
+        .execute("UPDATE playlists SET updated_at = ?1 WHERE id = ?2", params![now, playlist_id])?;
+    if stamped == 0 {
+        return Ok(Vec::new());
+    }
+    tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![playlist_id])?;
+    insert_playlist_tracks(&tx, playlist_id, 0, items)?;
+    tx.commit()?;
+    Ok(items.to_vec())
+}
+
+/// Remove the entry at `position`, renumbering the rows after it, and stamp
+/// the playlist. An out-of-range position (or a missing playlist) is a no-op
+/// that returns the tracks as they already stood.
+pub fn remove_playlist_track(
+    conn: &mut Connection,
+    playlist_id: i64,
+    position: i64,
+    now: i64,
+) -> Result<Vec<PlaylistTrack>, DbError> {
+    let mut tracks = playlist_tracks(conn, playlist_id)?;
+    if position < 0 || position as usize >= tracks.len() {
+        return Ok(tracks);
+    }
+    tracks.remove(position as usize);
+    replace_playlist_tracks(conn, playlist_id, &tracks, now)
+}
+
+/// Move the entry at `from` to `to` and stamp the playlist. Both indices are
+/// positions in the saved order; an out-of-range or equal move is a no-op.
+pub fn move_playlist_track(
+    conn: &mut Connection,
+    playlist_id: i64,
+    from: i64,
+    to: i64,
+    now: i64,
+) -> Result<Vec<PlaylistTrack>, DbError> {
+    let mut tracks = playlist_tracks(conn, playlist_id)?;
+    let len = tracks.len() as i64;
+    if from < 0 || to < 0 || from >= len || to >= len || from == to {
+        return Ok(tracks);
+    }
+    let item = tracks.remove(from as usize);
+    tracks.insert(to as usize, item);
+    replace_playlist_tracks(conn, playlist_id, &tracks, now)
+}
+
+/// How a custom playlist's songs can be sorted.
+///
+/// Like [`TrackSort`] this is an enum rather than a string reaching SQL: the
+/// sort is applied to the copied playlist rows, not to `tracks`, because a
+/// playlist keeps working for files outside every indexed folder. Only the
+/// display fields a playlist row actually carries are offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistSort {
+    Title,
+    Artist,
+    Duration,
+}
+
+impl PlaylistSort {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "title" => Some(Self::Title),
+            "artist" => Some(Self::Artist),
+            "duration" => Some(Self::Duration),
+            _ => None,
+        }
+    }
+}
+
+/// Sort a playlist's songs in place by one of the fields its rows carry.
+/// Stable: equal keys keep their relative order, so sorting twice does not
+/// shuffle duplicates. A playlist with fewer than two songs is returned as is.
+pub fn sort_playlist_tracks(
+    conn: &mut Connection,
+    playlist_id: i64,
+    sort: PlaylistSort,
+    desc: bool,
+    now: i64,
+) -> Result<Vec<PlaylistTrack>, DbError> {
+    let mut tracks = playlist_tracks(conn, playlist_id)?;
+    if tracks.len() < 2 {
+        return Ok(tracks);
+    }
+    tracks.sort_by(|a, b| {
+        let order = match sort {
+            PlaylistSort::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            PlaylistSort::Artist => a.subtitle.to_lowercase().cmp(&b.subtitle.to_lowercase()),
+            PlaylistSort::Duration => a.duration.total_cmp(&b.duration),
+        };
+        if desc {
+            order.reverse()
+        } else {
+            order
+        }
+    });
+    replace_playlist_tracks(conn, playlist_id, &tracks, now)
+}
+
+/// One track in the recently-played history: the queue row as it was when it
+/// played, plus when it last started (seconds since the epoch).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RecentTrack {
+    pub path: String,
+    pub title: String,
+    pub subtitle: String,
+    pub artwork_id: Option<String>,
+    pub duration: f64,
+    pub played_at: i64,
+}
+
+/// Remember that `track` started playing. One row per path: playing a file
+/// again moves it to the top and refreshes its copied fields instead of
+/// adding a duplicate. `artwork_id` is kept when the new row has none, so a
+/// file re-opened outside the library does not lose its cover.
+pub fn record_recent(conn: &Connection, track: &RecentTrack) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO recent_tracks (path, title, subtitle, artwork_id, duration, played_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(path) DO UPDATE SET
+             path = excluded.path,
+             title = excluded.title,
+             subtitle = excluded.subtitle,
+             artwork_id = COALESCE(excluded.artwork_id, recent_tracks.artwork_id),
+             duration = excluded.duration,
+             played_at = excluded.played_at",
+        params![
+            track.path,
+            track.title,
+            track.subtitle,
+            track.artwork_id,
+            track.duration,
+            track.played_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// The recently-played history at or after `since`, newest first, bounded by
+/// `limit`. Older rows stay in the table: the window is what the tab shows,
+/// not a pruning rule.
+pub fn list_recent_tracks(
+    conn: &Connection,
+    since: i64,
+    limit: i64,
+) -> Result<Vec<RecentTrack>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT path, title, subtitle, artwork_id, duration, played_at
+         FROM recent_tracks
+         WHERE played_at >= ?1
+         ORDER BY played_at DESC, path COLLATE NOCASE
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![since, limit], |row| {
+        Ok(RecentTrack {
+            path: row.get(0)?,
+            title: row.get(1)?,
+            subtitle: row.get(2)?,
+            artwork_id: row.get(3)?,
+            duration: row.get(4)?,
+            played_at: row.get(5)?,
+        })
+    })?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+/// Forget every played track. The one way history leaves the table: nothing
+/// else deletes from it on its own, and only history rows are removed — the
+/// audio files are never touched.
+pub fn clear_recent_tracks(conn: &Connection) -> Result<(), DbError> {
+    conn.execute("DELETE FROM recent_tracks", [])?;
+    Ok(())
+}
+
 fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
     Ok(Track {
         id: row.get(0)?,
@@ -623,6 +1132,8 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
         replay_track_peak: row.get(19)?,
         replay_album_gain: row.get(20)?,
         replay_album_peak: row.get(21)?,
+        composer: row.get(22)?,
+        comment: row.get(23)?,
     })
 }
 
@@ -854,6 +1365,579 @@ pub fn random_tracks(conn: &Connection, limit: i64) -> Result<Vec<Track>, DbErro
     Ok(rows.filter_map(Result::ok).collect())
 }
 
+// --- duplicate detection ------------------------------------------------------
+
+/// How close two durations may be and still count as the same recording.
+///
+/// Rips of the same track from different sources disagree by a fraction of a
+/// second to a second or two: a lead-in trimmed differently, a decoder that
+/// rounds the last frame, a tag written from a different reading. Matching on
+/// the rounded second missed all of those — 180.49 s and 180.51 s round to
+/// different integers and never met — so the window is explicit instead.
+const DURATION_TOLERANCE: f64 = 2.0;
+
+/// Below anything a present file can score, so a missing file never keeps.
+const MISSING_PENALTY: i32 = -1_000_000;
+
+/// One member of a detected duplicate set: the library row plus why it is
+/// (or is not) the copy worth keeping.
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateTrack {
+    pub track: Track,
+    /// Higher = stronger candidate to keep; the best member of a group keeps.
+    pub quality_score: i32,
+    /// Human-readable reasons, best first: "lossless (24-bit)", "96 kHz",
+    /// "belongs to an album folder", "file is missing".
+    pub reasons: Vec<String>,
+    /// Do **not** advise deleting this copy.
+    ///
+    /// One copy per `Exact` group — the best — and *every* present copy of a
+    /// `Release` or `Variant` group, because a different master or a
+    /// different performance is not a surplus copy of anything. A missing
+    /// file is never flagged: there is nothing there to keep.
+    ///
+    /// Advice, not a verdict: the webview seeds its ticks from this and the
+    /// user overrules it per copy.
+    pub keep: bool,
+    /// File size in bytes, or 0 when the file could not be read — which is
+    /// what the webview adds up to say how much a deletion would reclaim.
+    pub size_bytes: u64,
+    /// Average bitrate in kbps measured from size and duration; 0 when
+    /// unknown. Measured, not declared: a tag can claim anything.
+    pub bitrate_kbps: i64,
+    /// The indexed file is no longer on disk. Such a row is never the copy to
+    /// keep and never a delete candidate — there is nothing to delete, and a
+    /// rescan is what clears it.
+    pub missing: bool,
+}
+
+/// What a group actually is, which is what decides whether deleting from it
+/// is advisable at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateConfidence {
+    /// Same release: title, artist, album and duration all agree. The only
+    /// kind where surplus copies really are surplus.
+    Exact,
+    /// Same performance, different release: same title, artist and duration,
+    /// but a different album tag — a remaster, a reissue, a single against an
+    /// album cut. Deleting one loses a different master, so none is advised
+    /// for deletion.
+    Release,
+    /// Different performances of one song: an acoustic, live, instrumental,
+    /// demo or remix version beside the studio cut. Not duplicates at all —
+    /// every copy is flagged to keep, and the group is reported so the user
+    /// can see why two near-identical rows exist.
+    Variant,
+}
+
+/// One detected set of duplicates, with the best member flagged `keep = true`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateGroup {
+    /// Stable identity, distinct from the label: the lowest path in the group.
+    ///
+    /// Two different groups can carry the same label — the same song at two
+    /// lengths is two recordings — so the label cannot be the key a view
+    /// dismisses or indexes by.
+    pub id: String,
+    /// Human label: `"Title — Artist"`, or the title alone when untagged.
+    pub key: String,
+    pub confidence: DuplicateConfidence,
+    pub tracks: Vec<DuplicateTrack>,
+}
+
+/// What one pass over the filesystem learned about a track's file, so nothing
+/// below stats the same path twice.
+#[derive(Debug, Clone, Copy, Default)]
+struct FileFacts {
+    size: u64,
+    kbps: f64,
+    missing: bool,
+}
+
+/// Find groups of tracks that are very likely the same recording, and score
+/// each member so the best one — highest audio quality, then the copy that
+/// belongs to an album folder — is flagged as the one to keep.
+///
+/// Matching is on normalized title and artist plus a duration **window**
+/// ([`DURATION_TOLERANCE`]), not an exact second: clusters are split into runs
+/// of durations within the window of their neighbour, so two rips of one track
+/// meet and a cover at a different length does not. Normalization strips a
+/// leading track number and the version words a retailer appends
+/// ("Remastered", "2011 Mix"), matched as **whole words** — a substring test
+/// folded "Stayin Alive" into "Stayin", because "alive" contains "live".
+///
+/// Scoring prefers lossless, then resolution, then measured bitrate, then a
+/// copy whose folder holds the rest of its album, because deleting that one
+/// splits a record the library keeps together. A file that is no longer on
+/// disk is demoted below everything: it cannot be the copy worth keeping.
+///
+/// Read-only: nothing is deleted or moved. The webview decides what to do with
+/// the suggestion; the engine only says which copy is highest quality and
+/// which keeps an album intact.
+///
+/// One pass over every indexed row plus one `stat` per candidate row — a
+/// one-off action rather than part of a browse path, and a false negative
+/// here is worse than the cost of the pass.
+pub fn duplicate_tracks(conn: &Connection) -> Result<Vec<DuplicateGroup>, DbError> {
+    let mut all: Vec<Track> = Vec::new();
+    let mut offset = 0i64;
+    loop {
+        let page = tracks(conn, TrackSort::Title, false, &TrackFilter::default(), 10_000, offset)?;
+        if page.is_empty() {
+            break;
+        }
+        let len = page.len();
+        let finished = len < 10_000;
+        all.extend(page);
+        if finished {
+            break;
+        }
+        offset += len as i64;
+        if all.len() >= 200_000 {
+            break;
+        }
+    }
+
+    // Cluster on title and artist only; duration splits the cluster below, so
+    // a one-second difference cannot put two copies in different buckets.
+    let mut clusters: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    // Which performance a title names, per row: "(Acoustic)" and "- Live" are
+    // stripped so the two rows meet, and remembered so the group they meet in
+    // can say they are different recordings rather than spare copies.
+    let mut performances: HashMap<usize, Vec<String>> = HashMap::new();
+    for (ix, track) in all.iter().enumerate() {
+        if track.title.trim().is_empty() || track.artist.trim().is_empty() {
+            continue; // nothing to match on
+        }
+        let key = title_key(&track.title);
+        let artist = norm_artist(&track.artist);
+        if key.title.is_empty() || artist.is_empty() {
+            continue;
+        }
+        if !key.performance.is_empty() {
+            performances.insert(ix, key.performance);
+        }
+        clusters.entry((key.title, artist)).or_default().push(ix);
+    }
+
+    // How many indexed tracks share each (album, folder) pair. Built once:
+    // asking per member meant a scan of every row per member, which is
+    // quadratic in the library and was the slow part of this pass.
+    let mut album_folders: HashMap<(String, String), usize> = HashMap::new();
+    for track in &all {
+        if track.album.trim().is_empty() {
+            continue;
+        }
+        *album_folders
+            .entry((norm_album(&track.album), parent_folder(&track.path)))
+            .or_insert(0) += 1;
+    }
+
+    // One `stat` per candidate row, not per comparison. Only tracks that
+    // reached a cluster of two or more can matter, so nothing else is touched.
+    let mut facts: HashMap<usize, FileFacts> = HashMap::new();
+    for members in clusters.values().filter(|m| m.len() >= 2) {
+        for &ix in members {
+            facts.entry(ix).or_insert_with(|| file_facts(&all[ix]));
+        }
+    }
+
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+    for members in clusters.into_values().filter(|m| m.len() >= 2) {
+        for run in duration_runs(&all, members) {
+            if run.len() < 2 {
+                continue;
+            }
+
+            // A performance marker that is not on every member of the run
+            // means these are different recordings: the studio cut and its
+            // acoustic, live, instrumental, demo or remix version. That
+            // outranks the album comparison — two performances are not
+            // duplicates however their albums are tagged.
+            let mut takes: Vec<&[String]> = run
+                .iter()
+                .map(|ix| performances.get(ix).map(Vec::as_slice).unwrap_or(&[]))
+                .collect();
+            takes.sort();
+            takes.dedup();
+
+            // One album across the run = the same release; more than one =
+            // remasters, reissues, a single against an album cut.
+            let mut albums: Vec<String> =
+                run.iter().map(|&ix| norm_album(&all[ix].album)).collect();
+            albums.sort();
+            albums.dedup();
+
+            let confidence = if takes.len() > 1 {
+                DuplicateConfidence::Variant
+            } else if albums.len() == 1 {
+                DuplicateConfidence::Exact
+            } else {
+                DuplicateConfidence::Release
+            };
+
+            let mut tracks: Vec<DuplicateTrack> = run
+                .iter()
+                .map(|&ix| {
+                    let fact = facts.get(&ix).copied().unwrap_or_default();
+                    let (score, reasons) = duplicate_score(&all[ix], fact, &album_folders);
+                    DuplicateTrack {
+                        track: all[ix].clone(),
+                        quality_score: score,
+                        reasons,
+                        keep: false,
+                        size_bytes: fact.size,
+                        bitrate_kbps: fact.kbps.round() as i64,
+                        missing: fact.missing,
+                    }
+                })
+                .collect();
+
+            // Best first, and the order is total: score, then a present file
+            // over a missing one, then title, then path. Without the last two
+            // a rescan could reorder a group that had not changed.
+            tracks.sort_by(|a, b| {
+                b.quality_score
+                    .cmp(&a.quality_score)
+                    .then_with(|| a.missing.cmp(&b.missing))
+                    .then_with(|| a.track.title.cmp(&b.track.title))
+                    .then_with(|| a.track.path.cmp(&b.track.path))
+            });
+
+            // Only an exact group has surplus copies, so only there is one
+            // copy singled out to keep and the rest left as candidates. In a
+            // release or variant group every copy that is actually on disk is
+            // flagged — the engine advises deleting none of them. A group of
+            // nothing but missing files flags none either way.
+            match confidence {
+                DuplicateConfidence::Exact => {
+                    if let Some(best) = tracks.iter().position(|t| !t.missing) {
+                        tracks[best].keep = true;
+                    }
+                }
+                DuplicateConfidence::Release | DuplicateConfidence::Variant => {
+                    for track in tracks.iter_mut().filter(|t| !t.missing) {
+                        track.keep = true;
+                    }
+                }
+            }
+
+            let id =
+                tracks.iter().map(|t| t.track.path.as_str()).min().unwrap_or_default().to_string();
+            let label = tracks.iter().find(|t| t.keep).unwrap_or(&tracks[0]);
+            let key = group_key(&label.track);
+            groups.push(DuplicateGroup { id, key, confidence, tracks });
+        }
+    }
+
+    groups.sort_by(|a, b| {
+        b.tracks
+            .len()
+            .cmp(&a.tracks.len())
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(groups)
+}
+
+/// Split one title/artist cluster into runs of durations that are within
+/// [`DURATION_TOLERANCE`] of their neighbour.
+///
+/// Sorted, then cut wherever the gap to the next duration exceeds the window.
+/// Chaining through neighbours is deliberate: an edit that genuinely differs
+/// from the album cut by half a minute ends up in its own run, while a spread
+/// of rips a second apart stays one group.
+fn duration_runs(all: &[Track], mut members: Vec<usize>) -> Vec<Vec<usize>> {
+    members.sort_by(|&a, &b| {
+        all[a].duration.total_cmp(&all[b].duration).then_with(|| all[a].path.cmp(&all[b].path))
+    });
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut run: Vec<usize> = Vec::new();
+    let mut previous: Option<f64> = None;
+    for ix in members {
+        let duration = all[ix].duration;
+        match previous {
+            Some(last) if (duration - last).abs() <= DURATION_TOLERANCE => run.push(ix),
+            Some(_) => {
+                runs.push(std::mem::take(&mut run));
+                run.push(ix);
+            }
+            None => run.push(ix),
+        }
+        previous = Some(duration);
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    runs
+}
+
+/// Lowercase, drop punctuation, collapse whitespace.
+fn normalize_text(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Words that name a different **pressing** of the same performance: the same
+/// musicians playing the same take, reissued. Dropped before matching, so
+/// "Temptation (Remastered)" meets "Temptation" and is treated as a spare
+/// copy of it.
+///
+/// Matched as whole words, never as substrings: "alive", "deliver" and
+/// "clives" all contain "live", and a substring test turned "Stayin Alive"
+/// into "stayin" — a title that then matched nothing it should have.
+const EDITION_WORDS: &[&str] = &[
+    "remaster",
+    "remastered",
+    "remastering",
+    "edit",
+    "version",
+    "mix",
+    "radio",
+    "single",
+    "album",
+    "bonus",
+    "deluxe",
+    "expanded",
+    "anniversary",
+    "mono",
+    "stereo",
+    "hq",
+    "hd",
+];
+
+/// Words that name a different **performance**: another take, another
+/// arrangement, another room. Dropped before matching for the same reason —
+/// otherwise the acoustic version never meets the studio cut and the user
+/// never learns the pair exists — but *remembered*, because a group whose
+/// members do not share these is not a set of duplicates at all. See
+/// [`DuplicateConfidence::Variant`].
+///
+/// Deliberately short. A word earns a place here only when a title ending in
+/// it is almost always a different recording: "cover", "take" and "session"
+/// were left out because "Cover Me", "Take Five" and "Session Man" are songs.
+const PERFORMANCE_WORDS: &[&str] = &[
+    "live",
+    "acoustic",
+    "unplugged",
+    "instrumental",
+    "demo",
+    "remix",
+    "karaoke",
+    "orchestral",
+    "reprise",
+    "rework",
+    "dub",
+    "alternate",
+];
+
+/// True for a word that only names a version: either list, or a bare year
+/// such as the "2011" of "2011 Remaster".
+fn is_version_word(word: &str) -> bool {
+    if EDITION_WORDS.contains(&word) || PERFORMANCE_WORDS.contains(&word) {
+        return true;
+    }
+    word.len() == 4 && word.chars().all(|c| c.is_ascii_digit())
+}
+
+/// A title reduced to what two copies of one song share, plus the performance
+/// markers that were taken off it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TitleKey {
+    /// What the clustering matches on.
+    title: String,
+    /// Performance markers found on it, normalized, sorted and deduplicated,
+    /// so two titles can be compared for "is this the same take".
+    performance: Vec<String>,
+}
+
+/// Strip the leading track number and the leading and trailing version words,
+/// keeping the performance markers among them.
+///
+/// Never empties the title: one made only of version words ("Live", "Mono") is
+/// a real title for this purpose, and reducing it to nothing would cluster
+/// every such track together.
+fn title_key(value: &str) -> TitleKey {
+    let trimmed = strip_track_prefix(value);
+    let normalized = normalize_text(&trimmed);
+    let mut words: Vec<&str> = normalized.split_whitespace().collect();
+    let mut performance: Vec<String> = Vec::new();
+
+    let mut changed = true;
+    while changed && words.len() > 1 {
+        changed = false;
+        if let Some(first) = words.first().copied().filter(|w| is_version_word(w)) {
+            if PERFORMANCE_WORDS.contains(&first) {
+                performance.push(first.to_string());
+            }
+            words.remove(0);
+            changed = true;
+        }
+        if words.len() > 1 {
+            if let Some(last) = words.last().copied().filter(|w| is_version_word(w)) {
+                if PERFORMANCE_WORDS.contains(&last) {
+                    performance.push(last.to_string());
+                }
+                words.pop();
+                changed = true;
+            }
+        }
+    }
+
+    performance.sort();
+    performance.dedup();
+    TitleKey { title: words.join(" "), performance }
+}
+
+/// A leading track-number prefix ("03 ", "03 - ", "03.") is not part of the
+/// title, but a title that genuinely starts with digits is left alone.
+fn strip_track_prefix(title: &str) -> String {
+    let digits: String = title.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 3 {
+        return title.trim().to_string();
+    }
+    let rest =
+        title[digits.len()..].trim().trim_start_matches(['-', '–', '—', '.', '_', ':']).trim();
+    if rest.is_empty() {
+        return title.trim().to_string();
+    }
+    rest.to_string()
+}
+
+fn norm_artist(value: &str) -> String {
+    normalize_text(value)
+}
+
+fn norm_album(value: &str) -> String {
+    normalize_text(value)
+}
+
+/// How worth keeping one member of a cluster is, as a score and the reasons
+/// behind it, best reason first.
+///
+/// The weights are **tiers, not opinions**: each is larger than everything
+/// below it can add up to, so the comparison is lexicographic even though it
+/// is carried in one integer the UI can also show and sort by.
+///
+/// 1. **On disk.** A file that is gone cannot be the copy to keep, whatever
+///    the index claims about it.
+/// 2. **Belongs to an album folder** — its folder holds other tracks of the
+///    same album. This outranks every quality signal on purpose: deleting it
+///    punches a hole in a record the library keeps together, and a 320 kbps
+///    MP3 that completes an album is worth more than a stray 24/96 copy of
+///    one track. Re-ripping a hole is the expensive mistake; keeping a
+///    slightly worse file is the cheap one.
+/// 3. **Lossless** over lossy.
+/// 4. **Resolution**, then measured **bitrate**.
+/// 5. An album tag at all, then a track number — tie-breakers between copies
+///    that are otherwise equal.
+fn duplicate_score(
+    t: &Track,
+    facts: FileFacts,
+    album_folders: &HashMap<(String, String), usize>,
+) -> (i32, Vec<String>) {
+    // Stated first and scored so low that no amount of claimed quality can
+    // lift a file that is not there over one that is.
+    if facts.missing {
+        return (MISSING_PENALTY, vec!["file is missing".into()]);
+    }
+
+    let mut score = 0i32;
+    // Built in weight order so `reasons[0]` is the reason that decided it —
+    // the panel has room for one line per copy and shows the first.
+    let mut reasons: Vec<String> = Vec::new();
+
+    let mut quality: Vec<String> = Vec::new();
+    if t.bit_depth > 0 {
+        score += LOSSLESS_WEIGHT;
+        quality.push(format!("lossless ({}-bit)", t.bit_depth));
+    } else {
+        quality.push("lossy".into());
+    }
+    if t.sample_rate > 48_000 {
+        // Capped at 192 kHz: past that the number is a curiosity, and an
+        // uncapped rate would climb into the album-folder tier.
+        score += ((t.sample_rate / 1000) as i32).min(192);
+        quality.push(format!("{} kHz", t.sample_rate / 1000));
+    }
+    if facts.kbps > 0.0 {
+        // Capped: an uncompressed WAV is not twice the keeper a FLAC of the
+        // same master is, and uncapped its bitrate alone outvoted resolution.
+        score += ((facts.kbps / 10.0) as i32).min(120);
+        if facts.kbps >= 1_000.0 {
+            quality.push(format!("{} kbps", facts.kbps.round() as i64));
+        }
+    }
+
+    if !t.album.trim().is_empty() {
+        score += 15;
+        let key = (norm_album(&t.album), parent_folder(&t.path));
+        // The track counts itself, so a folder holding the rest of this album
+        // has more than one.
+        if album_folders.get(&key).copied().unwrap_or(0) > 1 {
+            score += ALBUM_FOLDER_WEIGHT;
+            reasons.push("belongs to an album folder".into());
+        } else {
+            reasons.push("tagged to an album".into());
+        }
+    }
+
+    reasons.extend(quality);
+    if t.track_no.is_some() {
+        score += 5;
+        reasons.push("track number".into());
+    }
+    (score, reasons)
+}
+
+/// Keeping an album whole beats every quality signal there is — see
+/// [`duplicate_score`]. Larger than `LOSSLESS_WEIGHT` + the 192 kHz cap + the
+/// 120 bitrate cap + the two tie-breakers (732), so no stack of them reaches
+/// it.
+const ALBUM_FOLDER_WEIGHT: i32 = 1_000;
+
+/// Lossless beats lossy by more than resolution and bitrate together can
+/// close (192 + 120 + 20).
+const LOSSLESS_WEIGHT: i32 = 400;
+
+fn parent_folder(path: &str) -> String {
+    Path::new(path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// Size, measured bitrate and whether the file is still there — one `stat`.
+///
+/// A file the index still lists but disk no longer holds is `missing`, which
+/// is a different thing from a zero-length one: the first is cleared by a
+/// rescan, the second is a broken file that is genuinely the worse copy.
+fn file_facts(track: &Track) -> FileFacts {
+    let Ok(metadata) = std::fs::metadata(&track.path) else {
+        return FileFacts { size: 0, kbps: 0.0, missing: true };
+    };
+    let size = metadata.len();
+    let kbps = if track.duration > 0.0 && size > 0 {
+        (size as f64 * 8.0 / 1000.0) / track.duration
+    } else {
+        0.0
+    };
+    FileFacts { size, kbps, missing: false }
+}
+
+fn group_key(track: &Track) -> String {
+    let artist = if track.artist.is_empty() { "Unknown artist" } else { &track.artist };
+    if track.title.is_empty() {
+        format!("Untitled — {artist}")
+    } else {
+        format!("{} — {}", track.title, artist)
+    }
+}
+
 /// The album-artist expression: the album artist when tagged, else the track
 /// artist.
 ///
@@ -995,6 +2079,99 @@ pub fn track_by_path(conn: &Connection, path: &str) -> Result<Option<Track>, DbE
     let sql =
         format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE tracks.path = ?1 COLLATE NOCASE LIMIT 1");
     Ok(conn.query_row(&sql, params![path], track_from_row).optional()?)
+}
+
+/// The library's rows for a set of paths, in whatever order SQLite returns
+/// them.
+///
+/// What the player's queue pane needs. A queue row carries the title, the
+/// artist and the duration that were copied into it when the list was played,
+/// but never the album or the year — a saved playlist and an imported m3u had
+/// no such columns to copy from, so those two facts only exist here. One query
+/// for the whole pane rather than one per row: a 2000-track queue would
+/// otherwise be 2000 round trips across the bridge.
+///
+/// Paths are matched `COLLATE NOCASE` for the reason [`track_by_path`] is, and
+/// a path the scanner has never seen simply has no row — not an error, and not
+/// a gap the caller can see, since it matches rows back to its own list by
+/// `path`. Chunked so a long queue cannot exceed SQLite's bound-parameter
+/// limit.
+pub fn tracks_by_paths(conn: &Connection, paths: &[String]) -> Result<Vec<Track>, DbError> {
+    /// Well inside `SQLITE_MAX_VARIABLE_NUMBER`, which is 999 on anything
+    /// older than SQLite 3.32.
+    const CHUNK: usize = 400;
+
+    let mut out = Vec::with_capacity(paths.len());
+    for chunk in paths.chunks(CHUNK) {
+        // Placeholders, never values: the paths are bound, like everywhere
+        // else in this module.
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks \
+             WHERE tracks.path COLLATE NOCASE IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk), track_from_row)?;
+        out.extend(rows.filter_map(Result::ok));
+    }
+    Ok(out)
+}
+
+/// Overwrite one track’s editable tags in place and return its row, or `None`
+/// when the file was never scanned (the editor still writes the file itself;
+/// there is simply no row to update).
+///
+/// Only the columns the main player’s tag editor owns are touched — totals,
+/// durations and ReplayGain stay as the scanner read them. The FTS update
+/// trigger keeps search in step, as it does for a rescan. `artwork_id` is the
+/// caller’s resolved cover key: the existing one for “keep”, the newly cached
+/// key for “replace”, the folder-art fallback (or `None`) for “remove” —
+/// mirroring what a rescan would compute, so editor and scanner agree.
+pub fn update_tags(
+    conn: &Connection,
+    path: &str,
+    edits: &super::tags::EditedTags,
+    artwork_id: Option<&str>,
+) -> Result<Option<Track>, DbError> {
+    let changed = conn.execute(
+        "UPDATE tracks SET title = ?2, artist = ?3, album = ?4, album_artist = ?5, \
+         genre = ?6, composer = ?7, comment = ?8, year = ?9, track_no = ?10, \
+         disc_no = ?11, artwork_id = ?12 \
+         WHERE path = ?1 COLLATE NOCASE",
+        params![
+            path,
+            edits.title,
+            edits.artist,
+            edits.album,
+            edits.album_artist,
+            edits.genre,
+            edits.composer,
+            edits.comment,
+            edits.year,
+            edits.track_no,
+            edits.disc_no,
+            artwork_id,
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    track_by_path(conn, path)
+}
+
+/// Point one track’s cover key at `artwork_id` and nothing else — what an
+/// album-wide auto art apply needs for the album’s other tracks, whose tags
+/// the editor never opened and must not rewrite from a snapshot. Returns
+/// whether a row matched (an unscanned file has none to update).
+pub fn set_artwork_id(
+    conn: &Connection,
+    path: &str,
+    artwork_id: Option<&str>,
+) -> Result<bool, DbError> {
+    Ok(conn.execute(
+        "UPDATE tracks SET artwork_id = ?2 WHERE path = ?1 COLLATE NOCASE",
+        params![path, artwork_id],
+    )? > 0)
 }
 
 /// Tracks the library holds for one directory, in disc and track order.
@@ -1339,6 +2516,249 @@ mod tests {
         assert!(!search(&conn, "Dummy", 10).expect("search").is_empty(), "FTS survives");
     }
 
+    fn playlist_track(path: &str) -> PlaylistTrack {
+        PlaylistTrack {
+            path: path.to_string(),
+            title: path.to_string(),
+            subtitle: String::new(),
+            artwork_id: None,
+            duration: 0.0,
+        }
+    }
+
+    #[test]
+    fn playlists_keep_their_order_and_append_at_the_end() {
+        let mut conn = open_in_memory().expect("opening");
+        let id = create_playlist(
+            &mut conn,
+            "Favourites",
+            &[playlist_track("a.flac"), playlist_track("b.flac"), playlist_track("a.flac")],
+            100,
+        )
+        .expect("creating");
+        let listed = list_playlists(&conn).expect("listing");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Favourites");
+        assert_eq!(listed[0].track_count, 3, "the same file twice is two entries");
+        assert_eq!(listed[0].created_at, 100);
+
+        add_to_playlist(&mut conn, id, &[playlist_track("c.flac")], 200).expect("appending");
+        let tracks = playlist_tracks(&conn, id).expect("tracks");
+        assert_eq!(
+            tracks.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            ["a.flac", "b.flac", "a.flac", "c.flac"]
+        );
+        assert_eq!(list_playlists(&conn).expect("listing")[0].updated_at, 200);
+        assert_eq!(playlist_name(&conn, id).expect("name").as_deref(), Some("Favourites"));
+        assert_eq!(playlist_name(&conn, 999).expect("name"), None);
+
+        delete_playlist(&conn, id).expect("deleting");
+        assert!(list_playlists(&conn).expect("listing").is_empty());
+        assert!(
+            playlist_tracks(&conn, id).expect("tracks").is_empty(),
+            "deleting a playlist takes its tracks with it"
+        );
+    }
+
+    #[test]
+    fn playlist_artworks_are_distinct_bounded_and_skip_missing_covers() {
+        let mut conn = open_in_memory().expect("opening");
+        let entry = |path: &str, art: Option<&str>| PlaylistTrack {
+            path: path.to_string(),
+            title: path.to_string(),
+            subtitle: String::new(),
+            artwork_id: art.map(str::to_string),
+            duration: 0.0,
+        };
+        let id = create_playlist(
+            &mut conn,
+            "Covers",
+            &[
+                entry("a.flac", Some("1111111111111111")),
+                entry("b.flac", None),
+                entry("c.flac", Some("1111111111111111")),
+                entry("d.flac", Some("2222222222222222")),
+                entry("e.flac", Some("3333333333333333")),
+            ],
+            10,
+        )
+        .expect("creating");
+
+        let mut all = playlist_artworks(&conn, id, 9).expect("artworks");
+        all.sort();
+        assert_eq!(
+            all,
+            ["1111111111111111", "2222222222222222", "3333333333333333"],
+            "duplicates and missing covers are skipped"
+        );
+
+        for _ in 0..8 {
+            let one = playlist_artworks(&conn, id, 1).expect("bounded artworks");
+            assert_eq!(one.len(), 1, "limit caps the answer");
+            assert!(["1111111111111111", "2222222222222222", "3333333333333333"]
+                .contains(&one[0].as_str()));
+        }
+        assert!(playlist_artworks(&conn, id, 0).expect("zero limit").is_empty());
+        assert!(playlist_artworks(&conn, 999, 9).expect("missing id").is_empty());
+    }
+
+    /// Deleting a playlist drops rows from SQLite and nothing else. The audio
+    /// files a playlist names must still exist, byte for byte, afterwards.
+    #[test]
+    fn deleting_a_playlist_leaves_its_audio_files_on_disk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = dir.path().join("one.flac");
+        let second = dir.path().join("two.flac");
+        std::fs::write(&first, b"first audio").expect("writing first");
+        std::fs::write(&second, b"second audio").expect("writing second");
+        let mut conn = open_in_memory().expect("opening");
+        let id = create_playlist(
+            &mut conn,
+            "Favourites",
+            &[playlist_track(&first.to_string_lossy()), playlist_track(&second.to_string_lossy())],
+            100,
+        )
+        .expect("creating");
+
+        delete_playlist(&conn, id).expect("deleting");
+
+        assert!(list_playlists(&conn).expect("listing").is_empty());
+        assert!(first.exists(), "deleting a playlist must not delete its audio files");
+        assert_eq!(std::fs::read(&first).expect("reading first"), b"first audio");
+        assert!(second.exists(), "deleting a playlist must not delete its audio files");
+        assert_eq!(std::fs::read(&second).expect("reading second"), b"second audio");
+    }
+
+    #[test]
+    fn a_playlist_can_be_trimmed_reordered_and_sorted() {
+        let mut conn = open_in_memory().expect("opening");
+        let entry = |path: &str, title: &str, artist: &str, duration: f64| PlaylistTrack {
+            path: path.to_string(),
+            title: title.to_string(),
+            subtitle: artist.to_string(),
+            artwork_id: None,
+            duration,
+        };
+        let id = create_playlist(
+            &mut conn,
+            "Mix",
+            &[
+                entry("b.flac", "Beta", "Zed", 300.0),
+                entry("a.flac", "Alpha", "Yak", 100.0),
+                entry("c.flac", "Gamma", "Xen", 200.0),
+            ],
+            10,
+        )
+        .expect("creating");
+
+        let moved = move_playlist_track(&mut conn, id, 2, 0, 20).expect("moving");
+        assert_eq!(
+            moved.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            ["c.flac", "b.flac", "a.flac"]
+        );
+        assert_eq!(list_playlists(&conn).expect("listing")[0].updated_at, 20);
+
+        let trimmed = remove_playlist_track(&mut conn, id, 1, 30).expect("removing");
+        assert_eq!(
+            trimmed.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            ["c.flac", "a.flac"]
+        );
+        add_to_playlist(&mut conn, id, &[entry("d.flac", "Delta", "Wren", 50.0)], 40)
+            .expect("appending");
+
+        let by_title = sort_playlist_tracks(&mut conn, id, PlaylistSort::Title, false, 50)
+            .expect("sorting by title");
+        assert_eq!(
+            by_title.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            ["a.flac", "d.flac", "c.flac"]
+        );
+
+        let by_title_desc = sort_playlist_tracks(&mut conn, id, PlaylistSort::Title, true, 60)
+            .expect("sorting backwards");
+        assert_eq!(
+            by_title_desc.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            ["c.flac", "d.flac", "a.flac"]
+        );
+
+        let by_artist = sort_playlist_tracks(&mut conn, id, PlaylistSort::Artist, false, 70)
+            .expect("sorting by artist");
+        assert_eq!(
+            by_artist.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            ["d.flac", "c.flac", "a.flac"]
+        );
+
+        let by_duration = sort_playlist_tracks(&mut conn, id, PlaylistSort::Duration, false, 80)
+            .expect("sorting by duration");
+        assert_eq!(
+            by_duration.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            ["d.flac", "a.flac", "c.flac"]
+        );
+        assert_eq!(list_playlists(&conn).expect("listing")[0].updated_at, 80);
+
+        // Invalid edits leave the playlist exactly as it stood, including its
+        // timestamp; a stale id touches nothing.
+        let unchanged = remove_playlist_track(&mut conn, id, 99, 90).expect("out of range");
+        assert_eq!(unchanged.len(), 3);
+        assert_eq!(list_playlists(&conn).expect("listing")[0].updated_at, 80);
+        let unchanged = move_playlist_track(&mut conn, id, 0, 99, 90).expect("out of range");
+        assert_eq!(unchanged.len(), 3);
+        assert_eq!(list_playlists(&conn).expect("listing")[0].updated_at, 80);
+        assert!(
+            remove_playlist_track(&mut conn, 999, 0, 90).expect("missing id").is_empty(),
+            "a missing playlist writes nothing"
+        );
+    }
+
+    fn recent(path: &str, title: &str, played_at: i64) -> RecentTrack {
+        RecentTrack {
+            path: path.to_string(),
+            title: title.to_string(),
+            subtitle: "Artist".into(),
+            artwork_id: None,
+            duration: 180.0,
+            played_at,
+        }
+    }
+
+    #[test]
+    fn recent_history_keeps_one_row_per_file_and_only_clear_removes() {
+        let conn = open_in_memory().expect("opening");
+        let mut first = recent(r"C:\M\a.flac", "A", 100);
+        first.artwork_id = Some("art-a".into());
+        record_recent(&conn, &first).expect("recording a");
+        record_recent(&conn, &recent(r"C:\M\b.flac", "B", 200)).expect("recording b");
+
+        let all = list_recent_tracks(&conn, 0, 50).expect("listing");
+        assert_eq!(
+            all.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            [r"C:\M\b.flac", r"C:\M\a.flac"],
+            "newest first"
+        );
+
+        // The window filters what the tab shows without deleting older rows.
+        let last_150 = list_recent_tracks(&conn, 150, 50).expect("window");
+        assert_eq!(last_150.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(), [r"C:\M\b.flac"]);
+
+        // Playing `a` again bumps it to the top and refreshes its fields. The
+        // path is NOCASE, and a record without art keeps the art already known.
+        let mut again = recent(r"c:\m\A.FLAC", "A (remaster)", 300);
+        again.duration = 190.0;
+        record_recent(&conn, &again).expect("recording a again");
+        let all = list_recent_tracks(&conn, 0, 50).expect("listing");
+        assert_eq!(all.len(), 2, "one row per file, not per play");
+        assert_eq!(all[0].path, r"c:\m\A.FLAC");
+        assert_eq!(all[0].title, "A (remaster)");
+        assert_eq!(all[0].played_at, 300);
+        assert_eq!(all[0].artwork_id.as_deref(), Some("art-a"));
+        assert_eq!(all[0].duration, 190.0);
+
+        // The older row is still there for a wider window: nothing pruned it.
+        assert_eq!(list_recent_tracks(&conn, 0, 50).expect("still there").len(), 2);
+
+        clear_recent_tracks(&conn).expect("clearing");
+        assert!(list_recent_tracks(&conn, i64::MIN, 50).expect("cleared").is_empty());
+    }
+
     #[test]
     fn migrations_apply_forward_from_an_empty_database() {
         let conn = open_in_memory().expect("opening");
@@ -1599,6 +3019,82 @@ mod tests {
 
         let whispered = track_by_path(&conn, r"c:\m\d\1.flac").expect("lookup");
         assert_eq!(whispered.map(|t| t.title).as_deref(), Some("Early"));
+    }
+
+    /// What the player's queue pane asks for: every row it can fill, in one
+    /// query, with the unscanned paths simply absent rather than an error —
+    /// and the same case-insensitive match a single lookup makes, since a
+    /// queue played from Folders carries the casing the user typed.
+    #[test]
+    fn tracks_by_paths_answers_for_the_scanned_paths_and_skips_the_rest() {
+        let conn = discography();
+        let asked = vec![
+            r"C:\M\D\1.FLAC".to_string(),
+            r"C:\M\c\2.flac".to_string(),
+            r"C:\M\nowhere.flac".to_string(),
+        ];
+
+        let rows = tracks_by_paths(&conn, &asked).expect("lookup");
+        let mut titles: Vec<&str> = rows.iter().map(|t| t.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["Early", "Last"], "the unscanned path has no row, and that is fine");
+
+        // The two columns the queue itself cannot carry.
+        let early = rows.iter().find(|t| t.title == "Early").expect("the shouted path matched");
+        assert_eq!(early.album, "First");
+        assert_eq!(early.year, Some(1981));
+
+        assert!(
+            tracks_by_paths(&conn, &[]).expect("lookup").is_empty(),
+            "nothing asked, nothing said"
+        );
+    }
+
+    /// The tag editor's save: only its columns move, the row it returns is the
+    /// edited one, search follows through the FTS trigger, and totals the
+    /// editor does not own stay put.
+    #[test]
+    fn update_tags_overwrites_the_editable_columns_and_nothing_else() {
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut rec = record(r"C:\M\a\1.flac", "Old Title", "Old Artist", "Old Album");
+        rec.track_total = Some(12);
+        rec.disc_total = Some(2);
+        upsert_batch(&mut conn, &[rec]).expect("seeding");
+
+        let edits = super::super::tags::EditedTags {
+            title: "New Title".into(),
+            artist: "New Artist".into(),
+            album: "Power".into(),
+            album_artist: "New Order".into(),
+            genre: "Synth-pop".into(),
+            composer: "Stephen Morris".into(),
+            comment: "ripped 2024".into(),
+            year: Some(1989),
+            track_no: Some(3),
+            track_total: Some(12),
+            disc_no: Some(1),
+            disc_total: Some(2),
+            art: super::super::tags::ArtEdit::Keep,
+        };
+        let updated = update_tags(&conn, r"c:\m\A\1.FLAC", &edits, Some("0123456789abcdef"))
+            .expect("update")
+            .expect("the row exists");
+        assert_eq!(updated.title, "New Title");
+        assert_eq!(updated.composer, "Stephen Morris");
+        assert_eq!(updated.comment, "ripped 2024");
+        assert_eq!(updated.year, Some(1989));
+        assert_eq!(updated.track_no, Some(3));
+        assert_eq!(updated.track_total, Some(12), "a total the editor does not own survives");
+        assert_eq!(updated.disc_no, Some(1));
+        assert_eq!(updated.artwork_id.as_deref(), Some("0123456789abcdef"));
+
+        let hits = search(&conn, "Stephen", 10).expect("search");
+        assert_eq!(hits.len(), 0, "composer is not an FTS column");
+        let hits = search(&conn, "New Title", 10).expect("search");
+        assert_eq!(hits.len(), 1, "the FTS trigger followed the update");
+
+        let missing = update_tags(&conn, r"C:\M\nowhere.flac", &edits, None).expect("update");
+        assert!(missing.is_none(), "an unscanned path has no row to update");
     }
 
     #[test]
@@ -1881,6 +3377,11 @@ mod tests {
              ALTER TABLE tracks DROP COLUMN replay_track_peak;
              ALTER TABLE tracks DROP COLUMN replay_album_gain;
              ALTER TABLE tracks DROP COLUMN replay_album_peak;
+             ALTER TABLE tracks DROP COLUMN composer;
+             ALTER TABLE tracks DROP COLUMN comment;
+             DROP TABLE playlist_tracks;
+             DROP TABLE playlists;
+             DROP TABLE recent_tracks;
              PRAGMA user_version = 2;",
         )
         .expect("rewinding to v2");
@@ -1944,5 +3445,533 @@ mod tests {
         // a small library still shuffles.
         let everything = random_tracks(&conn, 500).expect("an oversized request");
         assert_eq!(everything.len(), 50);
+    }
+
+    /// A real file of `bytes` bytes under `dir`, and the record pointing at it.
+    ///
+    /// Duplicate detection reads the filesystem — a copy that is no longer on
+    /// disk cannot be the one to keep, and bitrate is measured from size
+    /// rather than taken from a tag — so its fixtures are files, not strings.
+    fn file_record(
+        dir: &std::path::Path,
+        relative: &str,
+        bytes: usize,
+        title: &str,
+        artist: &str,
+        album: &str,
+    ) -> TrackRecord {
+        let path = dir.join(relative);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("fixture dir");
+        std::fs::write(&path, vec![0u8; bytes]).expect("fixture file");
+        let full = path.to_string_lossy().to_string();
+        TrackRecord {
+            path: full,
+            folder: path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration: 100.0,
+            sample_rate: 44_100,
+            bit_depth: 16,
+            channels: 2,
+            codec: "flac".into(),
+            size_bytes: bytes as i64,
+            mtime: 42,
+            ..TrackRecord::default()
+        }
+    }
+
+    /// Two rips of the same recording: the lossless one is flagged to keep and
+    /// the lossy one is a delete candidate, each with reasons.
+    #[test]
+    fn duplicate_tracks_flags_the_best_copy_and_demotes_the_rest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut lossless =
+            file_record(dir.path(), r"a\1.flac", 480_000, "Temptation", "New Order", "Power");
+        lossless.sample_rate = 96_000;
+        lossless.bit_depth = 24;
+        lossless.duration = 400.0;
+        let mut lossy =
+            file_record(dir.path(), r"b\1.mp3", 40_000, "Temptation", "New Order", "Power");
+        lossy.codec = "mp3".into();
+        lossy.bit_depth = 0;
+        lossy.sample_rate = 44_100;
+        lossy.duration = 400.0;
+        let keeper_path = lossless.path.clone();
+        let candidate_path = lossy.path.clone();
+        upsert_batch(&mut conn, &[lossless, lossy]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups.len(), 1, "one duplicate group: {groups:#?}");
+        assert_eq!(groups[0].confidence, DuplicateConfidence::Exact);
+        assert_eq!(groups[0].tracks.len(), 2);
+
+        let keep = groups[0]
+            .tracks
+            .iter()
+            .find(|track| track.keep)
+            .expect("exactly one copy is flagged to keep");
+        assert_eq!(keep.track.path, keeper_path);
+        assert!(
+            keep.reasons.iter().any(|reason| reason.contains("lossless")),
+            "{:?}",
+            keep.reasons
+        );
+        assert_eq!(keep.size_bytes, 480_000, "the size the webview adds up is the file's");
+        assert!(!keep.missing);
+
+        let drop = groups[0]
+            .tracks
+            .iter()
+            .find(|track| !track.keep)
+            .expect("the other copy is a delete candidate");
+        assert_eq!(drop.track.path, candidate_path);
+        assert!(drop.reasons.iter().any(|reason| reason.contains("lossy")), "{:?}", drop.reasons);
+    }
+
+    /// Same song, different album tag — a remaster or reissue — is a release
+    /// duplicate, not an exact one.
+    #[test]
+    fn duplicate_tracks_tracks_different_releases_as_release() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut original =
+            file_record(dir.path(), r"a\1.flac", 1000, "Temptation", "New Order", "Power");
+        original.duration = 400.0;
+        let mut remaster = file_record(
+            dir.path(),
+            r"b\1.flac",
+            1000,
+            "Temptation",
+            "New Order",
+            "Power - Remastered",
+        );
+        remaster.duration = 400.0;
+        upsert_batch(&mut conn, &[original, remaster]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].confidence, DuplicateConfidence::Release);
+    }
+
+    /// A copy that sits in a folder with other tracks of the same album is
+    /// preferred over a tagged-but-loose copy: deleting it would split a record.
+    #[test]
+    fn duplicate_tracks_prefers_the_album_folder_copy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut keeper = file_record(dir.path(), r"Album\01.flac", 1000, "One", "Artist", "Album");
+        keeper.track_no = Some(1);
+        let mut mate = file_record(dir.path(), r"Album\02.flac", 1000, "Two", "Artist", "Album");
+        mate.track_no = Some(2);
+        let loose = file_record(dir.path(), r"Other\01.flac", 1000, "One", "Artist", "Album");
+        let keeper_path = keeper.path.clone();
+        upsert_batch(&mut conn, &[keeper, mate, loose]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups.len(), 1);
+        let keep = groups[0].tracks.iter().find(|track| track.keep).expect("a keep");
+        assert_eq!(keep.track.path, keeper_path);
+        assert!(
+            keep.reasons.iter().any(|reason| reason.contains("album folder")),
+            "{:?}",
+            keep.reasons
+        );
+    }
+
+    /// Different artists are different recordings even when the title matches,
+    /// and a length that differs by more than the window is a different
+    /// recording — neither is a duplicate.
+    #[test]
+    fn duplicate_tracks_ignores_different_artists_and_different_durations() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let same_name = file_record(dir.path(), r"a\1.flac", 1000, "One", "Artist A", "Album");
+        let other_artist = file_record(dir.path(), r"b\1.flac", 1000, "One", "Artist B", "Album");
+        let mut longer = file_record(dir.path(), r"c\1.flac", 1000, "One", "Artist A", "Album");
+        longer.duration = 400.0;
+        upsert_batch(&mut conn, &[same_name, other_artist, longer]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert!(groups.is_empty(), "no duplicates: {groups:#?}");
+    }
+
+    /// Version suffixes and leading track numbers do not split one recording:
+    /// "03 - Temptation (Remastered)" matches "Temptation".
+    #[test]
+    fn duplicate_tracks_matches_across_version_suffixes_and_track_numbers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut original =
+            file_record(dir.path(), r"a\1.flac", 1000, "Temptation", "New Order", "Power");
+        original.duration = 400.0;
+        let mut remastered = file_record(
+            dir.path(),
+            r"b\03 - Temptation (Remastered).flac",
+            1000,
+            "03 - Temptation (Remastered)",
+            "New Order",
+            "Power",
+        );
+        remastered.duration = 400.0;
+        upsert_batch(&mut conn, &[original, remastered]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(
+            groups.len(),
+            1,
+            "version suffix and track number should not split one recording: {groups:#?}"
+        );
+    }
+
+    /// Two rips of one track rarely agree to the sample. A second of drift is
+    /// the same recording; half a minute is an edit, and they do not meet.
+    #[test]
+    fn duplicate_tracks_allows_a_second_of_drift_but_not_an_edit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut first =
+            file_record(dir.path(), r"a\1.flac", 1000, "Temptation", "New Order", "Power");
+        first.duration = 400.49;
+        let mut second =
+            file_record(dir.path(), r"b\1.flac", 1000, "Temptation", "New Order", "Power");
+        second.duration = 401.51;
+        let mut edit =
+            file_record(dir.path(), r"c\1.flac", 1000, "Temptation", "New Order", "Power");
+        edit.duration = 212.0;
+        upsert_batch(&mut conn, &[first, second, edit]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups.len(), 1, "one group, not one per rounded second: {groups:#?}");
+        assert_eq!(groups[0].tracks.len(), 2, "the short edit is a different recording");
+    }
+
+    /// A version word is a word, not a substring: "Alive" ends in "live" and
+    /// is not a live recording of "Stayin".
+    #[test]
+    fn duplicate_tracks_does_not_strip_words_that_merely_contain_a_version_word() {
+        let title = |value: &str| title_key(value).title;
+        assert_eq!(title("Stayin' Alive"), "stayin alive");
+        assert_eq!(title("Deliver"), "deliver");
+        // What the stripping is actually for still works, including the year
+        // of a "2011 Remaster".
+        assert_eq!(title("Temptation (Remastered)"), "temptation");
+        assert_eq!(title("Temptation - 2011 Remaster"), "temptation");
+        assert_eq!(title("03 - Blue Monday"), "blue monday");
+        // A title that is nothing but version words keeps them: stripping to
+        // an empty string would cluster every such track together.
+        assert_eq!(title("Live"), "live");
+    }
+
+    /// The two word lists do different jobs: an edition word is taken off and
+    /// forgotten, a performance word is taken off and remembered.
+    #[test]
+    fn title_key_remembers_which_performance_a_title_names() {
+        assert_eq!(title_key("Hallelujah").performance, Vec::<String>::new());
+        assert_eq!(title_key("Hallelujah (Remastered)").performance, Vec::<String>::new());
+        assert_eq!(title_key("Hallelujah (Acoustic)").performance, vec!["acoustic".to_string()]);
+        assert_eq!(title_key("Hallelujah - Live").performance, vec!["live".to_string()]);
+        // Stripped down to the same title, so the two meet and the group they
+        // meet in can tell they are different recordings.
+        assert_eq!(title_key("Hallelujah (Acoustic Version)").title, "hallelujah");
+        assert_eq!(
+            title_key("Hallelujah (Acoustic Version)").performance,
+            vec!["acoustic".to_string()]
+        );
+    }
+
+    /// Keeping an album whole beats every quality signal: the 320 kbps copy
+    /// that completes a record is kept over a stray 24/96 copy of one track.
+    /// Re-ripping the hole is the expensive mistake.
+    #[test]
+    fn duplicate_tracks_keeps_the_album_folder_copy_over_a_better_loose_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+
+        // The album's own folder: a lossy rip, but its neighbours are the rest
+        // of the record.
+        let mut in_album =
+            file_record(dir.path(), r"Power\three.mp3", 40_000, "Temptation", "New Order", "Power");
+        in_album.codec = "mp3".into();
+        in_album.bit_depth = 0;
+        in_album.duration = 400.0;
+        in_album.track_no = Some(3);
+        let mut neighbour =
+            file_record(dir.path(), r"Power\four.mp3", 40_000, "Dreams", "New Order", "Power");
+        neighbour.codec = "mp3".into();
+        neighbour.bit_depth = 0;
+        neighbour.track_no = Some(4);
+
+        // Loose and far better: hi-res, lossless, twelve times the bitrate.
+        let mut loose = file_record(
+            dir.path(),
+            r"Singles\temptation.flac",
+            480_000,
+            "Temptation",
+            "New Order",
+            "Power",
+        );
+        loose.sample_rate = 96_000;
+        loose.bit_depth = 24;
+        loose.duration = 400.0;
+
+        let album_path = in_album.path.clone();
+        upsert_batch(&mut conn, &[in_album, neighbour, loose]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups.len(), 1, "one group: {groups:#?}");
+        let keep = groups[0].tracks.iter().find(|track| track.keep).expect("a keep");
+        assert_eq!(
+            keep.track.path, album_path,
+            "the copy that completes the album keeps, bitrate notwithstanding"
+        );
+        assert_eq!(
+            keep.reasons.first().map(String::as_str),
+            Some("belongs to an album folder"),
+            "and says why: {:?}",
+            keep.reasons
+        );
+    }
+
+    /// An acoustic, live, instrumental, demo or remix version is a different
+    /// recording, not a spare copy. Every copy is flagged to keep and none is
+    /// offered for deletion — even when the album tag is identical.
+    #[test]
+    fn duplicate_tracks_keeps_every_performance_of_one_song() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut studio =
+            file_record(dir.path(), r"a\one.flac", 480_000, "Hallelujah", "Buckley", "Grace");
+        studio.duration = 400.0;
+        let mut acoustic = file_record(
+            dir.path(),
+            r"b\one.mp3",
+            40_000,
+            "Hallelujah (Acoustic Version)",
+            "Buckley",
+            "Grace",
+        );
+        acoustic.codec = "mp3".into();
+        acoustic.bit_depth = 0;
+        acoustic.duration = 400.0;
+        upsert_batch(&mut conn, &[studio, acoustic]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups.len(), 1, "the pair is reported: {groups:#?}");
+        assert_eq!(
+            groups[0].confidence,
+            DuplicateConfidence::Variant,
+            "a different performance, not a duplicate"
+        );
+        assert!(
+            groups[0].tracks.iter().all(|track| track.keep),
+            "every performance is flagged to keep: {:#?}",
+            groups[0].tracks
+        );
+    }
+
+    /// A marker decides the group's kind, never what matches: two rips of the
+    /// same live take are still duplicates of each other.
+    #[test]
+    fn duplicate_tracks_treats_two_rips_of_one_live_take_as_duplicates() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut live_a =
+            file_record(dir.path(), r"a\one.flac", 1000, "Temptation (Live)", "New Order", "Live");
+        live_a.duration = 400.0;
+        let mut live_b =
+            file_record(dir.path(), r"b\one.flac", 1000, "Temptation - Live", "New Order", "Live");
+        live_b.duration = 400.0;
+        upsert_batch(&mut conn, &[live_a, live_b]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].confidence,
+            DuplicateConfidence::Exact,
+            "both carry the same marker, so neither is a different take: {groups:#?}"
+        );
+        assert_eq!(
+            groups[0].tracks.iter().filter(|track| track.keep).count(),
+            1,
+            "and one of them is surplus"
+        );
+    }
+
+    /// A remaster is the same performance, so a release group is not a
+    /// variant — but nothing in it is offered for deletion either.
+    #[test]
+    fn duplicate_tracks_advises_deleting_nothing_from_a_release_group() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut original =
+            file_record(dir.path(), r"a\one.flac", 1000, "Temptation", "New Order", "Power");
+        original.duration = 400.0;
+        let mut remaster = file_record(
+            dir.path(),
+            r"b\one.flac",
+            1000,
+            "Temptation",
+            "New Order",
+            "Power - Remastered",
+        );
+        remaster.duration = 400.0;
+        upsert_batch(&mut conn, &[original, remaster]).expect("seeding");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups[0].confidence, DuplicateConfidence::Release);
+        assert!(
+            groups[0].tracks.iter().all(|track| track.keep),
+            "a different master is not a surplus copy: {:#?}",
+            groups[0].tracks
+        );
+    }
+
+    /// A row whose file is gone is never the copy to keep, however good the
+    /// index says it is — and when every copy is gone, nothing is flagged, so
+    /// a disconnected drive cannot offer the user a deletion.
+    #[test]
+    fn duplicate_tracks_never_keeps_a_missing_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut conn = open_in_memory().expect("opening the database");
+        let mut gone =
+            file_record(dir.path(), r"a\1.flac", 480_000, "Temptation", "New Order", "Power");
+        gone.sample_rate = 96_000;
+        gone.bit_depth = 24;
+        gone.duration = 400.0;
+        let mut present =
+            file_record(dir.path(), r"b\1.mp3", 40_000, "Temptation", "New Order", "Power");
+        present.codec = "mp3".into();
+        present.bit_depth = 0;
+        present.duration = 400.0;
+        let gone_path = gone.path.clone();
+        let present_path = present.path.clone();
+        upsert_batch(&mut conn, &[gone, present]).expect("seeding");
+        std::fs::remove_file(&gone_path).expect("removing the better copy from disk");
+
+        let groups = duplicate_tracks(&conn).expect("duplicates");
+        assert_eq!(groups.len(), 1);
+        let keep = groups[0].tracks.iter().find(|track| track.keep).expect("a keep");
+        assert_eq!(keep.track.path, present_path, "the file that is actually there keeps");
+        let missing = groups[0]
+            .tracks
+            .iter()
+            .find(|track| track.track.path == gone_path)
+            .expect("the missing row is still listed");
+        assert!(missing.missing);
+        assert!(!missing.keep);
+        assert_eq!(missing.reasons, vec!["file is missing".to_string()]);
+    }
+
+    /// Deleting duplicate tracks removes the audio files from disk and the
+    /// library rows together; missing files still lose their rows.
+    #[test]
+    fn remove_tracks_deletes_files_and_rows() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path1 = dir.path().join("one.flac");
+        let path2 = dir.path().join("two.flac");
+        let missing = dir.path().join("gone.flac");
+        std::fs::write(&path1, b"audio one").expect("writing fixture");
+        std::fs::write(&path2, b"audio two").expect("writing fixture");
+
+        let mut conn = open_in_memory().expect("opening the database");
+        let rec1 = record(&path1.to_string_lossy(), "One", "Artist", "Album");
+        let rec2 = record(&path2.to_string_lossy(), "Two", "Artist", "Album");
+        let rec3 = record(&missing.to_string_lossy(), "Gone", "Artist", "Album");
+        upsert_batch(&mut conn, &[rec1, rec2, rec3]).expect("seeding");
+        assert_eq!(stats(&conn).expect("stats").tracks, 3);
+
+        let report = remove_tracks(
+            &mut conn,
+            &[path1.to_string_lossy().to_string(), missing.to_string_lossy().to_string()],
+            |paths| {
+                for path in paths {
+                    std::fs::remove_file(path).expect("the test deleter removes what exists");
+                }
+                Vec::new()
+            },
+        )
+        .expect("removing");
+
+        assert_eq!(report.removed, vec![path1.to_string_lossy().to_string()]);
+        assert_eq!(
+            report.already_gone,
+            vec![missing.to_string_lossy().to_string()],
+            "a row for a file that was already gone is still dropped"
+        );
+        assert!(report.failed.is_empty());
+        assert!(!path1.exists(), "deleted file is gone from disk");
+        assert!(path2.exists(), "a file we did not ask to delete survives");
+        assert_eq!(stats(&conn).expect("stats").tracks, 1, "only the kept track remains");
+        assert_eq!(
+            track_by_path(&conn, &path2.to_string_lossy()).expect("lookup").map(|t| t.title),
+            Some("Two".to_string()),
+            "the surviving row is untouched"
+        );
+    }
+
+    /// A file the deleter could not remove keeps its row. Dropping it would
+    /// hide a track from the library while it went on taking up the space.
+    #[test]
+    fn remove_tracks_keeps_the_row_when_the_file_survives() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("stubborn.flac");
+        std::fs::write(&path, b"audio").expect("writing fixture");
+        let full = path.to_string_lossy().to_string();
+
+        let mut conn = open_in_memory().expect("opening the database");
+        upsert_batch(&mut conn, &[record(&full, "One", "Artist", "Album")]).expect("seeding");
+
+        let report = remove_tracks(&mut conn, std::slice::from_ref(&full), |paths| {
+            paths
+                .iter()
+                .map(|path| RemoveFailure {
+                    path: path.clone(),
+                    error: "the file is in use".into(),
+                })
+                .collect()
+        })
+        .expect("removing");
+
+        assert!(report.removed.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].error, "the file is in use");
+        assert!(path.exists(), "the file is untouched");
+        assert!(
+            track_by_path(&conn, &full).expect("lookup").is_some(),
+            "the row survives a failed delete"
+        );
+    }
+
+    /// A deleter that claims success for a file still on disk is not believed:
+    /// the filesystem decides, and the row stays.
+    #[test]
+    fn remove_tracks_does_not_believe_a_deleter_that_deleted_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("claimed.flac");
+        std::fs::write(&path, b"audio").expect("writing fixture");
+        let full = path.to_string_lossy().to_string();
+
+        let mut conn = open_in_memory().expect("opening the database");
+        upsert_batch(&mut conn, &[record(&full, "One", "Artist", "Album")]).expect("seeding");
+
+        let report = remove_tracks(&mut conn, std::slice::from_ref(&full), |_| Vec::new())
+            .expect("removing");
+
+        assert!(report.removed.is_empty());
+        assert_eq!(report.failed.len(), 1, "silence is not proof: {report:#?}");
+        assert!(track_by_path(&conn, &full).expect("lookup").is_some());
+    }
+
+    /// Deleting an empty list deletes nothing and removes nothing.
+    #[test]
+    fn remove_tracks_with_no_paths_is_a_noop() {
+        let mut conn = open_in_memory().expect("opening the database");
+        let report = remove_tracks(&mut conn, &[], |_| unreachable!("nothing to delete"))
+            .expect("removing nothing");
+        assert!(report.removed.is_empty());
+        assert!(report.failed.is_empty());
+        assert_eq!(stats(&conn).expect("stats").tracks, 0);
     }
 }

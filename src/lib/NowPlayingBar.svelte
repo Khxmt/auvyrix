@@ -5,17 +5,46 @@
   import TransportModes from './TransportModes.svelte';
   import TransportButton from './player/TransportButton.svelte';
   import VolumeKnob from './player/VolumeKnob.svelte';
+  import CyclingLabel from './player/CyclingLabel.svelte';
   import { player, formatTime } from './stores/player.svelte';
   import { playlist } from './stores/playlist.svelte';
   import { library } from './stores/library.svelte';
   import { ui } from './stores/ui.svelte';
   import { settings } from './stores/settings.svelte';
+  import { toast } from './stores/toast.svelte';
   import { captureOrigin } from './shared-art';
   import { artworkUrl, preloadArtwork } from './artwork';
+  import { displayTitle } from './display-title';
 
   const hasTrack = $derived(player.hasTrack);
   /** Seeking needs a known length; a stream with no duration cannot be scrubbed. */
   const seekable = $derived(hasTrack && player.duration > 0);
+
+  /** Everything the cycling badge says, in one hover — for the reader who
+   *  wants the whole answer now rather than over the next ten seconds. */
+  const badgeTitle = $derived.by(() => {
+    const source = [player.codecBitrateLabel, player.sourceFormatLabel].filter(Boolean).join(', ');
+    const rate = player.deviceRateLabel ? ` at ${player.deviceRateLabel}` : '';
+    const chain = player.bitPerfect
+      ? 'Bit-perfect: exclusive output at the source format with the DSP chain bypassed, as reported by the engine'
+      : player.resampling
+        ? `Mixed to ${player.deviceRate} Hz by the Windows mixer — shared mode is never bit-perfect`
+        : player.exclusive
+          ? `Exclusive output at ${player.deviceRate} Hz / ${player.deviceBits}-bit — not bit-perfect (the format or the DSP chain differs from the source)`
+          : null;
+    return [
+      source ? `Source: ${source}` : null,
+      player.deviceName ? `Output: ${player.deviceName}${rate}` : null,
+      chain
+    ]
+      .filter(Boolean)
+      .join('\n');
+  });
+
+  function toggleMute() {
+    player.toggleMute();
+    toast.info(player.muted ? 'Muted' : `Volume ${Math.round(player.volume * 100)}%`);
+  }
 
   /** The engine knows a path, not a picture, so the cover comes from the list
    *  the track was played from, and from the library's row for that path when
@@ -26,7 +55,19 @@
    *  first showed the previous track's cover for the frames in between — the
    *  same flash the player's deck had. */
   const artworkId = $derived(
-    playlist.current?.artworkId ?? library.nowPlaying?.artwork_id ?? null
+    playlist.current?.artwork_id ?? library.nowPlaying?.artwork_id ?? null
+  );
+
+  /** The main title, without its track number. The library row’s tagged
+   *  title first — the engine reports the file name, number and all — then
+   *  the engine’s own, for a file never scanned. Either way the leading
+   *  track number is display-stripped (see `display-title.ts`); the stored
+   *  title and the row’s track column are untouched. */
+  const mainTitle = $derived(
+    displayTitle(
+      library.nowPlaying?.title || player.track?.title || '',
+      library.nowPlaying?.track_no ?? null
+    )
   );
 
   /** Artwork element, measured when the player opens so its hero can grow out
@@ -90,7 +131,7 @@
       </div>
     </div>
     <div class="meta">
-      <span class="title truncate">{player.track?.title ?? 'Nothing playing'}</span>
+      <span class="title truncate">{hasTrack ? mainTitle : 'Nothing playing'}</span>
       <span class="sub truncate">
         {#if player.track}
           <!-- The engine's own tags first; then the library's, for a file it
@@ -164,18 +205,19 @@
       <span
         class="badge"
         class:bitperfect={player.bitPerfect}
-        title={player.bitPerfect
-          ? 'Bit-perfect: exclusive output at the source format with the DSP chain bypassed, as reported by the engine'
-          : player.resampling
-            ? `Mixed to ${player.deviceRate} Hz by the Windows mixer — shared mode is never bit-perfect`
-            : player.exclusive
-              ? `Exclusive output at ${player.deviceRate} Hz / ${player.deviceBits}-bit — not bit-perfect (the format or the DSP chain differs from the source)`
-              : 'Source format'}
+        title={badgeTitle}
       >
         {#if player.bitPerfect}
           <span class="dot"></span>
         {/if}
-        {player.formatLabel}
+        <!-- Three facts through one badge: the bar's right column has room for
+             a chip and a volume knob, and the chip is the only place these can
+             be said. The widest phrase sets its width once, so the knob beside
+             it does not move as they cycle. -->
+        <CyclingLabel
+          items={[player.codecBitrateLabel, player.sourceFormatLabel, player.deviceName]}
+          maxWidth="146px"
+        />
         {#if player.resampling}
           <span class="conv">→ {(player.deviceRate / 1000).toFixed(1)}k</span>
         {/if}
@@ -184,7 +226,7 @@
     <TransportButton
       label={player.muted ? 'Unmute' : 'Mute'}
       size="sm"
-      onclick={() => player.toggleMute()}
+      onclick={toggleMute}
     >
       <Icon name={player.muted || player.volume === 0 ? 'volumeMute' : 'volume'} size={18} />
     </TransportButton>

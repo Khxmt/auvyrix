@@ -19,7 +19,7 @@ modern, animated Svelte front end.
 
 ## Status
 
-**Version 2.1.0.** Phases 0 to 3 are done and verified on hardware. Phase 4 is built and its
+**Version 2.3.0.** Phases 0 to 3 are done and verified on hardware. Phase 4 is built and its
 browse queries are measured; its one remaining gate is a frame-rate figure nobody has watched
 yet, so the phase stays unticked. Phase 5 (DSP) and phase 6 (the Rust-side queue, saved
 playlists, mini player, tray and background playback, SMTC now-playing, global media keys and

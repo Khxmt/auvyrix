@@ -1,17 +1,34 @@
 <script lang="ts">
-  /** A virtualized list of library tracks.
+  /** A virtualized list of library tracks — every browse screen's rows.
    *
-   *  Clicking a row plays it *and* makes this list what plays next: an album
-   *  opened and started at track three continues into track four, which is the
-   *  only behaviour a listener would accept. The real queue is phase 6; until
-   *  then the list on screen is the list that plays. */
+   *  **A single click selects; it does not play.** Browsing a library means
+   *  moving through it, and a list that starts a song on every click makes
+   *  the pointer dangerous: one stray click on the way to a scrollbar cuts
+   *  off whatever was playing. Playing is a deliberate act — double-click,
+   *  Enter, or Play from the right-click menu — and everything else a row can
+   *  do (add to a playlist, open its tags) lives in that menu rather than
+   *  behind a hover-only button.
+   *
+   *  Playing a row still makes this list what plays next: an album started at
+   *  track three continues into track four. And playing the row that is
+   *  *already* the engine's track continues it rather than restarting it —
+   *  that rule lives in Rust (`play_or_resume` in `commands`), because only
+   *  the engine knows what it is holding and where in it the listener is.
+   *
+   *  Selection is a property of this list, not of the app: it says which row
+   *  the keyboard and the menu act on, and nothing else reads it. The playing
+   *  row is marked separately and the two are often different rows. */
 
   import Icon from './icons/Icon.svelte';
   import Artwork from './Artwork.svelte';
   import VirtualList from './VirtualList.svelte';
+  import ContextMenu, { type ContextAction } from './ContextMenu.svelte';
+  import AddToPlaylistMenu from './AddToPlaylistMenu.svelte';
+  import TrackInfoDialog from './player/TrackInfoDialog.svelte';
   import type { LibraryTrack } from './ipc';
+  import { library } from './stores/library.svelte';
   import { player, formatTime } from './stores/player.svelte';
-  import { playlist, itemOfTrack } from './stores/playlist.svelte';
+  import { playlist, itemOfTrack, type PlaylistItem } from './stores/playlist.svelte';
   import { settings } from './stores/settings.svelte';
   import { tokenPx } from './tokens';
 
@@ -50,6 +67,45 @@
 
   let list = $state<VirtualList<LibraryTrack> | undefined>();
 
+  /** The row a click has selected, by path. Null until something is clicked;
+   *  a path rather than an index so it survives a re-sort of the same list. */
+  let selected = $state<string | null>(null);
+
+  /** The open right-click menu: where it was opened, on which row, and the
+   *  row element itself — the anchor the add-to-playlist panel hangs off. */
+  let menu = $state<{ x: number; y: number; index: number; anchor: HTMLElement } | null>(null);
+  /** The add-to-playlist panel, opened from the menu. */
+  let adding = $state<{ item: PlaylistItem; anchor: HTMLElement } | null>(null);
+  /** Path whose tags are open in the info dialog. */
+  let info = $state<string | null>(null);
+
+  /** The row the menu is about, re-read from `tracks` rather than captured:
+   *  the list can be re-sorted or reloaded under an open menu, and acting on
+   *  a stale copy would act on a different song than the one named. */
+  const menuTrack = $derived(menu === null ? null : (tracks[menu.index] ?? null));
+
+  /** Whether the engine is holding this exact file. What makes Play read
+   *  "Pause" or "Resume" — the engine's own answer, never inferred from the
+   *  list's selection. */
+  function isCurrent(track: LibraryTrack | null): boolean {
+    return track !== null && player.track?.path === track.path;
+  }
+
+  const actions = $derived.by((): ContextAction<'play' | 'playlist' | 'info'>[] => {
+    const track = menuTrack;
+    const current = isCurrent(track);
+    return [
+      {
+        value: 'play',
+        label: current ? (player.isPlaying ? 'Pause' : 'Resume') : 'Play',
+        icon: current && player.isPlaying ? 'pause' : 'play',
+        hint: current ? undefined : 'Double-click'
+      },
+      { value: 'playlist', label: 'Add to playlist…', icon: 'playlist', divider: true },
+      { value: 'info', label: 'Song information & tags…', icon: 'info', divider: true }
+    ];
+  });
+
   /** Row height from the skin's own row token, not a constant.
    *
    *  `--row-h` is halved by the Mono skin and again by compact density, and
@@ -80,12 +136,71 @@
     list?.reset();
   }
 
+  /** Play the row at `index`, and make this list the queue behind it.
+   *
+   *  No special case for "this row is already playing": the command handles
+   *  it, and a frontend that decided for itself would be guessing at engine
+   *  state it only sees at 60 Hz. */
   function play(index: number) {
+    const track = tracks[index];
+    if (track === undefined) return;
+    selected = track.path;
     playlist.playList(
       source,
       tracks.map(itemOfTrack),
       index
     );
+  }
+
+  /** The menu's Play entry: a toggle on the playing row, a play anywhere
+   *  else. Pausing goes straight to the engine rather than through the queue —
+   *  there is no list change to make, only a transport one. */
+  function playOrToggle(index: number) {
+    const track = tracks[index];
+    if (track === undefined) return;
+    if (isCurrent(track) && player.isPlaying) {
+      player.pause();
+      return;
+    }
+    play(index);
+  }
+
+  function openMenu(event: MouseEvent, index: number) {
+    const track = tracks[index];
+    if (track === undefined) return;
+    // The app-wide handler has already cancelled WebView2's own menu; this
+    // keeps the event from any outer list that wants its own.
+    event.preventDefault();
+    event.stopPropagation();
+    selected = track.path;
+    const anchor = event.currentTarget;
+    if (!(anchor instanceof HTMLElement)) return;
+    menu = { x: event.clientX, y: event.clientY, index, anchor };
+  }
+
+  function choose(value: 'play' | 'playlist' | 'info') {
+    const open = menu;
+    const track = menuTrack;
+    menu = null;
+    if (open === null || track === null) return;
+    if (value === 'play') {
+      playOrToggle(open.index);
+      return;
+    }
+    if (value === 'playlist') {
+      adding = { item: itemOfTrack(track), anchor: open.anchor };
+      return;
+    }
+    info = track.path;
+  }
+
+  /** Enter plays the focused row; the click Enter would otherwise synthesise
+   *  is cancelled, so the row is not merely re-selected. Space is left as the
+   *  button's own activation, which selects. */
+  function onRowKeyDown(event: KeyboardEvent, index: number) {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    play(index);
   }
 
   /** Disc and track number as one label, or a dash when the file carries
@@ -157,7 +272,17 @@
   {#snippet row(track: LibraryTrack, index: number)}
     {@const active = player.track?.path === track.path}
     {@const second = secondary(track)}
-    <button class="row" class:active class:art={showArtwork} onclick={() => play(index)}>
+    <button
+      class="row"
+      class:active
+      class:picked={selected === track.path}
+      class:art={showArtwork}
+      aria-current={active ? 'true' : undefined}
+      onclick={() => (selected = track.path)}
+      ondblclick={() => play(index)}
+      oncontextmenu={(event) => openMenu(event, index)}
+      onkeydown={(event) => onRowKeyDown(event, index)}
+    >
       <span class="num">
         {#if active}
           <Icon name={player.isPlaying ? 'pause' : 'play'} size={14} />
@@ -183,6 +308,44 @@
   {/snippet}
 </VirtualList>
 
+{#if menu !== null && menuTrack !== null}
+  <ContextMenu
+    x={menu.x}
+    y={menu.y}
+    items={actions}
+    heading={menuTrack.title}
+    label="Track actions"
+    onChoose={choose}
+    onClose={() => (menu = null)}
+  />
+{/if}
+
+{#if adding !== null}
+  <AddToPlaylistMenu
+    anchor={adding.anchor}
+    item={adding.item}
+    onClose={() => (adding = null)}
+    onAdded={() => (adding = null)}
+  />
+{/if}
+
+{#if info !== null}
+  <TrackInfoDialog
+    path={info}
+    onClose={() => (info = null)}
+    onSaved={(saved) => {
+      library.refreshTrack(saved.path);
+      // The queue copied this file's title and cover when the list was
+      // played, so the rows the player paints from are corrected too.
+      playlist.retitle(saved.path, saved.title, saved.artist, saved.artwork_id);
+    }}
+    getPosition={() => player.displayPosition}
+    onArtworkApplied={() => {
+      if (info !== null) library.refreshTrack(info);
+    }}
+  />
+{/if}
+
 <style>
   .row {
     display: flex;
@@ -207,6 +370,21 @@
   .row.active {
     background: var(--bg-selected);
     color: var(--accent);
+  }
+
+  /* Selection is a quieter mark than playing: it says where the keyboard and
+     the menu are pointing, not what is coming out of the speakers. An inset
+     ring rather than a fill, so it reads on top of the playing row too. */
+  .row.picked {
+    background: var(--bg-hover);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  .row.active.picked {
+    background: var(--bg-selected);
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent-glow);
   }
 
   .num {

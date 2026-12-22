@@ -2,7 +2,7 @@
 
 Each phase ends with something that runs. Nothing is merged half-wired.
 
-The current build is **2.1.0**. The README's status table is this file at a glance. A phase is
+The current build is **2.3.0**. The README's status table is this file at a glance. A phase is
 ticked here when its *done when* line is true and not before, which is why 4 and 6 carry a
 sentence instead of a tick: both are mostly built, and the sentence says which part is not.
 
@@ -635,7 +635,7 @@ All sources behind one `StreamSource` trait, surfaced in the same library UI.
 
 NSIS and MSI installers, signed builds, release notes, screenshots, user documentation.
 
-The version number does not wait for this phase: **2.1.0** names the build, not a published
+The version number does not wait for this phase: **2.3.0** names the build, not a published
 release. `npm run tauri build` already produces an NSIS and an MSI installer, because that is
 configured in `tauri.conf.json` — what phase 8 adds is the signing, the release notes, the
 screenshots and the user documentation that turn a build into something to hand to someone.

@@ -15,11 +15,10 @@
    *  The sizes it is drawn for are a contract with `os::window::mini_size`,
    *  which is where they actually live; nothing here measures the window.
    *
-   *  **Previous and Next are relayed, not acted on.** This window has its own
-   *  webview and therefore its own copy of the playlist store, which is empty —
-   *  the list being listened to is in the main window. So the two arrows ask
-   *  Rust to pass the request to that window. Play, pause and seek do not need
-   *  the relay: they go straight to the engine, which knows what they mean.
+   *  **Previous and Next step the queue in Rust.** The queue moved out of the
+   *  webviews in phase 6, so this window needs no copy of it and no relay to
+   *  the main window: the arrows call the same commands every other surface
+   *  calls, restart rule included.
    *
    *  There is deliberately no bit-perfect badge. It belongs on a surface with
    *  room for the tooltip that explains it, and nothing here may infer it in
@@ -27,6 +26,7 @@
 
   import Artwork from '../Artwork.svelte';
   import Icon from '../icons/Icon.svelte';
+  import PulseMark from '../PulseMark.svelte';
   import Slider from '../Slider.svelte';
   import TransportButton from './TransportButton.svelte';
   import { ipc, IpcUnavailableError, type MiniModeId } from '../ipc';
@@ -65,9 +65,10 @@
 
   const seekable = $derived(player.hasTrack && player.duration > 0);
 
-  function relay(action: 'previous' | 'next') {
-    ipc.relay(action).catch((e) => {
-      if (!(e instanceof IpcUnavailableError)) console.error('player_relay failed', e);
+  function step(action: 'previous' | 'next') {
+    const command = action === 'next' ? ipc.queueNext() : ipc.queuePrevious();
+    command.catch((e) => {
+      if (!(e instanceof IpcUnavailableError)) console.error('queue step failed', e);
     });
   }
 
@@ -90,6 +91,26 @@
   }
 </script>
 
+<!-- The brand mark, lit from the same setting as the title bar's and the
+     player's — `settings.pulseBreathing`, which already folds in reduced
+     motion, so the three can never disagree. One snippet rendered in one of
+     two places, because the two shapes of window have their empty space in
+     different corners: see the markup below. -->
+{#snippet brand()}
+  <span class="brand">
+    <PulseMark
+      size={coverBehind ? 17 : 14}
+      breathing={settings.pulseBreathing}
+      glow={coverBehind}
+    />
+    <!-- `PulseMark` is decorative and hides itself from assistive technology,
+         which is only honest if the surface names what it stands for. The
+         title bar does it with the word beside the glyph; there is no room for
+         it here, so it is said to screen readers alone. -->
+    <span class="visually-hidden">Auvyrix</span>
+  </span>
+{/snippet}
+
 <!-- The whole surface is the drag region, so the mini player is moved by its
      artwork — `deep`, not a bare `data-tauri-drag-region`, and that is the
      difference between a window that moves and one that does not. Bare, Tauri
@@ -104,6 +125,19 @@
     <div class="behind" aria-hidden="true">
       <Artwork {artworkId} size={320} fill radius="0" large={mode === 'square-md'} />
     </div>
+  {/if}
+
+  <!-- In the squares the cover fills the frame and the top-left corner of it is
+       empty, so the mark is a badge over the artwork there — glowing, because
+       it is sitting on a surface that can be any colour. The strips put the
+       cover at the left as a full-height tile and have no such corner, so there
+       the mark leads the panel instead; that branch is below.
+
+       Unlike the chrome beside it the badge is always on screen: the chrome is
+       a pair of controls worth hiding until wanted, and this is not a control.
+       `pointer-events: none` keeps the frame it sits in draggable. -->
+  {#if coverBehind}
+    <div class="badge">{@render brand()}</div>
   {/if}
 
   <!-- Window chrome, revealed on hover: at 72px tall a permanent pair of
@@ -124,6 +158,7 @@
 
   <div class="panel">
     {#if !coverBehind}
+      {@render brand()}
       <div class="tile">
         <Artwork {artworkId} size={56} fill />
       </div>
@@ -159,7 +194,7 @@
           label="Previous track"
           size={keySize === 'lg' ? 'md' : 'sm'}
           disabled={!player.hasTrack}
-          onclick={() => relay('previous')}
+          onclick={() => step('previous')}
         >
           <Icon name="prev" size={16} />
         </TransportButton>
@@ -176,7 +211,7 @@
           label="Next track"
           size={keySize === 'lg' ? 'md' : 'sm'}
           disabled={!player.hasTrack}
-          onclick={() => relay('next')}
+          onclick={() => step('next')}
         >
           <Icon name="next" size={16} />
         </TransportButton>
@@ -204,6 +239,22 @@
     position: absolute;
     inset: 0;
     z-index: -1;
+  }
+
+  /* Never allowed to shrink: it is 14-17px of glyph in a window where the flex
+     line is already tight, and a squashed mark is worse than no mark. */
+  .brand {
+    display: block;
+    flex: none;
+  }
+
+  .badge {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 2;
+    /* The corner it covers is bare artwork, which is drag region. */
+    pointer-events: none;
   }
 
   .chrome {

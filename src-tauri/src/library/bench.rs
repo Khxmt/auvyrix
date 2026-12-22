@@ -187,6 +187,8 @@ fn record(index: usize, album_index: usize, artwork_id: Option<String>) -> db::T
         replay_track_peak: None,
         replay_album_gain: None,
         replay_album_peak: None,
+        composer: String::new(),
+        comment: String::new(),
         // Seeded rows claim the current reader, so a scan over a real folder
         // alongside them is not dragged into re-reading synthetic paths.
         tag_rev: super::tags::TAG_REV,

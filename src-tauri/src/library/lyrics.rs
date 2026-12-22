@@ -48,7 +48,7 @@ use super::tags;
 use crate::settings::LyricsSettings;
 
 /// Largest lyrics payload kept, from either source, in bytes.
-const MAX_LYRICS_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_LYRICS_BYTES: u64 = 1024 * 1024;
 
 /// Most lines kept from one track's lyrics. Past this the text is not lyrics
 /// a viewer should hold, whatever the file claims.
@@ -151,7 +151,11 @@ pub fn scan(path: &Path, options: &LyricsScanOptions) -> LyricsResult {
 /// The stem comes from the audio path, so `Album/01 Song.flac` looks for
 /// `Album/01 Song.lrc`. On Windows the filesystem is case-insensitive, which
 /// also finds a `.LRC` the user exported on their phone.
-fn read_sidecar(path: &Path) -> Option<String> {
+///
+/// `pub(crate)` for the tag editor’s load command, which shows the sidecar
+/// when the file embeds nothing (saving then writes the editor’s text into
+/// the file, which is the point of that tab).
+pub(crate) fn read_sidecar(path: &Path) -> Option<String> {
     let candidate = path.with_extension("lrc");
     let mut file = File::open(&candidate).ok()?;
     let mut bytes = Vec::new();
@@ -165,7 +169,10 @@ fn read_sidecar(path: &Path) -> Option<String> {
 /// in the wild are overwhelmingly UTF-8; a lossy decode keeps a GBK-encoded
 /// file readable-ish rather than dropping it entirely, and names the limit
 /// honestly (replacement characters) instead of inventing an encoding guess.
-fn decode(bytes: &[u8]) -> String {
+///
+/// `pub(crate)` for the lyrics editor’s file import, which reads `.lrc`,
+/// `.krc`, `.srt` and `.txt` files through the same lossy decode.
+pub(crate) fn decode(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string()
 }
 
@@ -668,7 +675,7 @@ fn read_bounded(response: ureq::Response) -> String {
 /// Percent-encode one query value: unreserved bytes pass, everything else
 /// becomes `%XX` of its UTF-8 bytes. Spaces are `%20`, not `+` — either is
 /// legal in a query, and `%20` cannot be misread as a literal plus.
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {

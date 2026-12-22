@@ -11,6 +11,7 @@
    *  known in script to work out which rows are visible, and reading it back
    *  from a laid-out grid means a layout pass per scroll frame. */
 
+  import { untrack } from 'svelte';
   import type { Snippet } from 'svelte';
 
   interface Props {
@@ -67,13 +68,26 @@
     firstVisible = Math.floor(scrollTop / rowHeight) * columns;
   }
 
-  /** Scroll so the row holding `index` is at the top. */
+  /** Scroll so the row holding `index` is at the top.
+   *
+   *  Untracked, and the landed offset read into a local rather than back out
+   *  of `scrollTop` — see the note on `VirtualList.scrollToIndex`. The grid
+   *  leaks more than the list would: `rowHeight` here is derived from the
+   *  measured width, so a caller that tracked this would wake on every window
+   *  resize as well as every scroll. */
   export function scrollToIndex(index: number) {
-    if (!viewport) return;
-    const top = Math.floor(Math.max(0, index) / columns) * rowHeight;
-    viewport.scrollTop = top;
-    scrollTop = top;
-    firstVisible = index;
+    untrack(() => {
+      if (!viewport) return;
+      const want = Math.floor(Math.max(0, index) / columns) * rowHeight;
+      viewport.scrollTop = want;
+      // The real position, not the asked-for one — see the note in
+      // `VirtualList.scrollToIndex`: a request past the end is clamped, and a
+      // clamped request that changes nothing fires no `scroll` event to correct
+      // this state afterwards.
+      const landed = viewport.scrollTop;
+      scrollTop = landed;
+      firstVisible = landed === want ? index : Math.floor(landed / rowHeight) * columns;
+    });
   }
 
   /** See the same guard in `VirtualList`. */

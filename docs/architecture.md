@@ -198,21 +198,41 @@ src-tauri/src/
     watcher.rs   filesystem watch, debounced into a rescan
   stream/        radio, podcast, subsonic, dlna — one StreamSource    (phase 7)
                  trait
-  queue.rs       explicit play queue, m3u/pls                         (phase 6)
+  queue.rs       explicit play queue (shuffle as play order), m3u/pls
   os/
     effects.rs   Mica / Acrylic / blur, and what Windows actually granted
     picker.rs    IFileOpenDialog folder picker, main thread only
     window.rs    window modes: full, mini player, hidden in the tray
     tray.rs      notification-area icon and its menu
-    media.rs     SMTC now-playing, media keys                         (phase 6)
+    media.rs     SMTC now-playing overlay and the media keys routed through it
+    open.rs      audio file paths from the command line (associations, Open with)
+    recycle.rs   IFileOperation deletes — Recycle Bin by default, main thread
   settings.rs    persisted user settings; atomic write, defaults on a bad file
   commands/      Tauri IPC surface (thin handlers only)
 ```
 
-Shuffle and repeat are not waiting on `queue.rs`: they are already in, in the frontend
-stand-in (`src/lib/stores/playlist.svelte.ts`), acting on whatever list the user last played
-from. What `queue.rs` is still for is the queue itself — an explicit, user-edited list that
-outlives the screen it came from, and the modes moving behind it.
+The queue is Rust-side (`queue.rs`, phase 6), and the frontend's `playlist` store is a mirror
+of it for rendering. Shuffle is a play order over the stored list rather than a second list,
+so edits cannot desynchronise the two. The state pump owns the transitions the engine makes
+by itself — gapless advance, loop, track end — applying each to the queue and re-arming the
+gapless hint, which is what an engine-driven change needed a living webview for while the
+list was frontend-side.
+
+OS integration is the same shape: the tray and the SMTC overlay (`os::media`) are fed by the
+state pump off the same snapshot diff — the track and the transport state, not the position.
+Both hop to the UI thread with `run_on_main_thread` because their native objects (`muda` menu
+items, the WinRT `SystemMediaTransportControls` obtained from the main window's HWND in
+`setup`) belong there. The overlay's timeline is re-synced once a second while playing, so a
+seek is picked up without a per-frame thread hop. Media-key presses arrive as SMTC button
+events and send to the engine or step the queue through the same helpers the tray uses.
+Files handed to the app by Explorer go through `os::open`: the first launch reads argv in
+`setup`, a second launch reads it from the single-instance callback, and both replace the queue
+through the same code path (`commands::play_paths`).
+
+Recently played is the history side of the same pump: `recent_tracks` (schema v7) keeps one row
+per path with the queue-row display fields and the last time it started, upserted on replay.
+The pump stamps that row when the engine starts a track and the Queue page's second tab reads
+the last 7 days of it; rows are only removed by the view's Clear command.
 
 ## Two windows
 
@@ -245,10 +265,11 @@ Four things follow from that split, and each is a thing that would otherwise be 
   webview only ever sees its own button; Alt+F4 and a close from the taskbar never reach it.
   Handling it there would make the button and the keyboard disagree.
 - **Each webview has its own copy of every store.** Engine state is fine — `player:state` is
-  a broadcast and both windows render the same snapshot from it. The *playlist* is not: only
-  the main window's copy holds the list being listened to, so Previous and Next from the mini
-  player and from the tray are relayed to that window as `player:control` rather than acted
-  on locally. Broadcast, they would advance two playlists and move the track twice.
+  a broadcast and both windows render the same snapshot from it. The *queue* is not a
+  webview store at all since phase 6: it lives in Rust, and Previous/Next from the mini
+  player and from the tray are queue commands, executed once, not relayed to a window.
+  The main window's `playlist` store is a rendering mirror of it, refreshed when the
+  track changes.
 - **A window that has just opened has been told nothing.** The pump skips a snapshot
   identical to the last one it sent, so the mini window seeds itself with `player_snapshot`
   on mount; without it a window opened while paused renders empty until something changes.
@@ -278,7 +299,18 @@ surface is the cover art, which has nothing to show through a Mica backing.
 - Right click belongs to the app. `src/lib/contextmenu.ts` cancels the webview's own menu in
   both documents; an element that wants a menu of its own handles `contextmenu` and gets the
   event either way. `data-native-menu` opts a subtree back into the platform's menu.
+  `ContextMenu.svelte` is what takes its place: an action list placed at the pointer, as
+  against `Menu.svelte` (a radio choice anchored to a button).
+- **A click in a library list selects; it does not play.** Browsing means moving through a
+  list, and a list that starts a song on every click makes the pointer dangerous — one stray
+  click on the way to the scrollbar cuts off what was playing. Playing is deliberate:
+  double-click, Enter, or Play from the right-click menu, which also carries add-to-playlist
+  and the song's tags. Selection is local to the list and marked differently from the playing
+  row; the two are usually different rows.
 - Only `transform` and `opacity` are animated; everything else drops frames in WebView2.
+- Transient confirmations and failures go through `stores/toast.svelte.ts` and the one
+  `ToastHost`, portalled above popups. Its colours, radii, elevation and durations are the
+  ordinary theme and skin tokens, so it needs no per-skin stylesheet.
 - Long lists are virtualized. A 50k-track library must scroll at 60 fps.
 
 ### Virtualization

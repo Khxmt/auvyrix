@@ -156,6 +156,26 @@ pub enum SeekStyleId {
     Pulse,
 }
 
+/// Where the player's queue pane sits when it is open.
+///
+/// Two placements for one pane, because the pane is a column of text and the
+/// two shapes of window want it differently: `Under` gives it the full width
+/// of the deck and all five of its columns, `Side` stands it on end against
+/// the nav rail, where it reads as a dock rather than as a band through the
+/// middle of the player. Which columns survive a narrow pane is the pane's own
+/// business — it measures itself, not the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueuePlacementId {
+    /// A wide band between the artwork and the title, the full width of the
+    /// deck.
+    #[default]
+    Under,
+    /// A portrait column down the left edge of the player, flush against the
+    /// nav rail, with the deck and its controls giving way beside it.
+    Side,
+}
+
 /// The appearance axes, as stored. Each field decodes leniently: a value this
 /// build does not recognise becomes the default rather than failing the parse
 /// and discarding the fields the user *did* set.
@@ -207,6 +227,25 @@ pub struct UiSettings {
     /// the track plays. Off by default; the square cover is what ships.
     #[serde(default)]
     pub footer_art_disc: bool,
+    /// Whether the full-screen player offers its queue pane — the collapsible
+    /// list of what is queued, as text in columns.
+    ///
+    /// Off by default: the player is a player, and it ships showing one track
+    /// at a time. With this off the pane's key is not in the header either,
+    /// which is the point of the setting — it decides whether the deck has a
+    /// list in it at all, not whether the list happens to be open. Whether an
+    /// offered pane is expanded is the player's own business for the length of
+    /// a session, and is not stored.
+    #[serde(default)]
+    pub player_queue_pane: bool,
+    /// Where that pane sits: a band under the artwork, or a portrait column
+    /// against the nav rail.
+    ///
+    /// Only means anything with [`player_queue_pane`](Self::player_queue_pane)
+    /// on — that field is whether the deck has a list in it, this one is where
+    /// the list goes — and `Under`, the band, is what the pane shipped as.
+    #[serde(default, deserialize_with = "lenient")]
+    pub queue_pane_placement: QueuePlacementId,
     /// Whether each icon in the nav rail and on the Settings screens takes a
     /// colour of its own rather than following the text around it.
     ///
@@ -574,6 +613,24 @@ pub struct StreamingSettings {
     pub show_servers: bool,
 }
 
+/// Playback modes, as the queue holds them (phase 6).
+///
+/// Persisted here rather than in the queue because they are preferences, not
+/// list state: the queue itself is session state, but whether the next list
+/// loops and whether it shuffles is a choice the user made once and expects
+/// to still hold next launch. The queue is seeded from this section at
+/// startup and writes back through its own setter, so the two cannot drift
+/// apart in the other direction either. Adding it does not bump `version`;
+/// a file written before it existed loads with repeat off and shuffle off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PlaybackSettings {
+    #[serde(default, deserialize_with = "lenient")]
+    pub repeat: crate::queue::RepeatMode,
+    /// Whether lists play in a shuffled order.
+    #[serde(default)]
+    pub shuffle: bool,
+}
+
 /// Root of the settings file.
 ///
 /// Not `Copy`: `LibrarySettings` owns a path. Handlers clone a snapshot and
@@ -602,6 +659,8 @@ pub struct Settings {
     pub streaming: StreamingSettings,
     #[serde(default)]
     pub dsp: DspSettings,
+    #[serde(default)]
+    pub playback: PlaybackSettings,
 }
 
 impl Default for Settings {
@@ -615,6 +674,7 @@ impl Default for Settings {
             lyrics: LyricsSettings::default(),
             streaming: StreamingSettings::default(),
             dsp: DspSettings::default(),
+            playback: PlaybackSettings::default(),
         }
     }
 }
@@ -789,6 +849,8 @@ mod tests {
                 art_hide_carousel: true,
                 seek_style: SeekStyleId::Pulse,
                 footer_art_disc: true,
+                player_queue_pane: true,
+                queue_pane_placement: QueuePlacementId::Side,
                 icon_colors: true,
                 pulse_breath_off: true,
                 accent: Some("#ff8800".to_string()),
@@ -847,6 +909,7 @@ mod tests {
                 replay_gain_preamp_db: 1.5,
                 replay_gain_prevent_clipping: false,
             },
+            playback: PlaybackSettings { repeat: crate::queue::RepeatMode::All, shuffle: true },
         };
 
         save_to(&path, &written).expect("saving");
@@ -938,6 +1001,12 @@ mod tests {
         assert!(!loaded.ui.art_hide_carousel, "the carousel is what the player ships with");
         assert_eq!(loaded.ui.seek_style, SeekStyleId::Plain, "the plain seek bar is the default");
         assert!(!loaded.ui.footer_art_disc, "the square cover is what the bar ships with");
+        assert!(!loaded.ui.player_queue_pane, "the deck ships without a queue list in it");
+        assert_eq!(
+            loaded.ui.queue_pane_placement,
+            QueuePlacementId::Under,
+            "the band under the artwork is where the pane shipped"
+        );
         assert!(!loaded.ui.icon_colors, "the rail ships monochrome");
         assert!(!loaded.ui.pulse_breath_off, "the mark ships lit and breathing");
         assert_eq!(loaded.ui.accent, None);
@@ -1260,5 +1329,28 @@ mod streaming_settings_tests {
         assert!(loaded.streaming.show_radio);
         assert!(!loaded.streaming.show_podcasts);
         assert!(loaded.streaming.show_servers);
+    }
+
+    #[test]
+    fn playback_modes_default_off_and_round_trip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+
+        // A file written before the section existed: modes off, not garbage.
+        fs::write(&path, r#"{"version":1}"#).expect("writing");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.playback.repeat, crate::queue::RepeatMode::Off);
+        assert!(!loaded.playback.shuffle);
+
+        // A stored choice is kept, and an unknown repeat spelling falls
+        // back to off rather than failing the whole file.
+        fs::write(&path, r#"{"version":1,"playback":{"repeat":"all","shuffle":true}}"#)
+            .expect("writing");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.playback.repeat, crate::queue::RepeatMode::All);
+        assert!(loaded.playback.shuffle);
+
+        fs::write(&path, r#"{"version":1,"playback":{"repeat":"forever"}}"#).expect("writing");
+        assert_eq!(load_from(&path).playback.repeat, crate::queue::RepeatMode::Off);
     }
 }

@@ -36,7 +36,7 @@
    *  after the playlist has already moved, so reading it first shows the
    *  previous track's cover for the frames in between. */
   const artworkId = $derived(
-    playlist.current?.artworkId ?? library.nowPlaying?.artwork_id ?? null
+    playlist.current?.artwork_id ?? library.nowPlaying?.artwork_id ?? null
   );
 
   let url = $state<string | null>(null);

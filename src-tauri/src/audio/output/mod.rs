@@ -175,6 +175,18 @@ pub trait AudioSink {
         false
     }
 
+    /// Friendly name of the device this sink has open, `None` when nothing
+    /// is open or the backend cannot name it.
+    ///
+    /// The device that answered, not the one that was requested: a sink opens
+    /// the system default when the configured id is gone, and the engine
+    /// falls back from exclusive to shared on the way. A UI that showed the
+    /// requested device would be most wrong exactly when the user is trying
+    /// to find out what happened.
+    fn device_name(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the render path has failed fatally since the last start.
     ///
     /// Checked by the engine on its tick, never on the callback. A WASAPI

@@ -27,6 +27,7 @@
   import type { LibraryTrack } from '../ipc';
   import { library } from '../stores/library.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { toast } from '../stores/toast.svelte';
   import { ui } from '../stores/ui.svelte';
 
   let path = $state(settings.lastFolder ?? '');
@@ -39,7 +40,6 @@
   let error = $state<string | null>(null);
   let truncated = $state(false);
   let adding = $state(false);
-  let addError = $state<string | null>(null);
   let picking = $state(false);
 
   /** Starting points, so the screen is navigable without a path typed into it:
@@ -47,10 +47,16 @@
    *  and the drives. The Rust side builds the list — it is the only side that
    *  can see the drives and the profile directory. */
   let places = $state<FolderPlace[]>([]);
-  /** Whether this build has a native folder picker. Read rather than assumed,
-   *  so a platform without one hides the button instead of offering a control
-   *  that can only report a failure. */
-  let pickerAvailable = $state(false);
+  /** Whether this build has a native folder picker.
+   *
+   *  Assumed, and only ever taken away. It is the one button in the path row,
+   *  so starting false rendered the row's fallback button for the frame before
+   *  the answer landed and then swapped it out underneath the pointer — a
+   *  reflow for a question `cfg!(windows)` already answers at compile time on
+   *  every build this ships as. A platform without a picker still loses the
+   *  button once the answer arrives, and the typed path keeps one of its own
+   *  in that case. */
+  let pickerAvailable = $state(true);
 
   /** Library rows for this directory, by lowercased path.
    *
@@ -97,7 +103,9 @@
       replay_track_gain: null,
       replay_track_peak: null,
       replay_album_gain: null,
-      replay_album_peak: null
+      replay_album_peak: null,
+      composer: '',
+      comment: ''
     };
   }
 
@@ -179,7 +187,6 @@
 
     loading = true;
     error = null;
-    addError = null;
     try {
       const listing = await ipc.listFolder(trimmed);
       entries = listing.entries;
@@ -212,13 +219,14 @@
   async function addToLibrary() {
     if (loadedPath === null) return;
     adding = true;
-    addError = null;
     try {
       await settings.addFolder(loadedPath);
       await library.loadFolder(loadedPath);
+      toast.success(`Added “${folderName || loadedPath}” to the library — indexing now`);
     } catch (e) {
       if (!(e instanceof IpcUnavailableError)) {
-        addError = String(e);
+        const message = `could not add the folder to the library: ${e instanceof Error ? e.message : String(e)}`;
+        toast.error(message);
         console.error('library_add_folder failed', e);
       }
     } finally {
@@ -348,14 +356,25 @@
       autocomplete="off"
       aria-label="Folder path"
     />
+    <!-- One button, not two. Enter submits this form by itself — a form whose
+         only field is a single text input does, with or without a submit
+         button to press — so a separate Open was a second accent control
+         competing with the dialog most people actually want, and between them
+         they squeezed the path field (the row's only `flex: 1` child, and the
+         only thing here that has to be read back) to almost nothing at the
+         minimum window width. Its label carries the row's busy state, which
+         was the one job Open was doing alone. -->
     {#if pickerAvailable}
-      <button type="button" class="pick" onclick={browse} disabled={picking || loading}>
-        {picking ? 'Choosing…' : 'Browse…'}
+      <button type="button" class="go" onclick={browse} disabled={picking || loading}>
+        {picking ? 'Choosing…' : loading ? 'Opening…' : 'Browse…'}
+      </button>
+    {:else}
+      <!-- No shell dialog on this platform: the typed path is the only way in,
+           so it keeps a button rather than relying on a key nothing names. -->
+      <button type="submit" class="go" disabled={loading || path.trim() === ''}>
+        {loading ? 'Opening…' : 'Open'}
       </button>
     {/if}
-    <button type="submit" class="go" disabled={loading || path.trim() === ''}>
-      {loading ? 'Opening…' : 'Open'}
-    </button>
   </form>
 
   {#if places.length > 0}
@@ -400,10 +419,6 @@
         {adding ? 'Adding…' : 'Add to library'}
       </button>
     </div>
-  {/if}
-
-  {#if addError}
-    <p class="error" role="alert">{addError}</p>
   {/if}
 
   <ScanStatus detail="Rows fill in as it runs." />
@@ -472,7 +487,7 @@
     {:else if entries.length === 0 && !loading}
       <div class="empty">
         <Icon name="folder" size={36} weight={1.4} />
-        <p>No folder open yet. Paste a path above and press Open.</p>
+        <p>No folder open yet. Paste a path above and press Enter.</p>
       </div>
     {:else if visible.length === 0}
       <div class="empty">
@@ -668,36 +683,6 @@
     color: var(--accent);
   }
 
-  .pick {
-    flex: none;
-    padding: 0 12px;
-    height: calc(var(--ctl-size) - 6px);
-    border: 1px solid var(--border);
-    border-radius: var(--r-sm);
-    color: var(--text-muted);
-    font-size: 12.5px;
-    font-weight: 500;
-    white-space: nowrap;
-    transition:
-      background var(--t-fast) var(--ease-out),
-      color var(--t-fast) var(--ease-out),
-      scale var(--t-fast) var(--ease-spring);
-  }
-
-  .pick:hover:not(:disabled) {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-
-  .pick:active:not(:disabled) {
-    scale: var(--press-scale);
-  }
-
-  .pick:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-
   .picker:focus-within,
   .search:focus-within {
     border-color: var(--accent);
@@ -726,6 +711,9 @@
     color: var(--on-accent);
     font-size: 12.5px;
     font-weight: 600;
+    /* Browse… / Choosing… / Opening… are three widths, and this does not
+       shrink; wrapping one would change the row's height as it loads. */
+    white-space: nowrap;
     transition: scale var(--t-fast) var(--ease-spring);
   }
 

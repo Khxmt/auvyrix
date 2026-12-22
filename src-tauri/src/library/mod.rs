@@ -169,6 +169,21 @@ impl Library {
         f(&conn)
     }
 
+    /// Run a write against the library: the same mutex as [`Self::query`],
+    /// but the closure gets `&mut Connection` because a transaction needs
+    /// it (rusqlite's `transaction()` takes `&mut self`). The scan worker
+    /// keeps its own connection regardless, so a playlist write never waits
+    /// on a scan — WAL plus the busy timeout arbitrate between them.
+    ///
+    /// [`Self::query`]: Self::query
+    pub fn write<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, db::DbError>,
+    ) -> Result<T, db::DbError> {
+        let mut conn = self.db.lock();
+        f(&mut conn)
+    }
+
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }

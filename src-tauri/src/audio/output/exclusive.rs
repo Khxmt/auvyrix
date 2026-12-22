@@ -61,6 +61,11 @@ pub struct ExclusiveSink {
     device_id: Option<String>,
     buffer_ms: u32,
     negotiated: Option<StreamFormat>,
+    /// Friendly name of the endpoint the render thread opened, resolved in
+    /// `start` once the device answered. Held here rather than looked up on
+    /// demand: `device_name` is read from the engine's publish path, which
+    /// runs per stream change, and COM enumeration is not free.
+    name: Option<String>,
     ctrl: Option<Sender<RenderCtrl>>,
     thread: Option<std::thread::JoinHandle<()>>,
     fatal: Arc<AtomicBool>,
@@ -73,6 +78,7 @@ impl ExclusiveSink {
             device_id,
             buffer_ms: buffer_ms.clamp(MIN_BUFFER_MS, MAX_BUFFER_MS),
             negotiated: None,
+            name: None,
             ctrl: None,
             thread: None,
             fatal: Arc::new(AtomicBool::new(false)),
@@ -110,6 +116,10 @@ impl AudioSink for ExclusiveSink {
                 self.ctrl = Some(ctrl_tx);
                 self.thread = Some(handle);
                 self.negotiated = Some(negotiated);
+                // After the device answered, not before: a configured id that
+                // no longer resolves fails the start, and naming it then would
+                // be naming a device that is not playing anything.
+                self.name = endpoint_name(self.device_id.as_deref());
                 Ok(negotiated)
             }
             Ok(Err(e)) => {
@@ -151,6 +161,7 @@ impl AudioSink for ExclusiveSink {
             let _ = handle.join();
         }
         self.negotiated = None;
+        self.name = None;
     }
 
     fn current_format(&self) -> Option<StreamFormat> {
@@ -166,6 +177,10 @@ impl AudioSink for ExclusiveSink {
 
     fn is_exclusive(&self) -> bool {
         self.negotiated.is_some()
+    }
+
+    fn device_name(&self) -> Option<String> {
+        self.name.clone()
     }
 
     fn poll_fatal(&self) -> bool {
@@ -220,6 +235,18 @@ pub fn list_devices_wasapi() -> Option<Vec<WasapiEndpoint>> {
         }
     }
     Some(out)
+}
+
+/// Friendly name of the endpoint an exclusive stream opened: the one `id`
+/// names, or the system default when the sink was configured without one.
+///
+/// `None` when COM enumeration is unavailable or the endpoint has gone, which
+/// the UI renders as "no device named" rather than as a guess.
+fn endpoint_name(id: Option<&str>) -> Option<String> {
+    match id {
+        Some(id) => resolve_friendly_name(id),
+        None => list_devices_wasapi()?.into_iter().find(|e| e.is_default).map(|e| e.name),
+    }
 }
 
 /// Friendly name for an endpoint ID, used to find the same device through

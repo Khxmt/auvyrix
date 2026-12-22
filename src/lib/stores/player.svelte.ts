@@ -64,6 +64,16 @@ class PlayerState {
    *  display fact, like `deviceRate`; exclusive is not bit-perfect. */
   exclusive = $state(false);
 
+  /** Friendly name of the device the engine actually opened, null when
+   *  nothing is open.
+   *
+   *  The device that answered, not the one in Settings: an exclusive attempt
+   *  a device refuses falls back to shared mode, and a configured device that
+   *  has been unplugged falls back to the system default. Reading the setting
+   *  instead would name the wrong device in exactly the cases a listener is
+   *  looking at this to understand. */
+  deviceName = $state<string | null>(null);
+
   /** ReplayGain the engine reports applying to the track being decoded, in
    *  decibels, or null when nothing is applied (mode off, or the file
    *  declares no gain for the mode). Written from the snapshot only — the
@@ -91,10 +101,6 @@ class PlayerState {
    *  invalidated. */
   private seekDeadline = 0;
 
-  /** Set while a stop was asked for, so the playlist can tell a user-initiated
-   *  stop from a track reaching its end. */
-  private stopRequested = false;
-
   readonly duration = $derived(this.track?.duration ?? 0);
   readonly displayPosition = $derived(this.scrubbing ?? this.seekPending ?? this.position);
   readonly progress = $derived(
@@ -112,16 +118,52 @@ class PlayerState {
     return t.bit_depth > 0 ? `${t.codec} ${t.bit_depth}/${khz}` : `${t.codec} ${khz}kHz`;
   });
 
+  /** "MP3 320 kbps": what the file was encoded at.
+   *
+   *  Falls back to [`formatLabel`] when the container declares no bitrate, so
+   *  a file lofty cannot measure still names its codec rather than going
+   *  blank. The number is the engine's, read from the file that is playing —
+   *  never size over duration, which counts tags and artwork as if they were
+   *  audio. */
+  readonly codecBitrateLabel = $derived.by(() => {
+    const t = this.track;
+    if (!t) return null;
+    return t.bitrate_kbps > 0 ? `${t.codec} ${t.bitrate_kbps} kbps` : this.formatLabel;
+  });
+
+  /** "16-bit · 44.1 kHz" for a lossless file, "48 kHz" for a lossy one —
+   *  what the samples in the file actually are. Depth is left out where it
+   *  would be a fiction: a lossy codec has no significant-bit count. */
+  readonly sourceFormatLabel = $derived.by(() => {
+    const t = this.track;
+    if (!t || t.sample_rate <= 0) return null;
+    const khz =
+      t.sample_rate % 1000 === 0 ? t.sample_rate / 1000 : (t.sample_rate / 1000).toFixed(1);
+    return t.bit_depth > 0 ? `${t.bit_depth}-bit · ${khz} kHz` : `${khz} kHz`;
+  });
+
+  /** "48 kHz" — the rate the output device was opened at, or null when
+   *  nothing is open. The device's rate, which is the track's only when
+   *  nothing resampled on the way. */
+  readonly deviceRateLabel = $derived.by(() => {
+    if (this.deviceRate <= 0) return null;
+    const khz =
+      this.deviceRate % 1000 === 0 ? this.deviceRate / 1000 : (this.deviceRate / 1000).toFixed(1);
+    return `${khz} kHz`;
+  });
+
   /** True when the mixer is converting the track's rate to the device's.
    *  Worth surfacing: it is the reason shared mode cannot be bit-perfect. */
   readonly resampling = $derived(
     this.track !== null && this.deviceRate > 0 && this.deviceRate !== this.track.sample_rate
   );
 
-  /** Apply one engine event. The only place playback truth enters the UI. */
-  applySnapshot(s: EngineSnapshot): { ended: boolean } {
-    const wasPlaying = this.state === 'playing' || this.state === 'buffering';
-
+  /** Apply one engine event. The only place playback truth enters the UI.
+   *
+   *  A track ending is not reported here any more: the Rust queue advances
+   *  from the same snapshots in the state pump, so the webview has nothing
+   *  to decide when playback stops — it only renders what followed. */
+  applySnapshot(s: EngineSnapshot) {
     // Stop holding a requested seek once the engine has acted on it — it
     // landed near the target, or playback moved on to something else, or it
     // has had long enough. Before the fields below are overwritten, because
@@ -142,17 +184,11 @@ class PlayerState {
     this.deviceRate = s.device_rate;
     this.deviceBits = s.device_bits;
     this.exclusive = s.exclusive;
+    this.deviceName = s.device_name ?? null;
     this.replayGainDb = s.replay_gain_db ?? null;
-
-    // A track that runs out leaves the engine stopped with nothing loaded. A
-    // user pressing Stop looks identical from here, so the request is flagged.
-    const ended = wasPlaying && s.state === 'stopped' && !this.stopRequested;
-    this.stopRequested = false;
-    return { ended };
   }
 
   load(path: string, play = true) {
-    this.stopRequested = false;
     this.seekPending = null;
     ipc.load(path, play).catch(ignoreOutsideTauri('player_load'));
   }
@@ -170,7 +206,6 @@ class PlayerState {
   }
 
   stop() {
-    this.stopRequested = true;
     this.seekPending = null;
     ipc.stop().catch(ignoreOutsideTauri('player_stop'));
   }
@@ -191,15 +226,6 @@ class PlayerState {
     this.seekPending = seconds;
     this.seekDeadline = performance.now() + SEEK_SETTLE_TIMEOUT_MS;
     ipc.seek(seconds).catch(ignoreOutsideTauri('player_seek'));
-  }
-
-  /** Name the file that follows the current one so the engine can pre-open its
-   *  decoder and cross the boundary without a gap. Null clears the hint.
-   *
-   *  A hint, not a queue: the engine uses it for the transition and nothing
-   *  else, and loading anything clears it. Phase 6 brings the real queue. */
-  setNext(path: string | null) {
-    ipc.setNext(path).catch(ignoreOutsideTauri('player_set_next'));
   }
 
   setVolume(volume: number) {

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-use crate::audio::engine::{Engine, EngineCommand, EngineSnapshot, OutputConfig};
+use crate::audio::engine::{Engine, EngineCommand, EngineSnapshot, OutputConfig, PlayState};
 use crate::audio::output::{self as output, DeviceInfo};
 use crate::library::db::{Album, LibraryStats, NamedGroup, Track};
 use crate::library::lyrics::{self, LyricsFetchOutcome, LyricsResult};
@@ -16,11 +16,11 @@ use crate::library::scanner::ScanProgress;
 use crate::library::{self, artwork, db, FolderListing, Library};
 use crate::os::effects::{self, WindowEffectStatus};
 use crate::os::{self, picker, tray};
+use crate::queue::{PlayQueue, QueueItem, QueueSnapshot, RepeatMode};
 use crate::settings::{
-    self, AudioSettings, DspSettings, LyricsSettings, MiniModeId, Settings, StreamingSettings,
-    UiSettings, WindowSettings,
+    self, AudioSettings, DspSettings, LyricsSettings, MiniModeId, PlaybackSettings, Settings,
+    StreamingSettings, UiSettings, WindowSettings,
 };
-use crate::PlayerControl;
 
 /// Rows one library *track* query may return. The UI pages; nothing needs 50k
 /// rows in one IPC payload, and serialising that many would jank the bridge.
@@ -306,6 +306,153 @@ pub fn lyrics_fetch_and_embed(
     lyrics::fetch_online(Path::new(&path), settings.embed_fetched, currently_loaded, &pending)
 }
 
+/// Show the shell's lyrics picker (for importing karaoke/LRC/SRT/text lyrics
+/// into the editor), starting at `start` when it names a real directory.
+/// Synchronous and owned like [`pick_image_file`]; picking grants nothing —
+/// `library_read_lyrics_file` re-validates the extension and bounds the read.
+#[tauri::command]
+pub fn pick_lyrics_file(
+    start: Option<String>,
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = &window;
+        None
+    };
+    picker::pick_lyrics_file(start.as_deref(), owner)
+}
+
+/// Extensions the lyrics editor imports: LRC (plain and word-timed karaoke),
+/// KRC, SRT subtitles, and plain text. Anything else is refused before a
+/// read, so an import can never become an arbitrary-file read.
+const LYRICS_IMPORT_EXTENSIONS: [&str; 4] = ["lrc", "krc", "srt", "txt"];
+
+/// Read an imported lyrics file, bounded to [`lyrics::MAX_LYRICS_BYTES`] and
+/// decoded the way sidecars are (lossy UTF-8, BOM dropped). The bound caps
+/// the read itself (`take`), as with `read_sidecar`, so a huge file costs
+/// one bounded read rather than a bounded substring of a huge one.
+fn read_lyrics_file(path: &Path) -> Result<String, String> {
+    let extension =
+        path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !LYRICS_IMPORT_EXTENSIONS.contains(&extension.as_str()) {
+        return Err(format!(
+            "'.{extension}' lyrics cannot be imported — use .lrc, .krc, .srt or .txt"
+        ));
+    }
+    if !path.is_file() {
+        return Err(format!("'{}' is not a file", path.display()));
+    }
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(lyrics::MAX_LYRICS_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(lyrics::decode(&bytes))
+}
+
+/// Write exported lyrics to the path the save dialog chose. The path is the
+/// user's own choice, made in that dialog; what is enforced here is the same
+/// size bound the readers apply, so an export can always be re-imported.
+fn write_lyrics_file(path: &Path, text: &str) -> Result<(), String> {
+    if text.len() as u64 > lyrics::MAX_LYRICS_BYTES {
+        return Err("those lyrics are too large to export".into());
+    }
+    std::fs::write(path, text).map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// Read a lyrics file for import into the editor. `async`: file I/O.
+#[tauri::command(async)]
+pub fn library_read_lyrics_file(path: String) -> Result<String, String> {
+    read_lyrics_file(Path::new(&path))
+}
+
+/// Write the editor’s lyrics out to a user-chosen file (export). `async`:
+/// file I/O.
+#[tauri::command(async)]
+pub fn library_write_lyrics_file(path: String, text: String) -> Result<(), String> {
+    write_lyrics_file(Path::new(&path), &text)
+}
+
+/// One file’s lyrics as the tag editor’s Lyrics tab reads them: the raw text
+/// (embedded tag first, then a `.lrc` sidecar), unparsed, so the editor can
+/// round-trip metadata tags and untimed lines the playback parser drops.
+/// `source` is `"embedded"`, `"sidecar"`, or `None` when neither exists —
+/// an outcome, not an error.
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddedLyricsInfo {
+    pub source: Option<String>,
+    pub text: Option<String>,
+}
+
+/// What a lyrics save did. `deferred` is true when the file is loaded for
+/// playback and the write waits in [`lyrics::PendingEmbeds`] for it to
+/// unload — the same deferral a fetched-lyrics save makes, for the same
+/// reason (rewriting a tag header under the decoder shifts the audio).
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddedLyricsOutcome {
+    pub deferred: bool,
+}
+
+fn embedded_or_sidecar(path: &Path) -> EmbeddedLyricsInfo {
+    if let Some(text) = crate::library::tags::embedded_lyrics(path) {
+        return EmbeddedLyricsInfo { source: Some("embedded".to_string()), text: Some(text) };
+    }
+    match lyrics::read_sidecar(path) {
+        Some(text) => EmbeddedLyricsInfo { source: Some("sidecar".to_string()), text: Some(text) },
+        None => EmbeddedLyricsInfo { source: None, text: None },
+    }
+}
+
+/// Read one file’s raw embedded (or sidecar) lyrics for the editor. `async`
+/// like `lyrics_scan`: file I/O, off the main thread.
+#[tauri::command(async)]
+pub fn library_embedded_lyrics(path: String) -> Result<EmbeddedLyricsInfo, String> {
+    let path = Path::new(&path);
+    if !path.is_file() {
+        return Err(format!("'{}' is not a file", path.display()));
+    }
+    Ok(embedded_or_sidecar(path))
+}
+
+/// Write the editor’s lyrics text into the file’s embedded lyrics tag.
+///
+/// Saving is always *into the file*: a sidecar the editor started from is
+/// copied in, not edited in place, so what the viewer shows afterwards is
+/// the file’s own. A loaded file defers through the same queue the
+/// fetched-lyrics path uses. Oversized text is rejected rather than written,
+/// at the same bound the readers apply, so a save can never produce a file
+/// this app would then refuse to read back.
+#[tauri::command(async)]
+pub fn library_update_embedded_lyrics(
+    path: String,
+    text: String,
+    engine: tauri::State<'_, Engine>,
+    pending: tauri::State<'_, lyrics::PendingEmbeds>,
+) -> Result<EmbeddedLyricsOutcome, String> {
+    let file_path = PathBuf::from(&path);
+    if !file_path.is_file() {
+        return Err(format!("'{}' is not a file", file_path.display()));
+    }
+    if text.len() as u64 > lyrics::MAX_LYRICS_BYTES {
+        return Err("those lyrics are too large to embed".into());
+    }
+    let loaded =
+        engine.snapshot().track.is_some_and(|track| track.path.eq_ignore_ascii_case(&path));
+    if loaded {
+        pending.queue(file_path, text);
+        Ok(EmbeddedLyricsOutcome { deferred: true })
+    } else {
+        crate::library::tags::write_embedded_lyrics(&file_path, &text)?;
+        Ok(EmbeddedLyricsOutcome { deferred: false })
+    }
+}
+
 /// Shrink to the mini player at `mode`, remembering the choice.
 ///
 /// `async` where its neighbours are sync, and that is a fix rather than a
@@ -344,16 +491,129 @@ pub fn tray_available(app: tauri::AppHandle) -> bool {
     tray::supported() && app.try_state::<tray::TrayHandles>().is_some()
 }
 
-/// Ask the main window to move to another track.
+/// Step the queue one track either way and play what it lands on.
 ///
-/// The mini player has its own webview and therefore its own copy of the
-/// frontend's playlist, which is empty — the list being listened to lives in
-/// the main window. So Previous and Next from the mini player are relayed to
-/// that window rather than acted on locally. Play, pause, seek and volume are
-/// not: those go straight to the engine, which knows what they mean.
-#[tauri::command]
-pub fn player_relay(action: PlayerControl, app: tauri::AppHandle) {
-    crate::relay_player_control(&app, action);
+/// Shared by the `queue_next`/`queue_previous` commands and by the tray menu
+/// (which has no webview to ask), so the restart rule — Previous a few
+/// seconds in means "start this again", ahead of any step back — is stated
+/// once. The queue lives in Rust since phase 6, so none of this needs a
+/// window alive.
+pub(crate) fn queue_step(app: &tauri::AppHandle, delta: i32) {
+    let Some(engine) = app.try_state::<Engine>() else { return };
+    let Some(queue) = app.try_state::<Mutex<PlayQueue>>() else { return };
+
+    if delta < 0 && engine.snapshot().position > 3.0 {
+        let _ = engine.send(EngineCommand::Seek(0.0));
+        return;
+    }
+
+    let mut queue = queue.lock();
+    let stepped = if delta < 0 { queue.previous() } else { queue.next_track() };
+    let Some(item) = stepped else { return };
+    if let Err(e) = engine.send(EngineCommand::Load { path: PathBuf::from(item.path), play: true })
+    {
+        tracing::warn!(error = %e, "queue step load did not reach the engine");
+        return;
+    }
+    arm_hint(&engine, &queue);
+}
+
+/// Tell the engine which file follows the queue's current track.
+fn arm_hint(engine: &Engine, queue: &PlayQueue) {
+    let _ = engine.send(EngineCommand::SetNext(queue.hint_path().map(PathBuf::from)));
+}
+
+/// Load `item` on the engine and arm the hint behind it.
+fn load_and_arm(engine: &Engine, queue: &PlayQueue, item: &QueueItem) -> Result<(), String> {
+    engine.send(EngineCommand::Load { path: PathBuf::from(&item.path), play: true })?;
+    arm_hint(engine, queue);
+    Ok(())
+}
+
+/// Start `item`, or carry on with it when the engine already holds that
+/// exact file.
+///
+/// What every "the user picked this row" path goes through. Choosing the
+/// track that is already playing means *play this*, not *play this from the
+/// beginning*: re-loading it would throw away the listener's position in a
+/// song they are in the middle of, which is the one thing a click on the row
+/// they are already hearing must not do. Paused, it resumes where it stopped.
+/// Stopped, or a different file, is an ordinary load.
+///
+/// `previous` deliberately does **not** come through here — "restart the
+/// track when more than three seconds in" is that button's whole job, and it
+/// seeks to zero itself (see [`queue_step`]).
+///
+/// The queue is still replaced around it, so the list the user clicked in is
+/// what plays next either way; only the decoder is left alone.
+fn play_or_resume(engine: &Engine, queue: &PlayQueue, item: &QueueItem) -> Result<(), String> {
+    let snapshot = engine.snapshot();
+    let holding = snapshot.track.as_ref().is_some_and(|track| same_file(&track.path, &item.path));
+    if holding && snapshot.state != PlayState::Stopped {
+        if snapshot.state == PlayState::Paused {
+            engine.send(EngineCommand::Play)?;
+        }
+        // The queue around it may be new, so the gapless hint is re-armed
+        // even when the decoder is untouched.
+        arm_hint(engine, queue);
+        return Ok(());
+    }
+    load_and_arm(engine, queue, item)
+}
+
+/// Whether two paths name the same file.
+///
+/// Windows filesystems are case-insensitive, and the two strings reach here
+/// from different places — one from a SQLite row written by the scanner, the
+/// other from the engine's own snapshot — so a difference in case must not
+/// read as a different song and restart it. Compared as paths as well, which
+/// settles separator spelling.
+fn same_file(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || Path::new(a) == Path::new(b)
+}
+
+/// Persist the queue's repeat/shuffle modes into the settings file.
+///
+/// The modes are preferences, so they outlive the session list. Cloned out
+/// from under both locks before any file I/O, like every settings writer.
+fn persist_modes(
+    app: &tauri::AppHandle,
+    settings: &Mutex<Settings>,
+    queue: &PlayQueue,
+) -> Result<(), String> {
+    let snapshot = {
+        let mut stored = settings.lock();
+        stored.playback = PlaybackSettings { repeat: queue.repeat(), shuffle: queue.shuffle() };
+        stored.clone()
+    };
+    settings::save(app, &snapshot).map_err(|e| e.to_string())
+}
+
+fn as_playlist_track(item: &QueueItem) -> db::PlaylistTrack {
+    db::PlaylistTrack {
+        path: item.path.clone(),
+        title: item.title.clone(),
+        subtitle: item.subtitle.clone(),
+        artwork_id: item.artwork_id.clone(),
+        duration: item.duration,
+    }
+}
+
+fn as_queue_item(track: &db::PlaylistTrack) -> QueueItem {
+    QueueItem {
+        path: track.path.clone(),
+        title: track.title.clone(),
+        subtitle: track.subtitle.clone(),
+        artwork_id: track.artwork_id.clone(),
+        duration: track.duration,
+    }
+}
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 // --- playback -------------------------------------------------------------
@@ -388,8 +648,58 @@ pub fn player_toggle(engine: tauri::State<'_, Engine>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn player_stop(engine: tauri::State<'_, Engine>) -> Result<(), String> {
+pub fn player_stop(app: tauri::AppHandle, engine: tauri::State<'_, Engine>) -> Result<(), String> {
+    // Recorded before the stop is sent, so the state pump reads the coming
+    // stopped snapshot as the user's stop rather than the track's end -
+    // the two are identical snapshots and this flag is the only difference.
+    request_stop(&app);
     engine.send(EngineCommand::Stop)
+}
+
+/// Record a user-requested stop on the queue. Shared by the IPC command and
+/// the media overlay's Stop key so both reach the state pump the same way.
+pub(crate) fn request_stop(app: &tauri::AppHandle) {
+    if let Some(queue) = app.try_state::<Mutex<PlayQueue>>() {
+        queue.lock().note_stop_requested();
+    }
+}
+
+/// Play `paths` as a fresh queue, starting with the first.
+///
+/// The route Windows uses for file associations and "Open with": the queue is
+/// replaced the same way clicking a track in a list replaces it, and the
+/// item carries the file name until the engine's tag read supplies the real
+/// metadata to the UI. The queue's repeat mode is kept; shuffle, if on,
+/// permutes the list in [`crate::queue::PlayQueue::play_list`] the same way it
+/// does for any list.
+pub(crate) fn play_paths(app: &tauri::AppHandle, paths: &[PathBuf]) -> Result<(), String> {
+    let Some(engine) = app.try_state::<Engine>() else {
+        return Err("the engine is not running".into());
+    };
+    let Some(queue_state) = app.try_state::<Mutex<PlayQueue>>() else {
+        return Err("the queue is not ready".into());
+    };
+    let items: Vec<QueueItem> = paths
+        .iter()
+        .map(|path| QueueItem {
+            path: path.to_string_lossy().into_owned(),
+            title: path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            subtitle: String::new(),
+            artwork_id: None,
+            // Unknown until the engine opens it; zero is the queue's own
+            // "not known without decoding" value.
+            duration: 0.0,
+        })
+        .collect();
+    let source = if items.len() == 1 { "Opened file" } else { "Opened files" }.to_string();
+    let mut queue = queue_state.lock();
+    if let Some(item) = queue.play_list(source, items, 0, false) {
+        load_and_arm(engine.inner(), &queue, &item)?;
+    }
+    Ok(())
 }
 
 /// Seek to an absolute position in seconds.
@@ -404,16 +714,440 @@ pub fn player_set_volume(volume: f32, engine: tauri::State<'_, Engine>) -> Resul
     engine.send(EngineCommand::SetVolume(volume))
 }
 
-/// Name the track after the current one, for a gapless transition.
-///
-/// The engine pre-opens its decoder now so the boundary is seamless; the
-/// queue proper is phase 6, this is only the hint.
+/// The queue as it stands, for the first render and whenever a surface
+/// needs to catch up with a change another surface made.
 #[tauri::command]
-pub fn player_set_next(
-    path: Option<String>,
+pub fn queue_state(state: tauri::State<'_, Mutex<PlayQueue>>) -> QueueSnapshot {
+    state.lock().snapshot()
+}
+
+/// Replace the queue with `items` and start it at `index` — what playing a
+/// track from a list does. Returns the queue after the change, loaded and
+/// with its gapless hint armed, so the caller renders from the answer
+/// rather than predicting it.
+///
+/// Starting on the file the engine is already holding continues it rather
+/// than restarting it — see [`play_or_resume`].
+#[tauri::command]
+pub fn queue_play_list(
+    source: String,
+    items: Vec<QueueItem>,
+    index: usize,
+    already_shuffled: Option<bool>,
     engine: tauri::State<'_, Engine>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> Result<QueueSnapshot, String> {
+    let mut queue = state.lock();
+    let loaded = queue.play_list(source, items, index, already_shuffled.unwrap_or(false));
+    if let Some(item) = &loaded {
+        play_or_resume(&engine, &queue, item)?;
+    }
+    Ok(queue.snapshot())
+}
+
+/// Play the track at a queue position. Picking the row that is already
+/// playing continues it — see [`play_or_resume`].
+#[tauri::command]
+pub fn queue_play_at(
+    index: i32,
+    engine: tauri::State<'_, Engine>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> Result<QueueSnapshot, String> {
+    let mut queue = state.lock();
+    if let Some(item) = queue.play_at(index) {
+        play_or_resume(&engine, &queue, &item)?;
+    }
+    Ok(queue.snapshot())
+}
+
+/// The next track in the queue. No-op at the end of a non-looping queue.
+#[tauri::command]
+pub fn queue_next(app: tauri::AppHandle) -> Result<QueueSnapshot, String> {
+    queue_step(&app, 1);
+    let state = app.state::<Mutex<PlayQueue>>();
+    let snapshot = state.lock().snapshot();
+    Ok(snapshot)
+}
+
+/// The previous track — or the current one restarted, a few seconds in.
+#[tauri::command]
+pub fn queue_previous(app: tauri::AppHandle) -> Result<QueueSnapshot, String> {
+    queue_step(&app, -1);
+    let state = app.state::<Mutex<PlayQueue>>();
+    let snapshot = state.lock().snapshot();
+    Ok(snapshot)
+}
+
+/// Refresh one path’s display fields in the queue after a tag edit, and
+/// return the queue. What the main player’s ⋯ editor calls on save, so the
+/// rows copied from the edited file — above all the cover the player paints
+/// — stop showing the pre-edit values. Order and position are untouched.
+#[tauri::command]
+pub fn queue_update_item(
+    path: String,
+    title: String,
+    subtitle: String,
+    artwork_id: Option<String>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> QueueSnapshot {
+    let mut queue = state.lock();
+    queue.update_item(&path, &title, &subtitle, artwork_id);
+    queue.snapshot()
+}
+
+/// Replace the queue without disturbing playback, re-pointing it at
+/// whatever the engine is playing.
+#[tauri::command]
+pub fn queue_set_list(
+    source: String,
+    items: Vec<QueueItem>,
+    engine: tauri::State<'_, Engine>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> Result<QueueSnapshot, String> {
+    let playing = engine.snapshot().track.map(|t| t.path);
+    let mut queue = state.lock();
+    queue.set_items(source, items, playing.as_deref());
+    arm_hint(&engine, &queue);
+    Ok(queue.snapshot())
+}
+
+/// Append tracks to the queue.
+#[tauri::command]
+pub fn queue_enqueue(
+    items: Vec<QueueItem>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> QueueSnapshot {
+    let mut queue = state.lock();
+    queue.enqueue(items);
+    queue.snapshot()
+}
+
+/// Remove a track from the queue by play position.
+#[tauri::command]
+pub fn queue_remove(
+    index: i32,
+    engine: tauri::State<'_, Engine>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> QueueSnapshot {
+    let mut queue = state.lock();
+    queue.remove_at(index);
+    arm_hint(&engine, &queue);
+    queue.snapshot()
+}
+
+/// Move a track to a new play position.
+#[tauri::command]
+pub fn queue_move(
+    from: i32,
+    to: i32,
+    engine: tauri::State<'_, Engine>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> QueueSnapshot {
+    let mut queue = state.lock();
+    queue.move_to(from, to);
+    arm_hint(&engine, &queue);
+    queue.snapshot()
+}
+
+/// Empty the queue. Playback continues, untracked; the hint is cleared.
+#[tauri::command]
+pub fn queue_clear(
+    engine: tauri::State<'_, Engine>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> QueueSnapshot {
+    let mut queue = state.lock();
+    queue.clear();
+    let _ = engine.send(EngineCommand::SetNext(None));
+    queue.snapshot()
+}
+
+/// Set the repeat mode, persist it, and re-arm the hint it changes.
+#[tauri::command]
+pub fn queue_set_repeat(
+    repeat: RepeatMode,
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, Engine>,
+    settings: tauri::State<'_, Mutex<Settings>>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> Result<QueueSnapshot, String> {
+    let snapshot = {
+        let mut queue = state.lock();
+        queue.set_repeat(repeat);
+        arm_hint(&engine, &queue);
+        let snapshot = queue.snapshot();
+        persist_modes(&app, &settings, &queue)?;
+        snapshot
+    };
+    Ok(snapshot)
+}
+
+/// Turn shuffle on or off over the queue that is playing. Persisted like
+/// repeat: a mode is a preference, not list state.
+#[tauri::command]
+pub fn queue_set_shuffle(
+    shuffle: bool,
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, Engine>,
+    settings: tauri::State<'_, Mutex<Settings>>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> Result<QueueSnapshot, String> {
+    let playing = engine.snapshot().track.map(|t| t.path);
+    let mut queue = state.lock();
+    queue.set_shuffle(shuffle, playing.as_deref());
+    arm_hint(&engine, &queue);
+    let snapshot = queue.snapshot();
+    persist_modes(&app, &settings, &queue)?;
+    Ok(snapshot)
+}
+
+// --- playlists --------------------------------------------------------------
+//
+// Saved playlists (schema v6). Handlers stay thin: the SQL lives in
+// `library::db`, the file formats in `crate::queue`, and these only
+// translate between the two and the queue.
+
+#[tauri::command]
+pub fn playlist_list(
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<db::PlaylistSummary>, String> {
+    library.query(db::list_playlists).map_err(|e| e.to_string())
+}
+
+/// Save `items` as a new playlist. Returns the new playlist's id.
+#[tauri::command]
+pub fn playlist_create(
+    name: String,
+    items: Vec<QueueItem>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<i64, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("a playlist needs a name".into());
+    }
+    let tracks: Vec<db::PlaylistTrack> = items.iter().map(as_playlist_track).collect();
+    let now = now_seconds();
+    library.write(|conn| db::create_playlist(conn, name, &tracks, now)).map_err(|e| e.to_string())
+}
+
+/// A playlist's tracks in their saved order.
+#[tauri::command]
+pub fn playlist_tracks(
+    id: i64,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<db::PlaylistTrack>, String> {
+    library.query(|conn| db::playlist_tracks(conn, id)).map_err(|e| e.to_string())
+}
+
+/// Up to `limit` artwork keys for a saved playlist, drawn at random from the
+/// covers its songs carry. Defaults to 9 (a 3x3 grid mosaic) and is capped so
+/// a large playlist never serialises more than the thumbnails need.
+#[tauri::command]
+pub fn playlist_artworks(
+    id: i64,
+    limit: Option<usize>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<String>, String> {
+    const MAX_ARTWORKS: usize = 64;
+    let limit = limit.unwrap_or(9).clamp(1, MAX_ARTWORKS);
+    library.query(|conn| db::playlist_artworks(conn, id, limit)).map_err(|e| e.to_string())
+}
+
+/// Append tracks to a saved playlist.
+#[tauri::command]
+pub fn playlist_add(
+    id: i64,
+    items: Vec<QueueItem>,
+    library: tauri::State<'_, Arc<Library>>,
 ) -> Result<(), String> {
-    engine.send(EngineCommand::SetNext(path.map(PathBuf::from)))
+    let tracks: Vec<db::PlaylistTrack> = items.iter().map(as_playlist_track).collect();
+    let now = now_seconds();
+    library.write(|conn| db::add_to_playlist(conn, id, &tracks, now)).map_err(|e| e.to_string())
+}
+
+/// Delete one entry from a playlist, renumbering the rest. Returns the new
+/// saved order so the editor renders what Rust stored.
+#[tauri::command]
+pub fn playlist_remove_track(
+    id: i64,
+    position: i64,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<db::PlaylistTrack>, String> {
+    let now = now_seconds();
+    library
+        .write(|conn| db::remove_playlist_track(conn, id, position, now))
+        .map_err(|e| e.to_string())
+}
+
+/// Move one entry to a new position in a playlist's saved order.
+#[tauri::command]
+pub fn playlist_move_track(
+    id: i64,
+    from: i64,
+    to: i64,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<db::PlaylistTrack>, String> {
+    let now = now_seconds();
+    library
+        .write(|conn| db::move_playlist_track(conn, id, from, to, now))
+        .map_err(|e| e.to_string())
+}
+
+/// Sort a playlist's songs by title, artist or length and persist that order.
+#[tauri::command]
+pub fn playlist_sort_tracks(
+    id: i64,
+    sort: String,
+    desc: Option<bool>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<db::PlaylistTrack>, String> {
+    let sort =
+        db::PlaylistSort::parse(&sort).ok_or_else(|| format!("unknown playlist sort: {sort}"))?;
+    let now = now_seconds();
+    library
+        .write(|conn| db::sort_playlist_tracks(conn, id, sort, desc.unwrap_or(false), now))
+        .map_err(|e| e.to_string())
+}
+
+/// Delete a saved playlist and its tracks.
+#[tauri::command]
+pub fn playlist_delete(id: i64, library: tauri::State<'_, Arc<Library>>) -> Result<(), String> {
+    library.query(|conn| db::delete_playlist(conn, id)).map_err(|e| e.to_string())
+}
+
+/// Play a saved playlist as the queue, starting at `index` (0 by default).
+#[tauri::command]
+pub fn playlist_play(
+    id: i64,
+    index: Option<usize>,
+    engine: tauri::State<'_, Engine>,
+    library: tauri::State<'_, Arc<Library>>,
+    state: tauri::State<'_, Mutex<PlayQueue>>,
+) -> Result<QueueSnapshot, String> {
+    let (name, tracks) = library
+        .query(|conn| {
+            let name = db::playlist_name(conn, id)?;
+            let tracks = db::playlist_tracks(conn, id)?;
+            Ok((name, tracks))
+        })
+        .map_err(|e| e.to_string())?;
+    let Some(name) = name else {
+        return Err("that playlist no longer exists".into());
+    };
+    if tracks.is_empty() {
+        return Err("that playlist is empty".into());
+    }
+    let items: Vec<QueueItem> = tracks.iter().map(as_queue_item).collect();
+    let mut queue = state.lock();
+    let loaded = queue.play_list(name, items, index.unwrap_or(0), false);
+    if let Some(item) = &loaded {
+        play_or_resume(&engine, &queue, item)?;
+    }
+    Ok(queue.snapshot())
+}
+
+/// Import an m3u/pls file as a new saved playlist, named after the file.
+/// Returns the new playlist's summary.
+#[tauri::command]
+pub fn playlist_import_file(
+    path: String,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<db::PlaylistSummary, String> {
+    let file = Path::new(&path);
+    let items = crate::queue::read_playlist_file(file)?;
+    let name = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Imported playlist")
+        .to_string();
+    let tracks: Vec<db::PlaylistTrack> = items.iter().map(as_playlist_track).collect();
+    let now = now_seconds();
+    let id = library
+        .write(|conn| db::create_playlist(conn, &name, &tracks, now))
+        .map_err(|e| e.to_string())?;
+    let summaries = library.query(db::list_playlists).map_err(|e| e.to_string())?;
+    summaries
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "the imported playlist could not be read back".into())
+}
+
+/// Write a saved playlist out as an m3u/pls file (by the path's extension).
+#[tauri::command]
+pub fn playlist_export(
+    id: i64,
+    path: String,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    let tracks = library.query(|conn| db::playlist_tracks(conn, id)).map_err(|e| e.to_string())?;
+    let items: Vec<QueueItem> = tracks.iter().map(as_queue_item).collect();
+    crate::queue::write_playlist_file(Path::new(&path), &items)
+}
+
+/// Write the current queue out as an m3u/pls file.
+#[tauri::command]
+pub fn queue_export(path: String, state: tauri::State<'_, Mutex<PlayQueue>>) -> Result<(), String> {
+    let snapshot = state.lock().snapshot();
+    crate::queue::write_playlist_file(Path::new(&path), &snapshot.items)
+}
+
+// --- recently played --------------------------------------------------------
+//
+// History of what the engine has played (schema v7). The state pump records a
+// row when a track actually starts — never the webview — so playback with no
+// window up (tray, mini player) is remembered too, and the tab renders facts
+// rather than what the UI happened to click.
+
+/// How far back the Recently played tab looks. Older rows stay stored; this is
+/// the window, not a pruning rule.
+const RECENT_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Upper bound on one history read. A week of normal listening is well under
+/// this; a machine left looping on repeat stays bounded.
+const RECENT_LIMIT: i64 = 500;
+
+#[tauri::command]
+pub fn recent_list(
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<db::RecentTrack>, String> {
+    let since = now_seconds() - RECENT_WINDOW_SECS;
+    library
+        .query(|conn| db::list_recent_tracks(conn, since, RECENT_LIMIT))
+        .map_err(|e| e.to_string())
+}
+
+/// Forget the whole played history. The only thing that removes rows.
+#[tauri::command]
+pub fn recent_clear(library: tauri::State<'_, Arc<Library>>) -> Result<(), String> {
+    library.query(db::clear_recent_tracks).map_err(|e| e.to_string())
+}
+
+/// Remember that the engine started playing the snapshot's track. Called by
+/// the state pump once per track start; a failure is logged and never reaches
+/// playback. Artwork comes from the library row for the path when there is
+/// one, because the engine snapshot carries no cover key.
+pub(crate) fn record_played(app: &tauri::AppHandle, snapshot: &EngineSnapshot) {
+    let Some(track) = snapshot.track.as_ref() else { return };
+    let Some(library) = app.try_state::<Arc<Library>>() else { return };
+    let now = now_seconds();
+    let duration = if snapshot.duration > 0.0 { snapshot.duration } else { track.duration };
+    let result = library.write(|conn| {
+        let artwork_id = db::track_by_path(conn, &track.path)?.and_then(|t| t.artwork_id);
+        db::record_recent(
+            conn,
+            &db::RecentTrack {
+                path: track.path.clone(),
+                title: track.title.clone(),
+                subtitle: track.artist.clone(),
+                artwork_id,
+                duration,
+                played_at: now,
+            },
+        )
+    });
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "could not record the played track");
+    }
 }
 
 /// Current engine state, for the initial render before the first event lands.
@@ -475,6 +1209,48 @@ pub fn pick_folder(
 /// would only ever report a failure.
 #[tauri::command]
 pub fn folder_picker_available() -> bool {
+    picker::available()
+}
+
+/// Show the shell's file picker (playlist formats) and return what was
+/// chosen. Synchronous on purpose, like [`pick_folder`] and for the same
+/// reason: a COM modal dialog belongs on the thread that owns the window.
+#[tauri::command]
+pub fn pick_file(
+    start: Option<String>,
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = &window;
+        None
+    };
+    picker::pick_file(start.as_deref(), owner)
+}
+
+/// Show the shell's save dialog with `name` pre-filled. Synchronous, like
+/// [`pick_file`].
+#[tauri::command]
+pub fn pick_save_file(
+    name: String,
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = &window;
+        None
+    };
+    picker::pick_save_file(&name, owner)
+}
+
+/// Whether this build has a file picker — the same shell dialogs as the
+/// folder picker, so the same answer.
+#[tauri::command]
+pub fn file_picker_available() -> bool {
     picker::available()
 }
 
@@ -878,6 +1654,22 @@ pub fn library_track(
     library.query(|conn| db::track_by_path(conn, &path)).map_err(|e| e.to_string())
 }
 
+/// The library's rows for a set of paths, for the callers that need facts a
+/// queue row does not carry.
+///
+/// The player's queue pane: the queue holds a title, an artist and a duration
+/// per row, copied when the list was played, and the pane also shows the album
+/// and the year, which only the library has. Paths the scanner has never seen
+/// are missing from the answer rather than null in it, and the caller matches
+/// what came back to its own list by path.
+#[tauri::command]
+pub fn library_tracks_by_paths(
+    paths: Vec<String>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<Track>, String> {
+    library.query(|conn| db::tracks_by_paths(conn, &paths)).map_err(|e| e.to_string())
+}
+
 /// The library's rows for one directory, in disc and track order.
 ///
 /// What the Folders view lists once a folder is indexed: real titles, artists
@@ -916,6 +1708,754 @@ pub fn library_search(
 ) -> Result<Vec<Track>, String> {
     let (limit, _) = page(limit, None);
     library.query(|conn| db::search(conn, &query, limit)).map_err(|e| e.to_string())
+}
+
+/// Show the shell's image picker (for the tag editor's cover art), starting
+/// at `start` when it names a real directory. Synchronous and owned like
+/// [`pick_file`], for the same COM thread-affinity reasons. Picking grants
+/// nothing: `library_update_tags` re-validates the chosen file (size and
+/// decodability) before embedding it.
+#[tauri::command]
+pub fn pick_image_file(
+    start: Option<String>,
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = &window;
+        None
+    };
+    picker::pick_image_file(start.as_deref(), owner)
+}
+
+/// One file’s editable tags, as the main player’s ⋯ editor reads and writes
+/// them. `directory` is the file’s parent folder, shown read-only: moving a
+/// file is a filesystem operation on a path the queue, the database and the
+/// decoder all key on, not a tag edit, so the editor never offers it. `deferred`
+/// is true only in a save result whose file write is queued until the playing
+/// file unloads (see [`library::tags::PendingTagWrites`]).
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackTagInfo {
+    pub path: String,
+    pub directory: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub genre: String,
+    pub composer: String,
+    pub comment: String,
+    pub year: Option<i64>,
+    pub track_no: Option<i64>,
+    pub disc_no: Option<i64>,
+    pub artwork_id: Option<String>,
+    pub has_art: bool,
+    pub deferred: bool,
+}
+
+/// The tag editor’s save payload. Text fields are the whole new value (empty
+/// clears); numeric fields are null when cleared. `art_action` is `"keep"`,
+/// `"remove"` or `"replace"` — for the last, `art_path` names a picked image
+/// file, or `art_key` names an already-cached preview (from the auto art
+/// search), whose cached thumbnail bytes are embedded instead.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrackTagEdits {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub genre: String,
+    pub composer: String,
+    pub comment: String,
+    pub year: Option<i64>,
+    pub track_no: Option<i64>,
+    pub disc_no: Option<i64>,
+    pub art_action: String,
+    pub art_path: Option<String>,
+    pub art_key: Option<String>,
+}
+
+fn tag_info(
+    path: &Path,
+    tags: &library::tags::TrackTags,
+    artwork_id: Option<String>,
+    deferred: bool,
+) -> TrackTagInfo {
+    TrackTagInfo {
+        path: path.display().to_string(),
+        directory: path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        title: tags.title.clone().unwrap_or_else(|| library::tags::title_from_path(path)),
+        artist: tags.artist.clone().unwrap_or_default(),
+        album: tags.album.clone().unwrap_or_default(),
+        album_artist: tags.album_artist.clone().unwrap_or_default(),
+        genre: tags.genre.clone().unwrap_or_default(),
+        composer: tags.composer.clone().unwrap_or_default(),
+        comment: tags.comment.clone().unwrap_or_default(),
+        year: tags.year,
+        track_no: tags.track_no,
+        disc_no: tags.disc_no,
+        has_art: tags.art.is_some() || artwork_id.is_some(),
+        artwork_id,
+        deferred,
+    }
+}
+
+/// Read one file’s tags for the tag editor: the file itself first, with the
+/// library row supplying only the cover key. Reading the file (rather than
+/// the row) means an unscanned file still opens with its real tags, and a
+/// scanned one shows composer/comment even before the rescan that `TAG_REV`
+/// 4 implies has run.
+///
+/// `async` like the lyrics scan: this is file I/O, kept off the main thread.
+#[tauri::command(async)]
+pub fn library_track_tags(
+    path: String,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<TrackTagInfo, String> {
+    let path = Path::new(&path);
+    if !path.is_file() {
+        return Err(format!("'{}' is not a file", path.display()));
+    }
+    let tags = library::tags::read(path);
+    let artwork_id = library
+        .query(|conn| db::track_by_path(conn, &path.to_string_lossy()))
+        .map_err(|e| e.to_string())?
+        .and_then(|track| track.artwork_id);
+    Ok(tag_info(path, &tags, artwork_id, false))
+}
+
+/// Save the tag editor’s values into one file, and into its library row when
+/// it has one.
+///
+/// The file write comes first when the file is not loaded, so a format that
+/// cannot hold a field fails the save with the database untouched. A file
+/// that *is* loaded (the usual case: the editor edits what is playing) defers
+/// its rewrite to [`library::tags::PendingTagWrites`] — the database updates
+/// at once and the result says so via `deferred` — because rewriting a tag
+/// header under the streaming decoder would shift the audio under it. The
+/// chosen cover is cached now either way, so the new art shows immediately;
+/// the pending write carries the bytes, not a path that may not survive.
+///
+/// `async` like the lyrics fetch: file rewrite plus thumbnailing is seconds
+/// of I/O on a large FLAC, none of it for the main thread.
+#[tauri::command(async)]
+pub fn library_update_tags(
+    path: String,
+    edits: TrackTagEdits,
+    library: tauri::State<'_, Arc<Library>>,
+    engine: tauri::State<'_, Engine>,
+    pending: tauri::State<'_, library::tags::PendingTagWrites>,
+) -> Result<TrackTagInfo, String> {
+    let file_path = PathBuf::from(&path);
+    if !file_path.is_file() {
+        return Err(format!("'{}' is not a file", file_path.display()));
+    }
+
+    let existing =
+        library.query(|conn| db::track_by_path(conn, &path)).map_err(|e| e.to_string())?;
+
+    // Resolve the cover first: its bytes must be valid (and cached) before
+    // anything — file, database, or pending queue — changes.
+    let (art, artwork_id) = match edits.art_action.as_str() {
+        "keep" => {
+            (library::tags::ArtEdit::Keep, existing.as_ref().and_then(|t| t.artwork_id.clone()))
+        }
+        "remove" => {
+            let fallback = library::artwork::folder_art(&file_path)
+                .and_then(|bytes| artwork::cache_thumbnail(library.cache_dir(), &bytes));
+            (library::tags::ArtEdit::Remove, fallback)
+        }
+        "replace" => {
+            if let Some(art_key) = edits.art_key.as_deref().filter(|key| !key.is_empty()) {
+                // A staged preview (auto art search): embed the cached
+                // thumbnail bytes under the key they were cached with. The
+                // key is validated as a bare cache key by `thumbnail_path`,
+                // so nothing the webview sends can name a path.
+                let cached = artwork::thumbnail_path(library.cache_dir(), art_key)
+                    .ok_or_else(|| "that preview image is no longer cached".to_string())?;
+                let bytes = std::fs::read(&cached)
+                    .map_err(|e| format!("reading {}: {e}", cached.display()))?;
+                (library::tags::ArtEdit::Replace(bytes), Some(art_key.to_string()))
+            } else {
+                let art_path = edits
+                    .art_path
+                    .as_deref()
+                    .ok_or_else(|| "no image was chosen for the new cover art".to_string())?;
+                let art_file = Path::new(art_path);
+                let len = std::fs::metadata(art_file).map(|m| m.len()).unwrap_or(u64::MAX);
+                if len > library::tags::MAX_ART_BYTES as u64 {
+                    return Err("that image is too large to embed as cover art".into());
+                }
+                let bytes = std::fs::read(art_file)
+                    .map_err(|e| format!("reading {}: {e}", art_file.display()))?;
+                let key = artwork::cache_thumbnail(library.cache_dir(), &bytes)
+                    .ok_or_else(|| "that image cannot be used as cover art".to_string())?;
+                (library::tags::ArtEdit::Replace(bytes), Some(key))
+            }
+        }
+        other => return Err(format!("unknown cover-art action: {other}")),
+    };
+
+    let edited = library::tags::EditedTags {
+        title: edits.title,
+        artist: edits.artist,
+        album: edits.album,
+        album_artist: edits.album_artist,
+        genre: edits.genre,
+        composer: edits.composer,
+        comment: edits.comment,
+        year: edits.year,
+        track_no: edits.track_no,
+        track_total: existing.as_ref().and_then(|t| t.track_total),
+        disc_no: edits.disc_no,
+        disc_total: existing.as_ref().and_then(|t| t.disc_total),
+        art,
+    }
+    .sanitized();
+    edited.validate()?;
+
+    let loaded =
+        engine.snapshot().track.is_some_and(|track| track.path.eq_ignore_ascii_case(&path));
+    if loaded {
+        pending.queue(file_path.clone(), edited.clone());
+    } else {
+        library::tags::write_tags(&file_path, &edited)?;
+    }
+
+    if existing.is_some() {
+        library
+            .write(|conn| db::update_tags(conn, &path, &edited, artwork_id.as_deref()))
+            .map_err(|e| e.to_string())?;
+    }
+
+    if loaded {
+        let tags = library::tags::TrackTags {
+            title: (!edited.title.is_empty()).then(|| edited.title.clone()),
+            artist: (!edited.artist.is_empty()).then(|| edited.artist.clone()),
+            album: (!edited.album.is_empty()).then(|| edited.album.clone()),
+            album_artist: (!edited.album_artist.is_empty()).then(|| edited.album_artist.clone()),
+            genre: (!edited.genre.is_empty()).then(|| edited.genre.clone()),
+            composer: (!edited.composer.is_empty()).then(|| edited.composer.clone()),
+            comment: (!edited.comment.is_empty()).then(|| edited.comment.clone()),
+            year: edited.year,
+            track_no: edited.track_no,
+            disc_no: edited.disc_no,
+            art: None,
+            ..library::tags::TrackTags::default()
+        };
+        Ok(tag_info(&file_path, &tags, artwork_id, true))
+    } else {
+        let tags = library::tags::read(&file_path);
+        Ok(tag_info(&file_path, &tags, artwork_id, false))
+    }
+}
+
+/// Extensions the cover-art picker offers, and the preview accepts. The
+/// decoder guesses format from content either way; this list only decides
+/// what the editor will even attempt.
+const ARTWORK_IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "bmp", "gif"];
+
+/// Thumbnail a picked image into the artwork cache and return its key — the
+/// preview half of a cover-art replace. The file is size-checked before it
+/// is read and decodability-checked by [`artwork::cache_thumbnail`] before
+/// anything is cached, so the editor learns “unusable” here, at pick time,
+/// rather than at save. The cache is content-addressed, so the save that
+/// follows reuses this key for free, and the webview only ever receives a
+/// key — the picked path’s bytes never cross the bridge except as thumbnails
+/// through the asset protocol, like every other cover.
+fn preview_artwork_key(path: &Path, cache_dir: &Path) -> Result<String, String> {
+    let extension =
+        path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !ARTWORK_IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        return Err(format!("'.{extension}' is not an image the editor can use"));
+    }
+    if !path.is_file() {
+        return Err(format!("'{}' is not a file", path.display()));
+    }
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    if len > library::tags::MAX_ART_BYTES as u64 {
+        return Err("that image is too large to use as cover art".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    artwork::cache_thumbnail(cache_dir, &bytes)
+        .ok_or_else(|| "that image cannot be used as cover art".to_string())
+}
+
+/// Preview a just-picked cover image: cache its thumbnail and return the
+/// key for [`library_artwork_path`]. `async`: file read plus image decode.
+#[tauri::command(async)]
+pub fn library_preview_artwork(
+    path: String,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<String, String> {
+    preview_artwork_key(Path::new(&path), library.cache_dir())
+}
+
+/// What an auto album-art search did. `confident` is the match-quality
+/// verdict: only a confident match is written to the album’s files
+/// (`applied` now, `deferred` queued until unload); a weak one comes back as
+/// a preview key for the editor to stage, with `applied`/`deferred` at zero.
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoArtworkOutcome {
+    pub artwork_id: String,
+    pub source: String,
+    pub candidate: String,
+    pub confident: bool,
+    pub applied: usize,
+    pub deferred: usize,
+    pub failed: usize,
+    pub album_tracks: usize,
+}
+
+/// One search result with a usable cover URL, scored against the track.
+#[derive(Debug, Clone)]
+struct ArtCandidate {
+    title: String,
+    artist: String,
+    album: String,
+    image_url: String,
+    source: &'static str,
+    score: i32,
+}
+
+/// Lowercase, punctuation-free, single-spaced text for match comparison.
+fn normalize_match_text(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How well a candidate is the track being searched for, out of 100: exact
+/// title 50, exact artist 30, exact album 20, substring hits scoring less.
+/// The confident threshold in `library_auto_artwork` sits at 70 — an exact
+/// title plus artist, or title plus album — so a same-titled different
+/// recording does not qualify on its title alone.
+fn match_score(want_title: &str, want_artist: &str, want_album: &str, cand: &ArtCandidate) -> i32 {
+    fn part(want: &str, got: &str, exact: i32, partial: i32) -> i32 {
+        let want = normalize_match_text(want);
+        let got = normalize_match_text(got);
+        if want.is_empty() || got.is_empty() {
+            return 0;
+        }
+        if want == got {
+            exact
+        } else if got.contains(&want) || want.contains(&got) {
+            partial
+        } else {
+            0
+        }
+    }
+    part(want_title, &cand.title, 50, 30)
+        + part(want_artist, &cand.artist, 30, 18)
+        + part(want_album, &cand.album, 20, 12)
+}
+
+/// Drop a leading track-number prefix (`03 `, `03 - `) from a title used as
+/// a search term. With the track’s declared number known, only that number
+/// strips (a title legitimately starting with other digits is its name, as
+/// in the frontend’s `display-title`); unknown, only a 1–3 digit prefix —
+/// never a year — strips.
+fn strip_track_prefix(title: &str, track_no: Option<i64>) -> String {
+    let trimmed = title.trim();
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 3 {
+        return trimmed.to_string();
+    }
+    let rest =
+        trimmed[digits.len()..].trim().trim_start_matches(['-', '–', '—', '.', '_', ':']).trim();
+    if rest.is_empty() {
+        return trimmed.to_string();
+    }
+    match track_no {
+        Some(n) if digits.parse::<i64>().ok() == Some(n) => rest.to_string(),
+        Some(_) => trimmed.to_string(),
+        None => rest.to_string(),
+    }
+}
+
+/// iTunes Search results → candidates, artwork upgraded to 640×640 (the
+/// served image is the label’s cover at whatever size the URL asks for;
+/// `100x100` is just the thumbnail the API defaults to).
+fn itunes_candidates(body: &str) -> Vec<ArtCandidate> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { return Vec::new() };
+    let Some(results) = value.get("results").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    results
+        .iter()
+        .filter_map(|item| {
+            let art = item.get("artworkUrl100")?.as_str()?;
+            Some(ArtCandidate {
+                title: item.get("trackName")?.as_str().unwrap_or_default().to_string(),
+                artist: item.get("artistName")?.as_str().unwrap_or_default().to_string(),
+                album: item.get("collectionName")?.as_str().unwrap_or_default().to_string(),
+                image_url: art.replace("100x100", "640x640"),
+                source: "iTunes",
+                score: 0,
+            })
+        })
+        .collect()
+}
+
+/// MusicBrainz recording search → candidates on the Cover Art Archive’s
+/// 500px front image. The fallback when iTunes has nothing: slower to be
+/// exact, but the archive is the release’s own scan.
+fn musicbrainz_candidates(body: &str) -> Vec<ArtCandidate> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { return Vec::new() };
+    let Some(recordings) = value.get("recordings").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    recordings
+        .iter()
+        .filter_map(|rec| {
+            let artist = rec
+                .get("artist-credit")
+                .and_then(|c| c.as_array())
+                .and_then(|credits| credits.first())
+                .and_then(|credit| credit.get("name"))
+                .and_then(|name| name.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let release = rec.get("releases")?.as_array()?.first()?;
+            let mbid = release.get("id")?.as_str()?;
+            Some(ArtCandidate {
+                title: rec.get("title")?.as_str().unwrap_or_default().to_string(),
+                artist,
+                album: release.get("title")?.as_str().unwrap_or_default().to_string(),
+                image_url: format!("https://coverartarchive.org/release/{mbid}/front-500"),
+                source: "MusicBrainz",
+                score: 0,
+            })
+        })
+        .collect()
+}
+
+/// One bounded GET as bytes: 12 s timeout like the lyrics lookup, redirects
+/// followed (the Cover Art Archive answers with one), and the read itself
+/// capped so a hostile or broken server cannot grow memory with a response.
+fn http_get_bounded(url: &str, accept: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(12)).build();
+    let user_agent = format!("Auvyrix/{} (album art lookup)", env!("CARGO_PKG_VERSION"));
+    let response =
+        agent.get(url).set("User-Agent", &user_agent).set("Accept", accept).call().map_err(
+            |e| {
+                tracing::debug!(url, error = %e, "artwork lookup request failed");
+                e.to_string()
+            },
+        )?;
+    let mut bytes = Vec::new();
+    response.into_reader().take(max_bytes).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Search iTunes first (640×640 artwork, no credentials), MusicBrainz only
+/// when that comes back empty — then score every candidate against the
+/// track and sort best-first, stable for ties.
+fn search_art_candidates(artist: &str, title: &str, album: &str) -> Vec<ArtCandidate> {
+    let mut candidates = Vec::new();
+    let term = [artist, title, album]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let itunes_url = format!(
+        "https://itunes.apple.com/search?term={}&entity=song&limit=8",
+        lyrics::percent_encode(&term)
+    );
+    match http_get_bounded(&itunes_url, "application/json", 512 * 1024) {
+        Ok(bytes) => candidates = itunes_candidates(&String::from_utf8_lossy(&bytes)),
+        Err(e) => tracing::warn!(error = %e, "iTunes artwork search failed"),
+    }
+    if candidates.is_empty() {
+        let query = if artist.trim().is_empty() {
+            format!("recording:\"{title}\"")
+        } else {
+            format!("artist:\"{artist}\" AND recording:\"{title}\"")
+        };
+        let mb_url = format!(
+            "https://musicbrainz.org/ws/2/recording/?query={}&fmt=json&limit=8",
+            lyrics::percent_encode(&query)
+        );
+        match http_get_bounded(&mb_url, "application/json", 512 * 1024) {
+            Ok(bytes) => candidates = musicbrainz_candidates(&String::from_utf8_lossy(&bytes)),
+            Err(e) => tracing::warn!(error = %e, "MusicBrainz artwork search failed"),
+        }
+    }
+    for cand in &mut candidates {
+        cand.score = match_score(title, artist, album, cand);
+    }
+    candidates.sort_by_key(|cand| std::cmp::Reverse(cand.score));
+    candidates
+}
+
+/// Full tag values as one file declares them, for the one album mate that
+/// cannot be rewritten now (it is loaded): the pending queue carries whole
+/// edits, so the deferred write must restate the tags it read, with only the
+/// cover changed.
+fn edits_from_read(path: &Path, art: library::tags::ArtEdit) -> library::tags::EditedTags {
+    let tags = library::tags::read(path);
+    library::tags::EditedTags {
+        title: tags.title.unwrap_or_else(|| library::tags::title_from_path(path)),
+        artist: tags.artist.unwrap_or_default(),
+        album: tags.album.unwrap_or_default(),
+        album_artist: tags.album_artist.unwrap_or_default(),
+        genre: tags.genre.unwrap_or_default(),
+        composer: tags.composer.unwrap_or_default(),
+        comment: tags.comment.unwrap_or_default(),
+        year: tags.year,
+        track_no: tags.track_no,
+        track_total: tags.track_total,
+        disc_no: tags.disc_no,
+        disc_total: tags.disc_total,
+        art,
+    }
+}
+
+/// Every playable file in the track’s own directory, for an album the
+/// library has no row for (played from Folders before it was ever scanned):
+/// same folder is the only “same album” answer available then.
+fn folder_mates(current: &Path) -> Vec<PathBuf> {
+    let Some(dir) = current.parent() else { return vec![current.to_path_buf()] };
+    match library::list_folder(dir) {
+        Ok(listing) => listing.entries.into_iter().map(|e| PathBuf::from(e.path)).collect(),
+        Err(_) => vec![current.to_path_buf()],
+    }
+}
+
+/// Auto-search cover art for the track at `path` and, on a confident match,
+/// write it into every other track of the same album as well.
+///
+/// Sources, in order: the iTunes Search API at 640×640 (the label-supplied
+/// cover — the same images the streaming services serve, without needing
+/// Spotify app credentials this build could not ship), then MusicBrainz →
+/// Cover Art Archive at 500px. Candidates are scored on title/artist/album
+/// agreement; 70/100 is the confidence line. A confident match is embedded
+/// into each album mate now (art-only writes; the loaded file — usually
+/// this one — defers through [`library::tags::PendingTagWrites`] with its
+/// tags restated) and every mate’s library row is repointed at the new key.
+/// A weak match writes nothing: it comes back as a cached preview key for
+/// the editor to stage like a picked image.
+///
+/// `async`: network plus up to an album’s worth of file rewrites, none of
+/// it for the main thread. Blocking network/IO throughout, like the lyrics
+/// fetch.
+#[tauri::command(async)]
+pub fn library_auto_artwork(
+    path: String,
+    library: tauri::State<'_, Arc<Library>>,
+    engine: tauri::State<'_, Engine>,
+    pending: tauri::State<'_, library::tags::PendingTagWrites>,
+) -> Result<AutoArtworkOutcome, String> {
+    let file_path = PathBuf::from(&path);
+    if !file_path.is_file() {
+        return Err(format!("'{}' is not a file", file_path.display()));
+    }
+
+    let existing =
+        library.query(|conn| db::track_by_path(conn, &path)).map_err(|e| e.to_string())?;
+    let (title, artist, album) = match &existing {
+        Some(row) => {
+            (strip_track_prefix(&row.title, row.track_no), row.artist.clone(), row.album.clone())
+        }
+        None => {
+            let tags = library::tags::read(&file_path);
+            (
+                strip_track_prefix(
+                    &tags.title.unwrap_or_else(|| library::tags::title_from_path(&file_path)),
+                    tags.track_no,
+                ),
+                tags.artist.unwrap_or_default(),
+                tags.album.unwrap_or_default(),
+            )
+        }
+    };
+    if title.trim().is_empty() {
+        return Err("this song has no title to search by".into());
+    }
+
+    let candidates = search_art_candidates(&artist, &title, &album);
+    if candidates.is_empty() {
+        return Err(format!("no album art found online for “{artist} — {title}”"));
+    }
+
+    // Best candidate whose artwork actually downloads and decodes; a dead
+    // URL or undecodable bytes move on to the next-best match.
+    let mut chosen: Option<(ArtCandidate, Vec<u8>, String)> = None;
+    for cand in candidates {
+        let Ok(bytes) =
+            http_get_bounded(&cand.image_url, "image/*", library::tags::MAX_ART_BYTES as u64 + 1)
+        else {
+            continue;
+        };
+        if bytes.len() as u64 > library::tags::MAX_ART_BYTES as u64 {
+            continue;
+        }
+        let Some(key) = artwork::cache_thumbnail(library.cache_dir(), &bytes) else { continue };
+        chosen = Some((cand, bytes, key));
+        break;
+    }
+    let Some((cand, bytes, key)) = chosen else {
+        return Err("a match was found online, but its artwork could not be downloaded".into());
+    };
+    let confident = cand.score >= 70;
+    let candidate_label = [cand.artist.as_str(), cand.title.as_str(), cand.album.as_str()]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+
+    if !confident {
+        return Ok(AutoArtworkOutcome {
+            artwork_id: key,
+            source: cand.source.to_string(),
+            candidate: candidate_label,
+            confident: false,
+            applied: 0,
+            deferred: 0,
+            failed: 0,
+            album_tracks: 0,
+        });
+    }
+
+    // The album’s tracks: the library’s album group when this song has a
+    // row with an album, else everything playable beside it. The current
+    // file is always among them, capped so a pathological folder cannot
+    // turn one search into a thousand rewrites.
+    let mut mates: Vec<PathBuf> = match &existing {
+        Some(row) if !row.album.is_empty() => {
+            let effective_artist = if row.album_artist.is_empty() {
+                row.artist.clone()
+            } else {
+                row.album_artist.clone()
+            };
+            library
+                .query(|conn| db::album_tracks(conn, &row.album, &effective_artist, 500))
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|track| PathBuf::from(track.path))
+                .collect()
+        }
+        _ => folder_mates(&file_path),
+    };
+    let mut deduped: Vec<PathBuf> = Vec::with_capacity(mates.len() + 1);
+    for mate in mates.drain(..) {
+        let text = mate.to_string_lossy();
+        if !deduped.iter().any(|seen: &PathBuf| seen.to_string_lossy().eq_ignore_ascii_case(&text))
+        {
+            deduped.push(mate);
+        }
+    }
+    if !deduped.iter().any(|seen| seen.to_string_lossy().eq_ignore_ascii_case(&path)) {
+        deduped.insert(0, file_path.clone());
+    }
+    deduped.truncate(500);
+    let album_tracks = deduped.len();
+
+    let loaded_path = engine.snapshot().track.map(|track| track.path);
+    let (mut applied, mut deferred, mut failed) = (0usize, 0usize, 0usize);
+    for mate in &deduped {
+        let mate_text = mate.to_string_lossy().into_owned();
+        let is_loaded = loaded_path.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&mate_text));
+        let written = if is_loaded {
+            pending.queue(
+                mate.clone(),
+                edits_from_read(mate, library::tags::ArtEdit::Replace(bytes.clone())),
+            );
+            Ok(true)
+        } else {
+            library::tags::write_artwork(mate, &library::tags::ArtEdit::Replace(bytes.clone()))
+                .map(|()| false)
+        };
+        match written {
+            Ok(was_deferred) => {
+                if was_deferred {
+                    deferred += 1;
+                } else {
+                    applied += 1;
+                }
+                if let Err(e) =
+                    library.write(|conn| db::set_artwork_id(conn, &mate_text, Some(&key)))
+                {
+                    tracing::warn!(path = %mate.display(), error = %e, "artwork key not stored for album track");
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(path = %mate.display(), error = %e, "auto artwork not written");
+            }
+        }
+    }
+
+    Ok(AutoArtworkOutcome {
+        artwork_id: key,
+        source: cand.source.to_string(),
+        candidate: candidate_label,
+        confident: true,
+        applied,
+        deferred,
+        failed,
+        album_tracks,
+    })
+}
+
+/// Groups of very likely duplicate recordings, with the best copy flagged.
+///
+/// Read-only: nothing is deleted or moved. The webview decides what to do with
+/// the suggestion; the engine only says which copy is highest quality and
+/// which copy belongs to an album folder, so a deletion cannot lose the best
+/// source or break an indexed album.
+#[tauri::command]
+pub fn library_duplicates(
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<db::DuplicateGroup>, String> {
+    library.query(db::duplicate_tracks).map_err(|e| e.to_string())
+}
+
+/// Delete every path in `paths` and remove the library row of whatever
+/// actually left the disk.
+///
+/// `permanent` picks the route. The default — `false` — is the shell's
+/// Recycle Bin as one undoable batch, which is what Explorer's Delete does and
+/// what makes a mistaken duplicate sweep recoverable. `true` unlinks the
+/// files outright and cannot be undone, so the webview only sends it when the
+/// user explicitly chose that.
+///
+/// Synchronous deliberately: the Recycle Bin route is COM, and Tauri runs sync
+/// handlers on the main thread (see `os::picker` for the same constraint).
+///
+/// The report is per path — removed, already gone, or still here with the
+/// reason — because a half-completed sweep is the case the user most needs
+/// told about, and a row is only dropped for a file that is genuinely gone.
+#[tauri::command]
+pub fn library_delete_duplicate_tracks(
+    paths: Vec<String>,
+    permanent: Option<bool>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<db::RemoveReport, String> {
+    let permanent = permanent.unwrap_or(false);
+    library
+        .write(|conn| {
+            db::remove_tracks(conn, &paths, |present| {
+                let failures = if permanent {
+                    crate::os::recycle::delete_permanently(present)
+                } else {
+                    crate::os::recycle::recycle(present)
+                };
+                failures
+                    .into_iter()
+                    .map(|f| db::RemoveFailure { path: f.path, error: f.error })
+                    .collect()
+            })
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Absolute path of a cached thumbnail, for the webview to load through the
@@ -1116,6 +2656,147 @@ mod tests {
         assert!(added.is_empty());
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].reason.contains("maximum"), "{skipped:?}");
+    }
+
+    /// The lyrics editor’s load order: embedded text when the file has it,
+    /// else the sidecar beside it, else honestly nothing. (The embedded arm
+    /// itself is covered end-to-end in `library::lyrics`’ scan tests; what is
+    /// pinned here is the fallback the editor depends on.)
+    #[test]
+    fn embedded_or_sidecar_falls_back_to_the_sidecar_then_to_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let song = dir.path().join("song.flac");
+        std::fs::write(&song, b"not really audio").expect("writing the dummy song");
+
+        let none = embedded_or_sidecar(&song);
+        assert_eq!(none.source, None);
+        assert_eq!(none.text, None);
+
+        std::fs::write(dir.path().join("song.lrc"), "[00:01.00]From the sidecar")
+            .expect("writing the sidecar");
+        let found = embedded_or_sidecar(&song);
+        assert_eq!(found.source.as_deref(), Some("sidecar"));
+        assert_eq!(found.text.as_deref(), Some("[00:01.00]From the sidecar"));
+    }
+
+    /// Import reads only the lyric extensions the editor offers, bounded;
+    /// export writes exactly the text it was given and refuses oversized
+    /// text rather than producing a file the readers would truncate.
+    #[test]
+    fn lyrics_import_reads_only_lyric_extensions_and_export_round_trips() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let srt = dir.path().join("karaoke.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").expect("writing");
+
+        assert_eq!(
+            read_lyrics_file(&srt).expect("import"),
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n"
+        );
+        let mp3 = dir.path().join("song.mp3");
+        std::fs::write(&mp3, b"[00:01.00]not lyrics").expect("writing");
+        assert!(read_lyrics_file(&mp3).is_err(), "an audio extension is never imported");
+
+        let out = dir.path().join("exported.lrc");
+        write_lyrics_file(&out, "[00:01.00]Hello\n").expect("export");
+        assert_eq!(read_lyrics_file(&out).expect("re-import"), "[00:01.00]Hello\n");
+
+        let oversized = "x".repeat(lyrics::MAX_LYRICS_BYTES as usize + 1);
+        assert!(write_lyrics_file(&dir.path().join("big.lrc"), &oversized).is_err());
+    }
+
+    /// The cover-art preview path: a decodable image is cached and keyed, an
+    /// undecodable one and a non-image extension are refused before anything
+    /// lands in the cache — the editor must learn “unusable” at pick time.
+    #[test]
+    fn preview_artwork_key_caches_decodable_images_and_refuses_the_rest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("cache");
+
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encoding the fixture cover");
+        let good = dir.path().join("cover.png");
+        std::fs::write(&good, &png).expect("writing the cover");
+        let key = preview_artwork_key(&good, &cache).expect("preview key");
+        assert_eq!(key.len(), 16);
+        assert!(
+            artwork::thumbnail_path(&cache, &key).is_some(),
+            "the preview thumbnail is cached under the returned key"
+        );
+
+        let lying = dir.path().join("lying.png");
+        std::fs::write(&lying, b"not a picture").expect("writing");
+        assert!(preview_artwork_key(&lying, &cache).is_err(), "undecodable bytes are refused");
+
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, &png).expect("writing");
+        assert!(preview_artwork_key(&text, &cache).is_err(), "a non-image extension is refused");
+    }
+
+    /// iTunes artwork URLs upgrade from the 100px default to 640×640, and
+    /// MusicBrainz recordings resolve to their Cover Art Archive front —
+    /// both parsed from fixtures, no network in tests.
+    #[test]
+    fn artwork_candidates_parse_and_upgrade_to_the_large_rendition() {
+        let itunes = r#"{"resultCount":1,"results":[{"trackName":"Temptation","artistName":"New Order","collectionName":"Power, Corruption & Lies","artworkUrl100":"https://example.test/100x100bb.jpg"}]}"#;
+        let candidates = itunes_candidates(itunes);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].image_url, "https://example.test/640x640bb.jpg");
+        assert_eq!(candidates[0].album, "Power, Corruption & Lies");
+        assert!(itunes_candidates("not json").is_empty());
+
+        let mb = r#"{"recordings":[{"title":"Temptation","artist-credit":[{"name":"New Order"}],"releases":[{"id":"abc-123","title":"Power, Corruption & Lies"}]}]}"#;
+        let candidates = musicbrainz_candidates(mb);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].artist, "New Order");
+        assert_eq!(
+            candidates[0].image_url,
+            "https://coverartarchive.org/release/abc-123/front-500"
+        );
+        assert!(musicbrainz_candidates("{}").is_empty(), "no recordings, no candidates");
+    }
+
+    /// Confidence needs the title plus artist or album — a same-titled
+    /// different recording alone must not clear the album-wide write bar.
+    #[test]
+    fn artwork_match_scoring_gates_on_title_plus_artist_or_album() {
+        let exact = ArtCandidate {
+            title: "Temptation".into(),
+            artist: "New Order".into(),
+            album: "Power, Corruption & Lies".into(),
+            image_url: String::new(),
+            source: "iTunes",
+            score: 0,
+        };
+        assert_eq!(match_score("Temptation", "New Order", "Power, Corruption & Lies", &exact), 100);
+        assert_eq!(match_score("Temptation", "New Order", "", &exact), 80);
+        assert_eq!(match_score("Temptation", "", "Power, Corruption & Lies", &exact), 70);
+        assert_eq!(match_score("Temptation", "", "", &exact), 50, "title alone stays unconfident");
+        assert_eq!(match_score("Different", "Someone Else", "Other", &exact), 0);
+        assert_eq!(
+            strip_track_prefix("03 Temptation", Some(3)),
+            "Temptation",
+            "the declared number strips"
+        );
+        assert_eq!(
+            strip_track_prefix("99 Luftballons", Some(9)),
+            "99 Luftballons",
+            "a different number is the name, not the position"
+        );
+        assert_eq!(strip_track_prefix("2001 Odyssee", None), "2001 Odyssee", "never a year");
+        assert_eq!(strip_track_prefix("01 - Song", None), "Song");
+    }
+
+    /// The engine's path and the library's path reach `play_or_resume` from
+    /// different writers, and a difference that is not a different file must
+    /// not restart the song the listener is in the middle of.
+    #[test]
+    fn the_same_file_spelled_differently_is_the_same_file() {
+        assert!(same_file(r"C:\Music\a.flac", r"C:\Music\a.flac"));
+        assert!(same_file(r"C:\Music\A.FLAC", r"c:\music\a.flac"), "Windows ignores case");
+        assert!(!same_file(r"C:\Music\a.flac", r"C:\Music\b.flac"));
+        assert!(!same_file(r"C:\Music\a.flac", ""));
     }
 
     #[test]

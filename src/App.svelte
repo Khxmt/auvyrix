@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Component } from 'svelte';
   import TitleBar from './lib/TitleBar.svelte';
+  import ToastHost from './lib/ToastHost.svelte';
   import NavRail from './lib/NavRail.svelte';
   import NowPlayingBar from './lib/NowPlayingBar.svelte';
   import Placeholder from './lib/Placeholder.svelte';
@@ -10,14 +11,10 @@
   import AlbumsView from './lib/views/AlbumsView.svelte';
   import GroupsView from './lib/views/GroupsView.svelte';
   import PlayerView from './lib/views/PlayerView.svelte';
+  import QueueView from './lib/views/QueueView.svelte';
+  import PlaylistsView from './lib/views/PlaylistsView.svelte';
   import CoverBackdrop from './lib/player/CoverBackdrop.svelte';
-  import {
-    ipc,
-    IpcUnavailableError,
-    onPlayerControl,
-    onPlayerState,
-    type AppInfo
-  } from './lib/ipc';
+  import { ipc, IpcUnavailableError, onPlayerState, type AppInfo } from './lib/ipc';
   import { player } from './lib/stores/player.svelte';
   import { playlist } from './lib/stores/playlist.svelte';
   import { library } from './lib/stores/library.svelte';
@@ -91,14 +88,6 @@
   // a handler per component. See `lib/contextmenu.ts`.
   $effect(() => suppressNativeContextMenu());
 
-  // A drill-down belongs to the screen it was opened from. Leaving it open
-  // behind a different screen would show an album's tracks under the Genres
-  // heading the next time that screen was reached.
-  $effect(() => {
-    void ui.view;
-    library.closeSelection();
-  });
-
   // One subscription for the whole app. The engine sends a single coalesced
   // snapshot at ~60Hz; a listener per component would multiply that payload by
   // the number of mounted components and leak on unmount.
@@ -106,18 +95,25 @@
     let unlisten: (() => void) | null = null;
     let disposed = false;
 
+    // The last track path the queue mirror was refreshed for. The refresh
+    // is one IPC round trip; this runs at ~60Hz and must not become one
+    // per frame, so it is guarded on the path changing.
+    let queuedPath: string | null | undefined;
+
     onPlayerState((snapshot) => {
-      const { ended } = player.applySnapshot(snapshot);
+      player.applySnapshot(snapshot);
       // Guarded on the path inside the store: this runs at ~60Hz and must not
       // become a database query per frame.
       library.syncNowPlaying(snapshot.track?.path ?? null);
-      // A track running out is the engine's business to report and the
-      // playlist's to act on; the store itself stays presentation-only.
-      // Otherwise the playlist follows the engine: it advances by itself at a
-      // gapless boundary, so the index has to be re-pointed at what is now
-      // playing and the next-track hint re-armed from there.
-      if (ended) playlist.advanceAfterEnd();
-      else playlist.syncToEngine();
+      // The queue is Rust's since phase 6, and the state pump applies the
+      // engine's own transitions (a gapless advance, a loop, a track that
+      // ran out) to it before emitting. All that is left here is to mirror
+      // the result when the track changed — once per track, not per frame.
+      const path = snapshot.track?.path ?? null;
+      if (path !== queuedPath) {
+        queuedPath = path;
+        playlist.refresh();
+      }
     })
       .then((fn) => {
         // The effect may have been torn down while `listen` was in flight.
@@ -134,34 +130,6 @@
       .catch((e) => {
         if (!(e instanceof IpcUnavailableError)) console.error('player_snapshot failed', e);
       });
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  });
-
-  // Transport controls relayed from the tray menu or the mini player.
-  //
-  // Only this window subscribes, and the event is addressed to it rather than
-  // broadcast: each webview has its own copy of the playlist store, and only
-  // this one holds the list being listened to. Play and pause are not here —
-  // those go straight to the engine, which knows what they mean. What follows
-  // the current track is the stand-in playlist's answer until phase 6's queue
-  // moves it into Rust.
-  $effect(() => {
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-
-    onPlayerControl((action) => {
-      if (action === 'next') playlist.next();
-      else playlist.previous();
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch((e) => console.error('player:control subscribe failed', e));
 
     return () => {
       disposed = true;
@@ -223,6 +191,10 @@
           <GroupsView kind="artist" />
         {:else if ui.view === 'genres'}
           <GroupsView kind="genre" />
+        {:else if ui.view === 'queue'}
+          <QueueView />
+        {:else if ui.view === 'playlists'}
+          <PlaylistsView />
         {:else}
           <Placeholder />
         {/if}
@@ -254,6 +226,8 @@
     <Bench />
   {/if}
 </div>
+
+<ToastHost />
 
 <style>
   .shell {

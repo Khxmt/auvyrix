@@ -30,6 +30,8 @@ created on first write.
     "art_hide_carousel": false,
     "seek_style": "default",
     "footer_art_disc": false,
+    "player_queue_pane": false,
+    "queue_pane_placement": "under",
     "icon_colors": false,
     "pulse_breath_off": false,
     "accent": null,
@@ -87,6 +89,10 @@ created on first write.
     "replay_gain_mode": "off",
     "replay_gain_preamp_db": 0.0,
     "replay_gain_prevent_clipping": true
+  },
+  "playback": {
+    "repeat": "off",
+    "shuffle": false
   }
 }
 ```
@@ -104,6 +110,8 @@ created on first write.
 | `ui.art_hide_carousel` | `true`, `false` | `false` |
 | `ui.seek_style` | `default`, `line`, `pulse` | `default` |
 | `ui.footer_art_disc` | `true`, `false` | `false` |
+| `ui.player_queue_pane` | `true`, `false` | `false` |
+| `ui.queue_pane_placement` | `under`, `side` | `under` |
 | `ui.icon_colors` | `true`, `false` | `false` |
 | `ui.pulse_breath_off` | `true`, `false` | `false` |
 | `ui.accent` | `#rrggbb`, or `null` for the theme's accent | `null` |
@@ -131,6 +139,14 @@ created on first write.
 | `streaming.show_radio` | `true`, `false` | `false` |
 | `streaming.show_podcasts` | `true`, `false` | `false` |
 | `streaming.show_servers` | `true`, `false` | `false` |
+| `playback.repeat` | `off`, `all`, `one` | `off` |
+| `playback.shuffle` | `true`, `false` | `false` |
+
+`playback` is the queue's repeat and shuffle modes. They are preferences rather than list state —
+the queue's contents are session state and start empty — so the modes persist while the list
+does not. The queue is seeded from this section at startup and writes back through
+`queue_set_repeat` / `queue_set_shuffle`; an unknown repeat spelling loads as `off` rather than
+failing the file, the same lenient rule every enum field here follows.
 
 `last_folder` is the directory the Folders view reopens on launch. `folders` are the roots the
 library scanner indexes and watches. Neither is validated on load: a folder can be renamed,
@@ -210,6 +226,38 @@ and stops where it was when it pauses — paused, not removed, so it picks the t
 than snapping to the top. The turning element is inside the one the shared-element transition
 measures, because the bounding box of a rotating square changes size as it goes round. It carries
 the same hand-written reduced-motion rules as the pulse seek bar, for the same reason.
+
+`ui.player_queue_pane` gives the full-screen player a collapsible listing of the queue — title,
+artist, album, year and length, as text in columns under the artwork, with the playing row marked
+and a click on any row playing it. Off ships, because a deck is for the track playing and a list
+of the next forty is something you ask for. Off also takes the key out of the player's header:
+this field decides whether the deck has a list in it at all, not whether that list is open.
+Whether an offered pane *is* open is session state and is deliberately not stored
+(`src/lib/views/PlayerView.svelte`), the same way the sound panel's is not; `Q` toggles it while
+the player is up. The pane is text only — no artwork, no row controls — so its height goes on
+rows; editing the queue is still the Queue screen's job. Where it sits is
+`ui.queue_pane_placement`, below. Album and year are fetched from the
+library by path through `library_tracks_by_paths`, since a queue row never carried them, and a
+file the scanner has never seen leaves those two cells empty.
+
+`ui.queue_pane_placement` says where that pane sits. `under` is the band across the deck, between
+the artwork and the title, where the pane shipped. `side` stands it on end down the left edge of
+the player: the player fills `<main>`, so the column is flush against the nav rail with nothing
+between them. The docked pane is out of flow and the deck gives it room with `padding-left` rather
+than being overlapped — the artwork keeps its full drag area and no cover is ever half-hidden
+behind a list. Its width and that padding read the same custom property, because a dock whose
+width and whose reserved space disagree either overlaps the art or leaves a gap beside it. The
+padding is not animated: it is layout, which is the one thing WebView2 cannot animate at 60 fps
+(`docs/ui-skins.md`), so the pane fades and slides in on `transform` and `opacity` while the deck
+simply steps aside.
+
+Which columns a pane shows is the pane's own business, not the window's: `QueuePane.svelte` is an
+inline-size container and drops year below 400px of *its own* width, then album below 330px. That
+is what lets one component serve both placements — the same listing is 1100px wide in the band and
+300 standing against the rail — and it fixes the case the side placement makes common, a wide
+window with a narrow pane in it. Below 820px of window the dock would leave the artwork a strip, so
+the pane lies back under the artwork until there is room again; the stored choice is untouched,
+the same way reduced motion does not rewrite `ui.motion`.
 
 `ui.pulse_breath_off` stops the brand mark breathing. The mark is the pulse glyph in the title
 bar beside the wordmark and on the player's deck beside the source, and lit is how it ships — it

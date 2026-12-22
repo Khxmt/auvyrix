@@ -1,4 +1,5 @@
 import type { ArtOrigin } from '../shared-art';
+import { library } from './library.svelte';
 
 export type ViewId =
   | 'songs'
@@ -61,6 +62,17 @@ class UiState {
     // close control). `closePlayer` only starts the exit; the shell keeps
     // the player mounted for the fade, over the view just navigated to.
     this.closePlayer();
+    // A drill-down belongs to the screen it was opened from, and is closed
+    // here — in the navigation itself — rather than from an effect that reads
+    // `view` after the fact. The ordering matters: an effect runs *after* the
+    // destination has rendered, so the new screen mounted its own copy of the
+    // detail over an album that was still open, and nulling the selection a
+    // tick later re-ran that fresh component's deriveds on a null selection.
+    // The error that threw abandoned the flush with the detail still painted
+    // over the screen just navigated to — Albums, into an album, then Songs
+    // showed the album, not the songs. Closing first means the destination
+    // never renders a drill-down to begin with.
+    library.closeSelection();
     this.view = view;
     this.query = '';
     // Settings always opens on its root list, including when it is already the
