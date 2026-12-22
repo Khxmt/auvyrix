@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/breathing-logo.gif" width="112" alt="Auvyrix breathing pulse logo">
+<img src="assets/breathing-logo.svg" width="132" alt="Auvyrix breathing pulse logo">
 
 # Auvyrix
 
@@ -147,7 +147,7 @@ Regenerate the icon set after changing the brand tokens:
 
 ```sh
 python tools/gen_icons.py src-tauri/icons
-python tools/gen_breathing_logo.py   # animated README logo above (GIF needs Pillow)
+python tools/gen_breathing_logo.py   # transparent animated README logo above (GIF needs Pillow)
 ```
 
 Before pushing, run the same checks CI runs:
