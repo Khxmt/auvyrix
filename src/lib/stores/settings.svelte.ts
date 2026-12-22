@@ -77,22 +77,25 @@ export const ACCENT_PRESETS: { hex: string; name: string }[] = [
 export const ACCENT_PATTERN = /^#[0-9a-f]{6}$/i;
 
 /** Which indicator lamp a colour belongs to. One key per stage that has a lamp
- *  beside its switch — see `dsp/Led.svelte`. */
-export type LedId = 'eq' | 'tone' | 'limiter' | 'crossfade';
+ *  beside its switch, and `sound` for the one under the player's Sound key,
+ *  which reports that whole modal — see `dsp/Led.svelte`. */
+export type LedId = 'eq' | 'tone' | 'limiter' | 'crossfade' | 'sound';
 
 /** The colour each lamp is when nothing has been picked for it.
  *
  *  Chosen the way a rack of hardware is lettered rather than from the accent:
- *  four lamps in one accent is a row of identical dots, and the point of a
+ *  a panel of lamps in one accent is a row of identical dots, and the point of a
  *  lamp beside a switch is that you know which switch it belongs to without
  *  reading the label. Green for the equaliser, blue for tone, amber for the
  *  limiter — amber because the limiter is the one that is working hardest when
- *  it is lit — and violet for crossfade. */
+ *  it is lit — and violet for crossfade. Cyan for the Sound key, which stands
+ *  for several stages at once and so borrows the colour of none of them. */
 export const LED_DEFAULTS: Record<LedId, string> = {
   eq: '#4ade80',
   tone: '#60a5fa',
   limiter: '#fb923c',
-  crossfade: '#a78bfa'
+  crossfade: '#a78bfa',
+  sound: '#2dd4bf'
 };
 
 /** Lamp colours the picker offers, beside each lamp's own.
@@ -193,6 +196,10 @@ class SettingsState {
    *  not the answer. */
   pulseBreathOff = $state(false);
 
+  /** Whether the full-screen player leaves out its left and right level meter.
+   *  Named for the off state, as above: the meter is what ships. */
+  sideMeterOff = $state(false);
+
   /** Accent override as `#rrggbb`, or null for the theme's own accent. */
   accent = $state<string | null>(null);
 
@@ -202,6 +209,7 @@ class SettingsState {
   ledTone = $state<string | null>(null);
   ledLimiter = $state<string | null>(null);
   ledCrossfade = $state<string | null>(null);
+  ledSound = $state<string | null>(null);
 
   /** The colour each lamp is actually lit in.
    *
@@ -212,7 +220,8 @@ class SettingsState {
     eq: this.ledEq ?? LED_DEFAULTS.eq,
     tone: this.ledTone ?? LED_DEFAULTS.tone,
     limiter: this.ledLimiter ?? LED_DEFAULTS.limiter,
-    crossfade: this.ledCrossfade ?? LED_DEFAULTS.crossfade
+    crossfade: this.ledCrossfade ?? LED_DEFAULTS.crossfade,
+    sound: this.ledSound ?? LED_DEFAULTS.sound
   });
 
   /** What Windows actually granted for `transparency`, as the Rust side
@@ -409,6 +418,7 @@ class SettingsState {
       this.queuePanePlacement = stored.ui.queue_pane_placement ?? 'under';
       this.iconColors = stored.ui.icon_colors ?? false;
       this.pulseBreathOff = stored.ui.pulse_breath_off ?? false;
+      this.sideMeterOff = stored.ui.side_meter_off ?? false;
       this.accent = stored.ui.accent ?? null;
       // Guarded the same way: a build older than the indicator lamps wrote no
       // colour for them, and null is exactly right — it means the shipped one.
@@ -416,6 +426,7 @@ class SettingsState {
       this.ledTone = stored.ui.led_tone ?? null;
       this.ledLimiter = stored.ui.led_limiter ?? null;
       this.ledCrossfade = stored.ui.led_crossfade ?? null;
+      this.ledSound = stored.ui.led_sound ?? null;
       // Guarded: a backend older than this build has no `audio` or `library`
       // section, and a TypeError here would throw away the appearance settings
       // too.
@@ -549,6 +560,12 @@ class SettingsState {
     this.persist();
   }
 
+  /** Takes the state the switch is in, and stores its negation, as above. */
+  setSideMeter(shown: boolean) {
+    this.sideMeterOff = !shown;
+    this.persist();
+  }
+
   /** Null restores the theme's own accent. A malformed value is ignored rather
    *  than stored: the Rust side would drop it anyway, and writing it here first
    *  would put it on `<html>` for one frame. */
@@ -568,7 +585,8 @@ class SettingsState {
     if (id === 'eq') this.ledEq = value;
     else if (id === 'tone') this.ledTone = value;
     else if (id === 'limiter') this.ledLimiter = value;
-    else this.ledCrossfade = value;
+    else if (id === 'crossfade') this.ledCrossfade = value;
+    else this.ledSound = value;
     this.persist();
   }
 
@@ -578,6 +596,7 @@ class SettingsState {
     this.ledTone = null;
     this.ledLimiter = null;
     this.ledCrossfade = null;
+    this.ledSound = null;
     this.persist();
   }
 
@@ -587,7 +606,8 @@ class SettingsState {
     if (id === 'eq') return this.ledEq;
     if (id === 'tone') return this.ledTone;
     if (id === 'limiter') return this.ledLimiter;
-    return this.ledCrossfade;
+    if (id === 'crossfade') return this.ledCrossfade;
+    return this.ledSound;
   }
 
   /** Null selects the system default endpoint. */
@@ -646,11 +666,13 @@ class SettingsState {
       queue_pane_placement: this.queuePanePlacement,
       icon_colors: this.iconColors,
       pulse_breath_off: this.pulseBreathOff,
+      side_meter_off: this.sideMeterOff,
       accent: this.accent,
       led_eq: this.ledEq,
       led_tone: this.ledTone,
       led_limiter: this.ledLimiter,
-      led_crossfade: this.ledCrossfade
+      led_crossfade: this.ledCrossfade,
+      led_sound: this.ledSound
     };
   }
 

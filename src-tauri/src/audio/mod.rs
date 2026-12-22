@@ -9,6 +9,7 @@ pub mod alloc_audit;
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
+pub mod meter;
 pub mod output;
 pub mod resample;
 pub mod ring;

@@ -52,40 +52,40 @@
   }
 </script>
 
-<nav class="rail" class:collapsed={ui.railCollapsed} aria-label="Primary">
+<nav class="rail" class:collapsed={ui.railCompact} aria-label="Primary">
   <div class="group">
-    {#if !ui.railCollapsed}<p class="heading">Library</p>{/if}
+    {#if !ui.railCompact}<p class="heading">Library</p>{/if}
     {#each library as item (item.id)}
       <button
         class="item"
         class:active={ui.view === item.id}
         onclick={() => ui.go(item.id)}
-        title={ui.railCollapsed ? item.label : undefined}
+        title={ui.railCompact ? item.label : undefined}
         aria-current={ui.view === item.id ? 'page' : undefined}
       >
         <span class="mark" style:--tint={tint(item.icon)}>
           <Icon name={item.icon} size={19} />
         </span>
-        {#if !ui.railCollapsed}<span class="truncate">{item.label}</span>{/if}
+        {#if !ui.railCompact}<span class="truncate">{item.label}</span>{/if}
       </button>
     {/each}
   </div>
 
   {#if visibleStreaming.length > 0}
   <div class="group">
-    {#if !ui.railCollapsed}<p class="heading">Streaming</p>{/if}
+    {#if !ui.railCompact}<p class="heading">Streaming</p>{/if}
     {#each visibleStreaming as item (item.id)}
       <button
         class="item"
         class:active={ui.view === item.id}
         onclick={() => ui.go(item.id)}
-        title={ui.railCollapsed ? item.label : undefined}
+        title={ui.railCompact ? item.label : undefined}
         aria-current={ui.view === item.id ? 'page' : undefined}
       >
         <span class="mark" style:--tint={tint(item.icon)}>
           <Icon name={item.icon} size={19} />
         </span>
-        {#if !ui.railCollapsed}<span class="truncate">{item.label}</span>{/if}
+        {#if !ui.railCompact}<span class="truncate">{item.label}</span>{/if}
       </button>
     {/each}
   </div>
@@ -97,25 +97,29 @@
     class="item"
     class:active={ui.view === 'settings'}
     onclick={() => ui.go('settings')}
-    title={ui.railCollapsed ? 'Settings' : undefined}
+    title={ui.railCompact ? 'Settings' : undefined}
   >
     <span class="mark" style:--tint={tint('settings')}>
       <Icon name="settings" size={19} />
     </span>
-    {#if !ui.railCollapsed}<span>Settings</span>{/if}
+    {#if !ui.railCompact}<span>Settings</span>{/if}
   </button>
 
+  <!-- Not offered while the window itself is what keeps the rail narrow: there
+       is no room to expand into, so the button would do nothing. -->
+  {#if !ui.windowNarrow}
   <button
     class="item collapse"
     onclick={() => (ui.railCollapsed = !ui.railCollapsed)}
-    title={ui.railCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-    aria-label={ui.railCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+    title={ui.railCompact ? 'Expand sidebar' : 'Collapse sidebar'}
+    aria-label={ui.railCompact ? 'Expand sidebar' : 'Collapse sidebar'}
   >
     <span class="mark">
-      <Icon name={ui.railCollapsed ? 'chevronRight' : 'chevronLeft'} size={19} />
+      <Icon name={ui.railCompact ? 'chevronRight' : 'chevronLeft'} size={19} />
     </span>
-    {#if !ui.railCollapsed}<span>Collapse</span>{/if}
+    {#if !ui.railCompact}<span>Collapse</span>{/if}
   </button>
+  {/if}
 </nav>
 
 <style>

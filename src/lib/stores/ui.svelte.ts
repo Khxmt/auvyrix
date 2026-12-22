@@ -18,6 +18,11 @@ export type ViewId =
  *  one of these; null is the list itself. */
 export type SettingsPageId = 'look' | 'lyrics' | 'audio' | 'library' | 'streaming' | 'dsp';
 
+/** Below this window width the open rail leaves the content less room than its
+ *  own controls need. The same step the now-playing bar and the player's
+ *  header change layout at. */
+const NARROW_QUERY = '(width < 620px)';
+
 class UiState {
   /** Active library view in the main content area. */
   view = $state<ViewId>('songs');
@@ -35,8 +40,13 @@ class UiState {
    *  has somewhere to live — unmounting on close made any exit animation
    *  impossible, because the element was gone in the same tick. */
   playerExiting = $state(false);
-  /** Narrow nav rail (icons only). */
+  /** The user's own choice of a narrow nav rail (icons only). */
   railCollapsed = $state(false);
+  /** The window is too narrow for an open rail. Kept apart from
+   *  `railCollapsed` so widening the window restores what the user chose. */
+  windowNarrow = $state(false);
+  /** Whether the rail is drawn as icons only, for either reason. */
+  readonly railCompact = $derived(this.railCollapsed || this.windowNarrow);
   /** Live search query for the active view. */
   query = $state('');
 
@@ -52,6 +62,13 @@ class UiState {
    *  nothing renders it, so writing one must not invalidate anything. */
   detailArtOrigin: ArtOrigin | null = null;
   playerArtOrigin: ArtOrigin | null = null;
+
+  constructor() {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia(NARROW_QUERY);
+    this.windowNarrow = mq.matches;
+    mq.addEventListener('change', (e) => (this.windowNarrow = e.matches));
+  }
 
   go(view: ViewId) {
     // Navigating dismisses the player. The rail lives outside `<main>`, so it

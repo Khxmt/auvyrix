@@ -77,6 +77,9 @@ export interface UiSettings {
    *  colours. Named for the off state so an absent field means the shipped
    *  behaviour — the mark ships lit. */
   pulse_breath_off: boolean;
+  /** Whether the full-screen player leaves out its level meter. Named for the
+   *  off state for the same reason. */
+  side_meter_off: boolean;
   accent: string | null;
   /** Indicator-lamp colours as `#rrggbb`, or null for the shipped colour.
    *
@@ -88,6 +91,7 @@ export interface UiSettings {
   led_tone: string | null;
   led_limiter: string | null;
   led_crossfade: string | null;
+  led_sound: string | null;
 }
 
 /** What `set_ui_settings` managed to apply outside the document.
@@ -618,6 +622,9 @@ export interface EngineSnapshot {
    *  after mode, preamp and the clipping cap — or null when nothing is
    *  applied. Set by the engine alone; never computed here from the tags. */
   replay_gain_db: number | null;
+  /** Loudest sample on the left and right since the last event, linear, as it
+   *  is heard. Measured on the engine's output; above 1 is clipping. */
+  peak: [number, number];
   track: TrackSnapshot | null;
 }
 

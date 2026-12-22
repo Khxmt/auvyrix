@@ -34,11 +34,13 @@ created on first write.
     "queue_pane_placement": "under",
     "icon_colors": false,
     "pulse_breath_off": false,
+    "side_meter_off": false,
     "accent": null,
     "led_eq": null,
     "led_tone": null,
     "led_limiter": null,
-    "led_crossfade": null
+    "led_crossfade": null,
+    "led_sound": null
   },
   "audio": {
     "device_id": null,
@@ -114,11 +116,13 @@ created on first write.
 | `ui.queue_pane_placement` | `under`, `side` | `under` |
 | `ui.icon_colors` | `true`, `false` | `false` |
 | `ui.pulse_breath_off` | `true`, `false` | `false` |
+| `ui.side_meter_off` | `true`, `false` | `false` |
 | `ui.accent` | `#rrggbb`, or `null` for the theme's accent | `null` |
 | `ui.led_eq` | `#rrggbb`, or `null` for the shipped colour | `null` |
 | `ui.led_tone` | `#rrggbb`, or `null` for the shipped colour | `null` |
 | `ui.led_limiter` | `#rrggbb`, or `null` for the shipped colour | `null` |
 | `ui.led_crossfade` | `#rrggbb`, or `null` for the shipped colour | `null` |
+| `ui.led_sound` | `#rrggbb`, or `null` for the shipped colour | `null` |
 | `audio.device_id` | WASAPI endpoint ID, or `null` for the system default | `null` |
 | `audio.exclusive` | `true`, `false` | `false` |
 | `audio.buffer_ms` | 5–1000, clamped on load | `20` |
@@ -233,7 +237,7 @@ and a click on any row playing it. Off ships, because a deck is for the track pl
 of the next forty is something you ask for. Off also takes the key out of the player's header:
 this field decides whether the deck has a list in it at all, not whether that list is open.
 Whether an offered pane *is* open is session state and is deliberately not stored
-(`src/lib/views/PlayerView.svelte`), the same way the sound panel's is not; `Q` toggles it while
+(`src/lib/views/PlayerView.svelte`), the same way the equaliser and sound modals' is not; `Q` toggles it while
 the player is up. The pane is text only — no artwork, no row controls — so its height goes on
 rows; editing the queue is still the Queue screen's job. Where it sits is
 `ui.queue_pane_placement`, below. Album and year are fetched from the
@@ -279,11 +283,19 @@ are `--icon-tint-l` and `--icon-tint-c`, theme tokens the light theme restates, 
 every hue the hash can land on readable on the surface it sits on. Off by default: the shipped rail
 is monochrome but for the accent.
 
+`ui.side_meter_off` takes the left and right level meter off the full-screen player, where it stands
+under the Equaliser and Sound keys. Named for the off state, like `ui.pulse_breath_off`, so a file
+written before the meter existed gets it. The switch is at the foot of the DSP page and of the Sound
+modal. It decides only whether the meter is drawn: the engine measures its output either way, and
+measuring only reads.
+
 `ui.led_eq`, `ui.led_tone`, `ui.led_limiter` and `ui.led_crossfade` are the colours of the four
 indicator lamps on the DSP panel — the small LEDs beside the equaliser, tone and limiter switches
-and the crossfade heading, plus the equaliser's second lamp set into the player's surface under
-the sound key, which is the only one visible with the sound panel shut. Each is `#rrggbb` or
-`null` for the shipped colour (green, blue, amber, violet), and each goes through the same
+and the crossfade heading. Two more are set into the player's surface, visible with both modals
+shut: the equaliser's second lamp under its key, in the same colour, and one under the Sound key
+with a colour of its own, `ui.led_sound`. That one is lit while anything behind the key is switched
+in — ReplayGain, tone, limiter, balance, width, tempo or crossfade. Each colour is `#rrggbb` or
+`null` for the shipped one (green, blue, amber, violet, cyan), and each goes through the same
 six-hex-digit validation as the accent, on both sides, for the same reason: the webview writes it
 into a `color-mix()` as a *value*, where a hand-edited string would void every rule using it.
 
@@ -293,7 +305,7 @@ the write path that rebuilds filter coefficients and goes to the engine. The col
 on the DSP page all the same, next to the switches they report, because that is where someone
 looking at a lamp is.
 
-Four colours rather than one accent: four lamps in one colour is a row of identical dots, and the
+Five colours rather than one accent: a set of lamps in one colour is a row of identical dots, and the
 point of a lamp beside a switch is knowing which switch it belongs to without reading the label.
 
 `window` is its own section rather than four more `ui` fields, for two reasons. `close_action`
@@ -381,7 +393,7 @@ would mean every control is dead until a switch nobody knows about is found.
 
 | Field | Range | Notes |
 |---|---|---|
-| `enabled` | bool | Master. Off, every stage is set neutral — not skipped — so a bypass is a bypass rather than a chain being stepped around |
+| `enabled` | bool | Master. Off, every stage is set neutral — not skipped — so a bypass is a bypass rather than a chain being stepped around. ReplayGain goes with it, though the engine applies that ahead of the chain; the crossfade does not, being between two tracks rather than in the path of either |
 | `eq_enabled`, `preamp_db`, `bands_db` | ±12 dB | Ten peaking sections; the preamp runs in front of them |
 | `eq_mode` | `graphic`, `parametric` | Graphic puts the sections on the ISO centres 31 Hz – 16 kHz at Q 1.41; parametric uses the stored per-band placement below. Switching modes keeps the stored placement |
 | `bands_freq_hz` | 20 … 20000 Hz | Per-band parametric centres. A non-finite entry falls back to that band's graphic centre, not to a bound |

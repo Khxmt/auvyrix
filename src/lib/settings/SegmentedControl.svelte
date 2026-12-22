@@ -1,10 +1,17 @@
-<script lang="ts" generics="T extends string">
+<script lang="ts" generics="T extends string | number">
   /** A single-choice control for a small, fixed set of options.
    *
    *  Implemented as a radio group rather than a row of buttons so that screen
    *  readers announce it as one choice with n options. Roving tabindex: the
    *  group is one tab stop, and arrow keys move between options the way a
-   *  native radio group does. */
+   *  native radio group does.
+   *
+   *  Two looks. The plain one sizes each option to its label, which is what a
+   *  Settings row has room for. `glide` gives every option the same width and
+   *  draws the selection as one raised tile that slides between them: the
+   *  equal widths are what let it be placed by its index alone, with a
+   *  `translate` in its own widths, so nothing is measured and nothing but a
+   *  transform moves. */
 
   interface Option {
     value: T;
@@ -17,9 +24,14 @@
     onChange: (value: T) => void;
     /** Names the group for assistive technology. */
     label: string;
+    /** The sliding look; see above. */
+    glide?: boolean;
+    /** With `glide`: take the full width on offer rather than the least the
+     *  labels need. */
+    fill?: boolean;
   }
 
-  let { value, options, onChange, label }: Props = $props();
+  let { value, options, onChange, label, glide = false, fill = false }: Props = $props();
 
   let group: HTMLDivElement;
 
@@ -48,15 +60,27 @@
 <!-- The keyboard handler sits on the radios, not the group. A radiogroup is a
      composite widget: the roving tabindex makes one radio focusable and the
      group itself is never a tab stop, so a handler up here would never fire. -->
-<div bind:this={group} class="segmented" role="radiogroup" aria-label={label}>
-  {#each options as option (option.value)}
+<div
+  bind:this={group}
+  class="segmented"
+  class:glide
+  class:fill
+  role="radiogroup"
+  aria-label={label}
+  style:--n={options.length}
+  style:--i={index}
+>
+  {#if glide && index >= 0}
+    <span class="tile" aria-hidden="true"></span>
+  {/if}
+  {#each options as option, i (option.value)}
     <button
       type="button"
       role="radio"
       class="segment"
       class:on={option.value === value}
       aria-checked={option.value === value}
-      tabindex={option.value === value ? 0 : -1}
+      tabindex={option.value === value || (index < 0 && i === 0) ? 0 : -1}
       onclick={() => onChange(option.value)}
       onkeydown={onKeyDown}
     >
@@ -102,5 +126,64 @@
   .segment.on {
     background: var(--bg-selected);
     color: var(--accent);
+  }
+
+  /* --- glide --- */
+
+  .segmented.glide {
+    position: relative;
+    display: inline-grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    gap: 0;
+    padding: 3px;
+    border: 0;
+    border-radius: calc(var(--r-sm) + 3px);
+    background: color-mix(in oklab, var(--bg-sunken) 72%, transparent);
+    box-shadow:
+      inset 0 1px 3px rgb(var(--shadow-color) / calc(0.5 * var(--shadow-strength))),
+      inset 0 0 0 1px var(--border);
+  }
+
+  .segmented.glide.fill {
+    display: grid;
+  }
+
+  .tile {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    left: 3px;
+    width: calc((100% - 6px) / var(--n));
+    translate: calc(var(--i) * 100%) 0;
+    border-radius: var(--r-sm);
+    background-color: color-mix(in oklab, var(--text) 9%, var(--bg-elevated));
+    background-image: var(--ctl-face);
+    box-shadow: var(--ctl-rim), var(--shadow-1);
+    transition: translate var(--t-med) var(--ease-out);
+  }
+
+  .glide .segment {
+    /* Over the tile, which is positioned and would otherwise paint on top. */
+    position: relative;
+    height: 24px;
+    padding: 0 12px;
+    border-radius: var(--r-sm);
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .glide.fill .segment {
+    padding: 0 2px;
+  }
+
+  .glide .segment.on {
+    background: none;
+    color: var(--text);
+  }
+
+  .glide .segment:hover:not(.on) {
+    background: none;
   }
 </style>

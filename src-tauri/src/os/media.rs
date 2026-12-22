@@ -352,6 +352,7 @@ mod tests {
             exclusive: false,
             device_name: Some("Headphones".into()),
             replay_gain_db: None,
+            peak: [0.0; 2],
             track,
         }
     }

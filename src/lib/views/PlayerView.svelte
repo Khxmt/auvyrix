@@ -19,8 +19,9 @@
   import VolumeKnob from '../player/VolumeKnob.svelte';
   import CyclingLabel from '../player/CyclingLabel.svelte';
   import LyricsPanel from '../player/LyricsPanel.svelte';
+  import LevelMeter from '../player/LevelMeter.svelte';
   import QueuePane from '../player/QueuePane.svelte';
-  import DspPanel from '../dsp/DspPanel.svelte';
+  import DspModal from '../dsp/DspModal.svelte';
   import Led from '../dsp/Led.svelte';
   import PulseMark from '../PulseMark.svelte';
   import { artworkUrl, preloadArtwork } from '../artwork';
@@ -526,30 +527,40 @@
 
   // --- sound ---------------------------------------------------------------
   //
-  // The DSP panel opens under the stage — under the lyrics when those are up,
-  // since they share that row — rather than over it. The artwork, the title
-  // and the transport stay where they are and the panel takes the space
-  // between them and the seek bar, so reaching for a fader never costs sight
-  // of what is playing.
+  // The equaliser and the rest of the chain open as a see-through modal each,
+  // over the deck rather than in it: the artwork keeps its size, and the glass
+  // keeps it in sight, so reaching for a fader never costs sight of what is
+  // playing. One at a time, which is why this is one value and not two flags.
   //
   // Shut by default, every time. Unlike the lyrics viewer this has no
-  // "open with the player" setting: the panel is tall, and a screen that
-  // opens on a bench of faders is a screen that has forgotten it is a player.
-  let soundOpen = $state(false);
+  // "open with the player" setting: a screen that opens on a bench of faders
+  // is a screen that has forgotten it is a player.
+  //
+  // Named functions rather than inline arrows for the reason given at the tag
+  // editor above: this view re-renders on every engine tick.
+  let dspModal = $state<'eq' | 'sound' | null>(null);
 
-  function toggleSound() {
-    soundOpen = !soundOpen;
+  function openEqualiser() {
+    dspModal = 'eq';
+  }
+
+  function openSound() {
+    dspModal = 'sound';
+  }
+
+  function closeDspModal() {
+    dspModal = null;
   }
 
   // --- queue ---------------------------------------------------------------
   //
-  // The queue pane shares the band under the stage with the sound panel, and
-  // opens shut for the same reason: a deck is for the track playing, and a
-  // list of the next forty is something you ask for. Offered at all only when
+  // The queue pane lies in the band under the stage, and starts shut: a deck is
+  // for the track playing, and a list of the next forty is something you ask
+  // for. Offered at all only when
   // the setting says so (Look and Feel → "Queue pane"), and the key goes with
   // it — a header key that opens nothing is worse than no key.
   //
-  // Not stored, like `soundOpen`: whether a pane is open is where you are in a
+  // Not stored, like `dspModal`: whether a pane is open is where you are in a
   // session, not a preference.
   let queueOpen = $state(false);
 
@@ -638,17 +649,17 @@
          play first.
 
          The lamp under the key is why the button is worth looking at while the
-         panel is shut: an equaliser that is in the path is an equaliser that
+         modal is shut: an equaliser that is in the path is an equaliser that
          has taken the bit-perfect badge off, and that should be visible
-         without opening a panel to find out. It is set into the player's
+         without opening anything to find out. It is set into the player's
          surface below the key rather than tucked against the glyph, because
          that is where an indicator sits on a piece of hardware — under the
          switch it reports, not on it. -->
-    <div class="sound-key">
+    <div class="lamp-key">
       <TransportButton
-        label={soundOpen ? 'Hide the sound panel' : 'Equaliser and sound'}
-        active={soundOpen}
-        onclick={toggleSound}
+        label="Equaliser"
+        active={dspModal === 'eq'}
+        onclick={openEqualiser}
       >
         <Icon name="equalizer" size={19} />
       </TransportButton>
@@ -662,9 +673,33 @@
         />
       </span>
     </div>
+    <!-- The same lamp for the other modal, lit while anything in it is
+         switched in. -->
+    <div class="lamp-key">
+      <TransportButton
+        label="Sound: ReplayGain, tone, limiter and crossfade"
+        active={dspModal === 'sound'}
+        onclick={openSound}
+      >
+        <Icon name="dial" size={19} />
+      </TransportButton>
+      <span class="lamp">
+        <Led
+          on={dsp.soundEngaged}
+          color={settings.led.sound}
+          size={12}
+          label="Sound"
+          title="Sound"
+        />
+      </span>
+    </div>
   </header>
 
-  <div class="stage-row" class:with-lyrics={lyricsOpen}>
+  <div
+    class="stage-row"
+    class:with-lyrics={lyricsOpen}
+    class:with-meter={!settings.sideMeterOff}
+  >
   <div
     class="pager"
     bind:this={pagerEl}
@@ -720,21 +755,17 @@
       />
     </div>
   {/if}
-  </div>
 
-  {#if soundOpen}
-    <!-- Its own scroll region: the panel is taller than the space under the
-         artwork on a short window, and the transport below it must not be
-         pushed off the screen to reach a fader. -->
-    <div class="sound-slot">
-      <DspPanel compact />
+  {#if !settings.sideMeterOff}
+    <div class="side-meter">
+      <LevelMeter />
     </div>
   {/if}
+  </div>
 
   {#if queueShown}
     <!-- One slot, two placements. Lying in the band it is a bounded, scrolling
-         row of the column — its own scroll region for the reason the sound
-         panel has one, so a list never pushes the transport off the bottom of
+         row of the column — its own scroll region, so a list never pushes the transport off the bottom of
          the window. Docked, it leaves the flow entirely and stands against the
          left edge; it stays *here* in the markup rather than at the end of the
          player because the narrow-window fallback puts it back in the flow,
@@ -838,7 +869,7 @@
            depth. The UI never derives it. -->
       <span class="badge exact"><span class="dot"></span> Bit-perfect</span>
     {:else if player.resampling}
-      <span class="badge warn">Resampled by the mixer</span>
+      <span class="badge warn">Resampled <span class="by">by the mixer</span></span>
     {/if}
   </div>
 
@@ -850,6 +881,12 @@
       getPosition={tagEditorPosition}
       onArtworkApplied={onAutoArtworkApplied}
     />
+  {/if}
+
+  <!-- Portalled to the body, so it has to be taken down when the player starts
+       to leave rather than fading with it. -->
+  {#if dspModal !== null && !closing}
+    <DspModal section={dspModal} onClose={closeDspModal} />
   {/if}
 </div>
 
@@ -974,6 +1011,14 @@
     height: var(--player-bar-h);
   }
 
+  /* The keys keep their size in a narrow window and the space between them
+     gives way, so the last ones are not pushed off the end of the bar. */
+  @media (width < 620px) {
+    .bar {
+      gap: 4px;
+    }
+  }
+
   .source {
     flex: 1;
     min-width: 0;
@@ -1000,6 +1045,34 @@
     display: flex;
     align-items: stretch;
     gap: 18px;
+    position: relative;
+    container: stage / inline-size;
+  }
+
+  /* The level meter, in the column the Equaliser and Sound keys end.
+     Out of the flow, so the artwork stays on the centre line the title and the
+     transport share, and inert, so a drag that starts on it still turns the
+     covers. */
+  .side-meter {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1;
+    pointer-events: none;
+  }
+
+  /* The lyrics reach the same edge, so they give the meter its column. */
+  .stage-row.with-lyrics.with-meter {
+    padding-right: calc(var(--ctl-size) + 12px);
+  }
+
+  /* The smallest window with the nav rail open: nothing beside the artwork to
+     stand it in. */
+  @container stage (width < 240px) {
+    .side-meter {
+      display: none;
+    }
   }
 
   .lyrics-slot {
@@ -1021,13 +1094,11 @@
     }
   }
 
-  /* The dot on the sound key: lit while any stage is engaged. Static, and
-     outside the icon so it does not move with it. */
-  /* The sound key and its lamp. The lamp is positioned out of flow so the
+  /* The equaliser and sound keys and their lamps. A lamp is positioned out of flow so the
      header keeps its height whatever `--ctl-size` the skin sets: it hangs into
      the 14px gap below the bar, which is the player's own surface and is empty
      at this edge — the artwork below is centred. */
-  .sound-key {
+  .lamp-key {
     position: relative;
     display: grid;
     place-items: center;
@@ -1038,7 +1109,7 @@
      `:global`: the two rules would have equal specificity and the winner would
      come down to stylesheet order between components, which nothing here
      controls. */
-  .sound-key .lamp {
+  .lamp-key .lamp {
     position: absolute;
     top: calc(100% + 3px);
     left: 50%;
@@ -1046,21 +1117,7 @@
     line-height: 0;
   }
 
-  /* The sound panel, under the stage and above the title. Its own scroller,
-     and a bounded share of the height: the player is still a player with the
-     panel open, so the artwork keeps the room it needs to be worth looking
-     at. */
-  .sound-slot {
-    flex: none;
-    width: 100%;
-    max-height: min(46vh, 420px);
-    overflow-y: auto;
-    overflow-x: hidden;
-    padding-right: 2px;
-    animation: sound-in var(--t-med) var(--ease-out);
-  }
-
-  @keyframes sound-in {
+  @keyframes queue-in {
     from {
       opacity: 0;
       translate: 0 -10px;
@@ -1071,8 +1128,9 @@
     }
   }
 
-  /* The queue pane, in the same band as the sound panel and sized the same
-     way. Flex column with its own height so the virtual list inside can bound
+  /* The queue pane, in the band under the stage and above the title: a bounded
+     share of the height, so the artwork keeps the room it needs to be worth
+     looking at. Flex column with its own height so the virtual list inside can bound
      its viewport — a list in an unbounded box renders every row. */
   .queue-slot {
     flex: none;
@@ -1081,14 +1139,13 @@
     width: 100%;
     min-height: 0;
     height: min(34vh, 320px);
-    animation: sound-in var(--t-med) var(--ease-out);
+    animation: queue-in var(--t-med) var(--ease-out);
   }
 
-  /* With a panel up the stage gives ground rather than the transport: the
+  /* With the queue up the stage gives ground rather than the transport: the
      covers shrink, the keys stay where the hand expects them. A docked queue
      pane is exempt — it takes width, not height, so the stage has nothing to
      give it. */
-  .player:has(.sound-slot) .stage-row,
   .player:has(.queue-slot:not(.docked)) .stage-row {
     min-height: 120px;
   }
@@ -1155,7 +1212,7 @@
       width: 100%;
       height: min(34vh, 320px);
       padding-left: 0;
-      animation-name: sound-in;
+      animation-name: queue-in;
     }
 
     .player:has(.queue-slot.docked) {
@@ -1367,6 +1424,7 @@
     align-items: center;
     gap: 7px;
     height: 26px;
+    max-width: 100%;
     overflow: hidden;
   }
 
@@ -1380,6 +1438,15 @@
     font-size: 11px;
     font-weight: 600;
     color: var(--text-faint);
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  /* The verdicts keep their full width; what gives way in a narrow window is a
+     device name, which ellipsizes and is in the badge's tooltip. */
+  .badge.exact,
+  .badge.warn {
+    flex: none;
   }
 
   .badge.exact {
@@ -1389,7 +1456,14 @@
   }
 
   .badge.warn {
+    gap: 0.3em;
     color: var(--warning);
+  }
+
+  @media (width < 620px) {
+    .badge .by {
+      display: none;
+    }
   }
 
   .dot {

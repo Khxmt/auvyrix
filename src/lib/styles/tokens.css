@@ -29,6 +29,11 @@
   --bg-elevated: #1c2230;
   --bg-sunken: #06080c;
   --bg-overlay: rgb(10 12 17 / 0.92);
+  /* The player's equaliser and sound modals: the base colour thinned until the
+     artwork behind reads through it. Only for a surface that also blurs what
+     is behind it (`dsp/DspModal.svelte`) — at this alpha, unblurred, text on
+     it would be fighting the cover. */
+  --bg-glass: rgb(10 12 17 / 0.72);
   --bg-hover: rgb(255 255 255 / 0.045);
   --bg-press: rgb(255 255 255 / 0.08);
   --bg-selected: rgb(45 212 191 / 0.12);
@@ -100,6 +105,13 @@
   --danger: #f87171;
   --warning: #fbbf24;
   --success: #34d399;
+
+  /* --- level meter --- [theme]
+     The lamps of `player/LevelMeter.svelte`, and the unlit lens they share. */
+  --meter-ok: #22e07a;
+  --meter-hot: #ffb020;
+  --meter-clip: #ff2d3d;
+  --meter-off: #0b0e14;
 
   /* --- radii --- [skin] */
   --r-xs: 4px;
@@ -226,6 +238,7 @@
   --bg-elevated: #ffffff;
   --bg-sunken: #eef1f6;
   --bg-overlay: rgb(255 255 255 / 0.92);
+  --bg-glass: rgb(247 249 252 / 0.76);
   --bg-hover: rgb(10 12 17 / 0.04);
   --bg-press: rgb(10 12 17 / 0.08);
   --bg-selected: rgb(13 148 136 / 0.12);
@@ -251,6 +264,12 @@
      a pastel on white. */
   --icon-tint-l: 56%;
   --icon-tint-c: 0.145;
+
+  /* Deeper lamps over a pale lens, for the same reason. */
+  --meter-ok: #0fae5a;
+  --meter-hot: #e08600;
+  --meter-clip: #e5091f;
+  --meter-off: #d5dae3;
 
   /* Band colours, deeper step: the dark-theme hues are pastels on white. */
   --band-1: #e11d48;

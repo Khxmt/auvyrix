@@ -267,6 +267,15 @@ pub struct UiSettings {
     /// stored here.
     #[serde(default)]
     pub pulse_breath_off: bool,
+    /// Whether the full-screen player leaves out the left and right level
+    /// meter that stands under its Equaliser and Sound keys. Named for the off
+    /// state, as [`pulse_breath_off`](Self::pulse_breath_off) is, because the
+    /// meter is what ships.
+    ///
+    /// Only whether it is drawn: the engine measures either way, by reading
+    /// samples it already has, so this has no bearing on the audio.
+    #[serde(default)]
+    pub side_meter_off: bool,
     /// Accent override as `#rrggbb`, lowercase, or `None` for the theme's own
     /// accent. Validated by [`UiSettings::sanitized`].
     #[serde(default)]
@@ -274,7 +283,7 @@ pub struct UiSettings {
     /// Colour of the equaliser indicator lamp, as `#rrggbb`, or `None` for the
     /// shipped colour.
     ///
-    /// The four lamps are appearance, not processing: they report what the DSP
+    /// The lamps are appearance, not processing: they report what the DSP
     /// chain has switched on, and which hue they report it in changes nothing
     /// about the audio. That is why they live here beside the accent rather
     /// than in [`DspSettings`] — a write of a lamp colour must not go down the
@@ -291,6 +300,11 @@ pub struct UiSettings {
     /// Colour of the crossfade indicator lamp. See [`led_eq`](Self::led_eq).
     #[serde(default)]
     pub led_crossfade: Option<String>,
+    /// Colour of the lamp under the player's Sound key, which reports the
+    /// whole of that modal rather than one stage. See
+    /// [`led_eq`](Self::led_eq).
+    #[serde(default)]
+    pub led_sound: Option<String>,
 }
 
 /// Bring a stored colour into the one shape the webview may write as an inline
@@ -319,6 +333,7 @@ impl UiSettings {
         self.led_tone = sanitized_hex(self.led_tone);
         self.led_limiter = sanitized_hex(self.led_limiter);
         self.led_crossfade = sanitized_hex(self.led_crossfade);
+        self.led_sound = sanitized_hex(self.led_sound);
         self
     }
 }
@@ -853,11 +868,13 @@ mod tests {
                 queue_pane_placement: QueuePlacementId::Side,
                 icon_colors: true,
                 pulse_breath_off: true,
+                side_meter_off: true,
                 accent: Some("#ff8800".to_string()),
                 led_eq: Some("#4ade80".to_string()),
                 led_tone: Some("#60a5fa".to_string()),
                 led_limiter: Some("#fb923c".to_string()),
                 led_crossfade: Some("#a78bfa".to_string()),
+                led_sound: Some("#2dd4bf".to_string()),
             },
             library: LibrarySettings {
                 last_folder: Some("C:/Music".to_string()),
@@ -1009,6 +1026,7 @@ mod tests {
         );
         assert!(!loaded.ui.icon_colors, "the rail ships monochrome");
         assert!(!loaded.ui.pulse_breath_off, "the mark ships lit and breathing");
+        assert!(!loaded.ui.side_meter_off, "the player ships with its meter");
         assert_eq!(loaded.ui.accent, None);
     }
 
@@ -1060,6 +1078,7 @@ mod tests {
             led_tone: Some("green".to_string()),
             led_limiter: Some("  #fb923c  ".to_string()),
             led_crossfade: Some("#a78bfa".to_string()),
+            led_sound: Some("#2DD4BF; color: red".to_string()),
             ..UiSettings::default()
         }
         .sanitized();
@@ -1068,6 +1087,7 @@ mod tests {
         assert_eq!(ui.led_tone, None, "a name is not a value a custom property may carry");
         assert_eq!(ui.led_limiter.as_deref(), Some("#fb923c"), "trimmed");
         assert_eq!(ui.led_crossfade.as_deref(), Some("#a78bfa"));
+        assert_eq!(ui.led_sound, None, "nothing may ride in behind a valid colour");
     }
 
     #[test]
@@ -1078,11 +1098,12 @@ mod tests {
         let loaded = load_from(&path);
         // None is "the shipped colour", which the webview supplies: a build
         // older than the lamps wrote no such field, and must not come back
-        // with four black ones.
+        // with black ones.
         assert_eq!(loaded.ui.led_eq, None);
         assert_eq!(loaded.ui.led_tone, None);
         assert_eq!(loaded.ui.led_limiter, None);
         assert_eq!(loaded.ui.led_crossfade, None);
+        assert_eq!(loaded.ui.led_sound, None);
     }
 
     #[test]

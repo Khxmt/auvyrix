@@ -299,6 +299,25 @@ class DspState {
     );
   });
 
+  /** Whether anything in the player's Sound modal is switched in — what the
+   *  lamp under its key reports.
+   *
+   *  Tone counts by its switch, as its own lamp does, so this one is lit
+   *  whenever any lamp inside the modal is. The crossfade alone counts without
+   *  the master switch, because the engine runs it without consulting it: it
+   *  happens between two decoders rather than in the chain, and a lamp that
+   *  went dark while it carried on would be wrong. */
+  readonly soundEngaged = $derived(
+    this.crossfadeMs > 0 ||
+      (this.enabled &&
+        (this.replayGainMode !== 'off' ||
+          this.toneEnabled ||
+          this.limiter ||
+          this.balance !== 0 ||
+          this.stereoExpand !== 0 ||
+          this.tempo !== 1))
+  );
+
   /** The chain's combined response, as points to draw.
    *
    *  Log-spaced across the audible band, because that is how the ear is

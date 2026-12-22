@@ -431,14 +431,22 @@ bug in the shuffle.
   well as while one is engaged. A crossfade takes the claim off for the length of the
   transition. The master switch sets every stage neutral rather than skipping the chain, so a
   bypass is a bypass.
-- **The panel**, `src/lib/dsp/`, rendered in two places from one component: the DSP page
-  in Settings, and under the stage in the full-screen player. Ten faders, a preamp, four knobs
-  and a tempo knob with its steppers, a drawn response curve, and thirteen presets.
+- **The panel**, `src/lib/dsp/`, rendered in two places from one component: whole on the DSP
+  page in Settings, and in the full-screen player as two see-through modals, Equaliser and
+  Sound, each behind a key in the header (`DspModal.svelte`). Ten faders, a preamp, a drawn
+  response curve and thirteen presets; then one rack holding the ReplayGain, tone and limiter
+  switches over bass and treble as a large pair, with ReplayGain preamp, balance, width and
+  tempo beside them.
 - **The indicator lamps**, `src/lib/dsp/Led.svelte`: one beside the equaliser, tone and
-  limiter switches and the crossfade heading, and one set into the player's surface under the
-  sound key, which is the only one visible with the panel shut. Each reports whether its stage
-  is in the path, and each takes a colour of its own (`ui.led_*` in the settings file). They
+  limiter switches and the crossfade heading, and one set into the player's surface under each
+  of the equaliser and Sound keys, which are the two visible with both modals shut. Each reports
+  whether what it stands beside is in the path — the Sound key's, anything in that modal — and each takes a colour of its own (`ui.led_*` in the settings file). They
   are appearance, not processing — see `docs/settings.md`.
+- **The level meter**, `src/lib/player/LevelMeter.svelte` over `audio/meter.rs`: a left and a
+  right column of square LEDs standing under the player's Equaliser and Sound keys, 31 steps of
+  1.5 dB and a red one that lights only when a sample is driven past full scale. It reads the
+  engine's output, level included, and is timed to what is heard rather than to what has been
+  decoded. Its switch is on the DSP page and in the Sound modal.
 
 Headless: biquad magnitudes are asserted against the analytic figures at every band, gain and
 rate (and every band is checked for pole stability); each stage is asserted to be

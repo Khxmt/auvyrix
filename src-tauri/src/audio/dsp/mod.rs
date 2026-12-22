@@ -221,6 +221,25 @@ impl DspConfig {
         u64::from(self.crossfade_ms) * u64::from(rate) / 1000
     }
 
+    /// The ReplayGain these settings apply to a file carrying `tags`, in
+    /// decibels, or `None` for no gain at all.
+    ///
+    /// The engine applies ReplayGain outside [`DspChain`], so the gate in
+    /// [`DspChain::apply`] never reaches it and the master switch has to be
+    /// honoured here instead. Every caller asks this rather than
+    /// [`replaygain::effective_gain_db`], which knows nothing of the switch.
+    pub fn replay_gain_db(&self, tags: &replaygain::ReplayGainTags) -> Option<f32> {
+        if !self.enabled {
+            return None;
+        }
+        replaygain::effective_gain_db(
+            self.replay_gain_mode,
+            self.replay_gain_preamp_db,
+            self.replay_gain_prevent_clipping,
+            tags,
+        )
+    }
+
     /// Whether these settings leave the signal alone, judged on the values
     /// alone.
     ///
@@ -421,6 +440,29 @@ mod tests {
 
     fn ramp(frames: usize, channels: usize) -> Vec<f32> {
         (0..frames * channels).map(|i| ((i % 97) as f32 / 48.0) - 1.0).collect()
+    }
+
+    /// ReplayGain sits outside the chain, so the chain's own gate cannot
+    /// switch it out; before this was asked of the config, turning the master
+    /// off left every tagged track still being scaled.
+    #[test]
+    fn the_master_switch_takes_replaygain_out_and_puts_it_back() {
+        let tags = replaygain::ReplayGainTags {
+            track_gain_db: Some(-6.0),
+            album_gain_db: Some(-3.0),
+            ..Default::default()
+        };
+        for (mode, gain) in
+            [(replaygain::ReplayGainMode::Track, -6.0), (replaygain::ReplayGainMode::Album, -3.0)]
+        {
+            let on = DspConfig { replay_gain_mode: mode, ..Default::default() };
+            assert_eq!(on.replay_gain_db(&tags), Some(gain));
+
+            let off = DspConfig { enabled: false, ..on };
+            assert_eq!(off.replay_gain_db(&tags), None, "{mode:?} survived the master switch");
+            assert!(off.is_neutral(), "and the settings agree that nothing is engaged");
+            assert_eq!(off.replay_gain_mode, mode, "the choice is kept for switching back on");
+        }
     }
 
     #[test]

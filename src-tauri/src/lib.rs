@@ -434,7 +434,7 @@ fn spawn_state_pump(app: tauri::AppHandle) {
                 // The engine is dropped during shutdown; that is the signal to
                 // stop, not an error.
                 let Some(engine) = app.try_state::<Engine>() else { break };
-                let snapshot = engine.snapshot();
+                let snapshot = engine.sample();
 
                 if last.as_ref() == Some(&snapshot) {
                     continue;

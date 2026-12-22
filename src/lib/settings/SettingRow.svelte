@@ -28,17 +28,21 @@
 </div>
 
 <style>
+  /* Wraps rather than squeezes: a control is as wide as its options, so in a
+     narrow window it goes under the text — at the start of its line, which is
+     what `space-between` does with one item — instead of over it. */
   .row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 20px;
+    gap: 10px 20px;
     padding: 11px 0;
     min-height: var(--row-h);
   }
 
   .row.stacked {
-    flex-direction: column;
+    flex-flow: column nowrap;
     align-items: stretch;
     gap: 12px;
   }
@@ -47,7 +51,14 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    /* The least the text is worth reading at; short of it, the row wraps. */
+    flex: 1 1 200px;
     min-width: 0;
+  }
+
+  /* In a column the basis above would be a height. */
+  .stacked .text {
+    flex: none;
   }
 
   .label {
@@ -65,6 +76,7 @@
     display: flex;
     justify-content: flex-end;
     min-width: 0;
+    max-width: 100%;
   }
 
   .stacked .control {

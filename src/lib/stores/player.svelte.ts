@@ -81,6 +81,11 @@ class PlayerState {
    *  them would skip the preamp and the clipping cap the engine applies. */
   replayGainDb = $state<number | null>(null);
 
+  /** Loudest output sample on the left and right since the last event, linear.
+   *  Above 1 the output is clipping. Raw, because it is replaced whole at
+   *  ~60Hz and nothing watches one side of it. */
+  peak = $state.raw<readonly [number, number]>([0, 0]);
+
   /** Position shown while the user drags the seek bar, so engine updates at
    *  60Hz do not fight the drag. Null when not scrubbing. */
   scrubbing = $state<number | null>(null);
@@ -186,6 +191,7 @@ class PlayerState {
     this.exclusive = s.exclusive;
     this.deviceName = s.device_name ?? null;
     this.replayGainDb = s.replay_gain_db ?? null;
+    this.peak = s.peak ?? [0, 0];
   }
 
   load(path: string, play = true) {

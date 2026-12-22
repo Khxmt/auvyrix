@@ -41,6 +41,12 @@
       .join('\n');
   });
 
+  /** "48k" / "44.1k": a whole rate without its ".0", as every other rate here
+   *  is written, and because the badge has no width to spare for it. */
+  const mixedRate = $derived(
+    `${player.deviceRate % 1000 === 0 ? player.deviceRate / 1000 : (player.deviceRate / 1000).toFixed(1)}k`
+  );
+
   function toggleMute() {
     player.toggleMute();
     toast.info(player.muted ? 'Muted' : `Volume ${Math.round(player.volume * 100)}%`);
@@ -156,7 +162,7 @@
            `stores/playlist.svelte.ts`.
            One either side of the row, so play/pause is in the middle of the
            transport rather than one button right of centre. -->
-      <TransportModes show="shuffle" size={16} />
+      <span class="mode"><TransportModes show="shuffle" size={16} /></span>
       <TransportButton
         label="Previous track"
         disabled={!hasTrack}
@@ -180,7 +186,7 @@
       >
         <Icon name="next" size={19} />
       </TransportButton>
-      <TransportModes show="repeat" size={16} />
+      <span class="mode"><TransportModes show="repeat" size={16} /></span>
     </div>
 
     <div class="seek">
@@ -219,7 +225,7 @@
           maxWidth="146px"
         />
         {#if player.resampling}
-          <span class="conv">→ {(player.deviceRate / 1000).toFixed(1)}k</span>
+          <span class="conv">→ {mixedRate}</span>
         {/if}
       </span>
     {/if}
@@ -239,7 +245,7 @@
     height: var(--nowplaying-h);
     flex: none;
     display: grid;
-    grid-template-columns: minmax(180px, 1fr) minmax(320px, 2fr) minmax(180px, 1fr);
+    grid-template-columns: minmax(200px, 1fr) minmax(280px, 2fr) minmax(200px, 1fr);
     align-items: center;
     gap: 16px;
     padding-inline: 14px;
@@ -441,6 +447,11 @@
     text-align: center;
   }
 
+  /* Only there to be hidden; the row lays out the key inside it. */
+  .mode {
+    display: contents;
+  }
+
   /* --- right --- */
   .right {
     display: flex;
@@ -486,4 +497,57 @@
     box-shadow: 0 0 6px var(--accent-glow);
   }
 
+  /* --- narrow windows ---
+     The window goes down to 420px (`tauri.conf.json`) and the three columns
+     above need 740. Each step gives up the least useful thing left: first the
+     badge, then the seek bar's place in the middle column, then the two modes.
+     All three are still on the full player, one click away on the track; the
+     transport, the seek bar and the volume are never given up.
+     At the end of the sheet, so these win over the rules they adjust. */
+  @media (width < 740px) {
+    .bar {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) auto;
+      gap: 12px;
+    }
+
+    .badge {
+      display: none;
+    }
+  }
+
+  /* The seek bar takes a row of its own, the full width of the window. The bar
+     keeps its height — the toasts are placed from the same token — so the
+     cover gives up a little of its own. */
+  @media (width < 620px) {
+    .bar {
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      align-content: center;
+      gap: 2px 10px;
+    }
+
+    .center {
+      display: contents;
+    }
+
+    .identity {
+      padding-block: 0;
+    }
+
+    .art {
+      width: calc(var(--art-size-bar) - 6px);
+      height: calc(var(--art-size-bar) - 6px);
+    }
+
+    .seek {
+      grid-row: 2;
+      grid-column: 1 / -1;
+      max-width: none;
+    }
+  }
+
+  @media (width < 520px) {
+    .mode {
+      display: none;
+    }
+  }
 </style>

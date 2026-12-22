@@ -89,6 +89,11 @@
 
   .phrase {
     grid-area: phrase;
+    /* A grid item that is not stretched is never narrower than its min-content,
+       which for `nowrap` text is the whole line. Without this cap a squeezed
+       box leaves the phrase at full length, spilling over the badge's border
+       and the control beside it instead of ellipsizing. */
+    max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

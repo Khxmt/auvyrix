@@ -3,8 +3,8 @@
    *
    *  It reports a stage of the chain being in or out. It is never a control —
    *  the switch beside it is — so it takes no pointer events and, where the
-   *  switch already carries the state for assistive technology (`aria-pressed`
-   *  on the pills in `DspPanel`), it is hidden from it rather than announcing
+   *  switch already carries the state for assistive technology (`aria-checked`
+   *  on the switches in `DspPanel`), it is hidden from it rather than announcing
    *  the same fact twice. Pass `label` only where nothing else says it, as the
    *  player's header does.
    *

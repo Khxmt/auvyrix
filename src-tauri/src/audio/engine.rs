@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
@@ -37,8 +37,9 @@ use serde::Serialize;
 
 use super::decoder::{DecodedBlock, Decoder, SourceSpec};
 use super::dsp::crossfade::Fade;
-use super::dsp::replaygain::{effective_gain_db, ReplayGain};
+use super::dsp::replaygain::ReplayGain;
 use super::dsp::{DspChain, DspConfig};
+use super::meter::{Meter, Peak};
 use super::output::{
     encode_f32_into, encode_i32_into, i32_to_f32, smallest_format_for_bits, AudioSink,
     SampleFormat, StreamFormat,
@@ -168,6 +169,11 @@ pub struct EngineSnapshot {
     /// runs ahead of the shown track by up to a ring of audio across a
     /// gapless or crossfade boundary.
     pub replay_gain_db: Option<f32>,
+    /// Loudest sample on the left and right since the last event, linear, at
+    /// the point the listener has reached. Measured on what is handed to the
+    /// device, level included; above 1.0 the encoder is clamping it, which is
+    /// clipping. Zero unless something is playing.
+    pub peak: Peak,
     pub track: Option<TrackSnapshot>,
 }
 
@@ -256,6 +262,10 @@ struct SharedState {
     /// (there is no stable `AtomicF32`): a decibel is a display value here,
     /// and a thousandth of one is far finer than anything shown.
     replay_gain_milli_db: std::sync::atomic::AtomicI32,
+    /// Output peaks since the sampler last took them, left and right, as
+    /// `f32` bits. The bits of non-negative floats sort the way the floats
+    /// do, which is what lets `fetch_max` keep the loudest.
+    peak: [AtomicU32; 2],
     track: Mutex<Option<TrackSnapshot>>,
 }
 
@@ -276,8 +286,20 @@ impl SharedState {
             exclusive: AtomicBool::new(false),
             device_name: Mutex::new(None),
             replay_gain_milli_db: std::sync::atomic::AtomicI32::new(i32::MIN),
+            peak: [AtomicU32::new(0), AtomicU32::new(0)],
             track: Mutex::new(None),
         }
+    }
+
+    fn raise_peak(&self, peak: Peak) {
+        for (held, side) in self.peak.iter().zip(peak) {
+            held.fetch_max(side.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Read the peaks and start the next interval from silence.
+    fn take_peak(&self) -> Peak {
+        [0, 1].map(|side| f32::from_bits(self.peak[side].swap(0, Ordering::Relaxed)))
     }
 
     fn snapshot(&self) -> EngineSnapshot {
@@ -299,6 +321,7 @@ impl SharedState {
                     Some(milli as f32 / 1000.0)
                 }
             },
+            peak: [0, 1].map(|side| f32::from_bits(self.peak[side].load(Ordering::Relaxed))),
             track: self.track.lock().clone(),
         }
     }
@@ -353,6 +376,16 @@ impl Engine {
 
     pub fn snapshot(&self) -> EngineSnapshot {
         self.shared.snapshot()
+    }
+
+    /// A snapshot that also starts the next metering interval.
+    ///
+    /// For the state pump alone: `peak` is the loudest since the previous
+    /// call, so a second caller would take peaks the pump then never sees.
+    /// Everyone else reads [`snapshot`](Self::snapshot), which leaves them.
+    pub fn sample(&self) -> EngineSnapshot {
+        let peak = self.shared.take_peak();
+        EngineSnapshot { peak, ..self.shared.snapshot() }
     }
 }
 
@@ -455,6 +488,8 @@ struct Worker {
     /// frames of the track, and a position readout counting output frames
     /// would run slow.
     pending_source_frames: f64,
+    /// Levels measured on the way into `pending`, held until they are heard.
+    meter: Meter,
 
     volume: f32,
     state: PlayState,
@@ -550,6 +585,7 @@ impl Worker {
             pending_at: 0,
             encoded: Vec::new(),
             pending_source_frames: 0.0,
+            meter: Meter::new(),
             volume: 0.75,
             state: PlayState::Stopped,
             eof: false,
@@ -699,6 +735,8 @@ impl Worker {
         self.facts = PlaybackFacts::default();
         self.next_facts = PlaybackFacts::default();
         self.shared.replay_gain_milli_db.store(i32::MIN, Ordering::Relaxed);
+        self.meter.reset(0, 0);
+        self.shared.take_peak();
 
         *self.shared.track.lock() = None;
         self.shared.position_ms.store(0, Ordering::Relaxed);
@@ -730,6 +768,9 @@ impl Worker {
                 tracing::error!(error = %e, "could not pause the output stream");
             }
         }
+        // What is still waiting belongs to audio not heard yet and stays for
+        // the resume; what was heard is over.
+        self.shared.take_peak();
         if self.decoder.is_some() {
             self.set_state(PlayState::Paused);
         }
@@ -819,6 +860,9 @@ impl Worker {
         self.fill_ring();
         self.publish_shown_track();
         self.publish_position();
+        if let Some(peak) = self.meter.heard(self.heard_total_frames(), Instant::now()) {
+            self.shared.raise_peak(peak);
+        }
 
         // A next-track hint that arrives after the decoder already hit EOF
         // (a late command, or a fast consumer) can still join gaplessly:
@@ -991,6 +1035,9 @@ impl Worker {
                 DecodedBlock::Integer(samples) if integer_passthrough => {
                     self.pending_source_frames +=
                         (samples.len() / usize::from(fmt.channels.max(1))) as f64;
+                    // `pending` is empty here, so this block starts exactly
+                    // where the ring's writing has got to.
+                    self.meter.measure_i32(self.pushed, samples);
                     encode_i32_into(samples, fmt.format, &mut self.pending);
                 }
                 DecodedBlock::Integer(samples) => {
@@ -1072,6 +1119,7 @@ impl Worker {
             }
         }
 
+        self.meter.measure_f32(self.staged_frames(fmt), floats);
         encode_f32_into(floats, fmt.format, &mut self.encoded);
         self.pending.extend_from_slice(&self.encoded);
     }
@@ -1101,6 +1149,7 @@ impl Worker {
                     *sample *= self.volume;
                 }
             }
+            self.meter.measure_f32(self.staged_frames(fmt), &tail);
             encode_f32_into(&tail, fmt.format, &mut self.encoded);
             self.pending.extend_from_slice(&self.encoded);
         }
@@ -1188,12 +1237,7 @@ impl Worker {
         let cfg = self.dsp.config();
         let mut incoming_gain = ReplayGain::new();
         incoming_gain.prepare(fmt.sample_rate, fmt.channels);
-        incoming_gain.set_target_db(effective_gain_db(
-            cfg.replay_gain_mode,
-            cfg.replay_gain_preamp_db,
-            cfg.replay_gain_prevent_clipping,
-            &self.next_facts.replay,
-        ));
+        incoming_gain.set_target_db(cfg.replay_gain_db(&self.next_facts.replay));
         incoming_gain.snap_to_target();
 
         self.crossfade = Some(Crossfade {
@@ -1312,6 +1356,13 @@ impl Worker {
         true
     }
 
+    /// Output frames produced since the stream opened: those in the ring, and
+    /// those still staged in `pending` behind them.
+    fn staged_frames(&self, fmt: StreamFormat) -> u64 {
+        let pending = (self.pending.len() - self.pending_at) / fmt.frame_bytes().max(1);
+        self.pushed + pending as u64
+    }
+
     /// Output frames written but not yet consumed by the device.
     fn ring_backlog_frames(&self) -> u64 {
         let (Some(producer), Some(fmt)) = (self.producer.as_ref(), self.device_format) else {
@@ -1426,13 +1477,7 @@ impl Worker {
         // the config: the same settings mean a different gain on every track.
         self.refresh_replay_gain(false);
         if let Some(crossfade) = self.crossfade.as_mut() {
-            let cfg = self.dsp.config();
-            let effective = effective_gain_db(
-                cfg.replay_gain_mode,
-                cfg.replay_gain_preamp_db,
-                cfg.replay_gain_prevent_clipping,
-                &crossfade.facts.replay,
-            );
+            let effective = self.dsp.config().replay_gain_db(&crossfade.facts.replay);
             crossfade.replay_gain.set_target_db(effective);
         }
         self.publish_bit_perfect();
@@ -1447,13 +1492,7 @@ impl Worker {
     /// gapless boundary the walk runs, because the outgoing tail may still
     /// be in the ring when the new track's first block is encoded.
     fn refresh_replay_gain(&mut self, instant: bool) {
-        let cfg = self.dsp.config();
-        let effective = effective_gain_db(
-            cfg.replay_gain_mode,
-            cfg.replay_gain_preamp_db,
-            cfg.replay_gain_prevent_clipping,
-            &self.facts.replay,
-        );
+        let effective = self.dsp.config().replay_gain_db(&self.facts.replay);
         self.replay_gain.set_target_db(effective);
         if instant {
             self.replay_gain.snap_to_target();
@@ -1548,9 +1587,7 @@ impl Worker {
         // everything already pushed belongs to the old track — including the
         // flushed tail above, which is in `pending` but not yet counted in
         // `pushed`, so it is added here.
-        let pending_frames =
-            ((self.pending.len() - self.pending_at) / devfmt.frame_bytes().max(1)) as u64;
-        self.boundary_pushed = Some(self.pushed + pending_frames);
+        self.boundary_pushed = Some(self.staged_frames(devfmt));
         self.boundary_source = self.source_pushed;
         // The incoming track's tags become the current ones, and its gain is
         // walked to over the usual ramp: the outgoing tail may still be
@@ -1636,6 +1673,8 @@ impl Worker {
         }
         self.producer = None;
         self.device_format = None;
+        self.meter.reset(0, 0);
+        self.shared.take_peak();
         self.publish_output_facts();
 
         let spec = self.source_spec.clone().ok_or("reopen without a source spec")?;
@@ -1747,6 +1786,7 @@ impl Worker {
                     // stream, and never from the block loop.
                     self.dsp.prepare(negotiated.sample_rate, negotiated.channels);
                     self.replay_gain.prepare(negotiated.sample_rate, negotiated.channels);
+                    self.meter.reset(negotiated.sample_rate, negotiated.channels);
                     self.publish_output_facts();
                     return Ok(negotiated);
                 }
@@ -2583,6 +2623,66 @@ mod null_and_gapless {
             checked += 1;
         }
         assert!(checked > 1000, "the pattern gave too few loud samples to judge by");
+    }
+
+    /// The loudest either side read over a whole render.
+    fn loudest_over_a_render(volume: f32, dsp: DspConfig) -> f32 {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source_path = dir.path().join("source.wav");
+        write_pattern_wav(&source_path, 44_100, 2, 16, 44_100 * 10);
+
+        let engine = Engine::spawn_with_file_sink(dir.path().join("rendered.wav"));
+        engine.send(EngineCommand::SetVolume(volume)).expect("sending SetVolume");
+        engine.send(EngineCommand::SetDsp(dsp)).expect("sending SetDsp");
+        engine.send(EngineCommand::Load { path: source_path, play: true }).expect("sending Load");
+        wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .expect("the track never loaded");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut loudest = 0.0_f32;
+        loop {
+            let sampled = engine.sample();
+            loudest = sampled.peak.into_iter().fold(loudest, f32::max);
+            if sampled.state == PlayState::Stopped {
+                assert_eq!(sampled.peak, [0.0; 2], "a stopped engine has no level");
+                return loudest;
+            }
+            assert!(Instant::now() < deadline, "the render never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The meter reads what leaves the engine: the untouched samples on the
+    /// pass-through, the level's effect on the float path, and more than full
+    /// scale when a boost drives the samples past what the device can take.
+    #[test]
+    fn the_meter_follows_the_output_and_knows_when_it_clips() {
+        let untouched = loudest_over_a_render(1.0, DspConfig::default());
+        assert!(untouched > 0.5 && untouched <= 1.0, "pass-through read {untouched}");
+
+        let quiet = loudest_over_a_render(0.25, DspConfig::default());
+        assert!((quiet - untouched * 0.25).abs() < 0.01, "a quarter of the level read {quiet}");
+
+        let boosted = DspConfig { eq_enabled: true, preamp_db: 12.0, ..DspConfig::default() };
+        let clipped = loudest_over_a_render(1.0, boosted);
+        assert!(clipped > 1.0, "a boost past full scale read {clipped}");
+    }
+
+    #[test]
+    fn pausing_puts_the_meter_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source_path = dir.path().join("source.wav");
+        write_pattern_wav(&source_path, 44_100, 2, 16, 44_100 * 60);
+
+        let engine = Engine::spawn_with_file_sink(dir.path().join("rendered.wav"));
+        engine.send(EngineCommand::Load { path: source_path, play: true }).expect("sending Load");
+        wait_for(&engine, Duration::from_secs(5), |s| s.peak[0] > 0.0)
+            .expect("the meter never moved");
+
+        engine.send(EngineCommand::Pause).expect("sending Pause");
+        wait_for(&engine, Duration::from_secs(5), |s| s.state == PlayState::Paused)
+            .expect("the engine never paused");
+        assert_eq!(engine.sample().peak, [0.0; 2]);
     }
 
     /// ReplayGain engaged on an untagged file applies nothing.

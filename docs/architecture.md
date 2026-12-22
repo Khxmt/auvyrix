@@ -175,6 +175,7 @@ src-tauri/src/
     resample.rs  linear SRC for shared mode; a windowed-sinc replacement
                  under dsp/ is still ahead
     ring.rs      lock-free SPSC sample buffer
+    meter.rs     output peaks, held until the audio they measure is heard
     alloc_audit.rs  panicking allocator the callback is audited under
     output/      AudioSink trait + backends (above)
     dsp/         mod.rs    the chain, its settings, and what a bypass is

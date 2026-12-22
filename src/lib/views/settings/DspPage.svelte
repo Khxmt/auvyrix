@@ -2,7 +2,7 @@
   /** DSP: the processing chain, with every control on it.
    *
    *  The page is the panel — see `dsp/DspPanel.svelte`, which the player
-   *  renders too. What belongs here and not there is the part that is a
+   *  renders too, split across two modals. What belongs here and not there is the part that is a
    *  *setting* rather than a control: the colour of the indicator lamps.
    */
 
@@ -14,14 +14,14 @@
   import { LED_DEFAULTS, LED_PRESETS, settings, type LedId } from '../../stores/settings.svelte';
   import { toast } from '../../stores/toast.svelte';
 
-  /** The lamps, in the order they appear on the panel — which is the order
-   *  they appear in the signal path. */
+  /** The lamps, in the order they appear on the panel, then the one that is
+   *  only on the player. */
   const LAMPS: { id: LedId; label: string; description: string }[] = [
     {
       id: 'eq',
       label: 'Equaliser',
       description:
-        'Beside the Equaliser switch, and under the sound key on the player — the one lamp visible with the panel shut.'
+        'Beside the Equaliser switch, and under the equaliser key on the player.'
     },
     { id: 'tone', label: 'Tone', description: 'Beside the Tone switch: the bass and treble shelves.' },
     { id: 'limiter', label: 'Limiter', description: 'Beside the Limiter switch.' },
@@ -30,6 +30,12 @@
       label: 'Crossfade',
       description:
         'Beside the Crossfade heading. Lit for any length but Off, including while the chain is switched out — a crossfade happens between two decoders, not inside the chain.'
+    },
+    {
+      id: 'sound',
+      label: 'Sound key',
+      description:
+        'Under the Sound key on the player. Lit while anything behind that key is switched in: ReplayGain, tone, limiter, balance, width, tempo or crossfade.'
     }
   ];
 
@@ -65,9 +71,9 @@
     </header>
 
     <p class="card-blurb">
-      Each lamp reports whether its stage is in the signal path. They are not
+      Each lamp reports whether what it stands beside is in the signal path. They are not
       controls — the switch beside each one is — and the colour changes nothing
-      about the audio. Four colours rather than one so a lamp belongs to the
+      about the audio. Different colours rather than one so a lamp belongs to the
       switch beside it at a glance.
     </p>
 

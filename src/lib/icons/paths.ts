@@ -103,6 +103,12 @@ export const icons = {
       { cx: 12, cy: 7.6, r: 1.3 }
     ]
   },
+  /** Sound: the panel's own knob — a dial inside its gauge, open at the
+   *  bottom, with the pointer turned a little past centre. */
+  dial: {
+    d: ['M5.5 18.5A9.2 9.2 0 1 1 18.5 18.5', 'M12.7 11.1 14.2 9.2'],
+    circles: [{ cx: 12, cy: 12, r: 5 }]
+  },
 
   // --- library ---
   search: { d: ['M20 20l-3.6-3.6'], circles: [{ cx: 11, cy: 11, r: 6.4 }] },

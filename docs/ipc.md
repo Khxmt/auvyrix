@@ -490,7 +490,7 @@ in `ipc.ts`, called from `App.svelte`. A listener per component multiplies the s
 the number of mounted components and leaks on unmount.
 
 `EngineSnapshot` carries state, position, duration, volume, `bit_perfect`, `device_rate`,
-`device_bits`, `exclusive`, `device_name` and the track together. They travel as one object on
+`device_bits`, `exclusive`, `device_name`, `peak` and the track together. They travel as one object on
 purpose: split across events, the UI would render frames where the position belonged to the
 previous track. `device_bits`, `exclusive` and `device_name` are engine-reported facts for
 display (the settings status line, the format and device badges); none may be used to derive
@@ -500,6 +500,14 @@ display (the settings status line, the format and device badges); none may be us
 from the settings: an exclusive attempt a device refuses falls back to shared mode, and a
 configured device that has been unplugged falls back to the system default. Naming the
 configured device would be wrong in exactly the cases a listener opens the badge to understand.
+
+`peak` is the loudest sample on the left and right since the last event, linear, for the player's
+level meter. It is measured on what goes to the device, after the chain and the level and before
+the encoder clamps it, so above 1.0 means clipping; and it is held back until the listener reaches
+it, or the meter would run up to a ring ahead of the sound (`audio/meter.rs`). It is zero unless
+something is playing. Only the state pump resets it, through `Engine::sample`: a second reader
+doing so would take peaks the pump then never reports, so `player_snapshot` leaves it alone. It
+cannot see past the engine — not Windows' own volume, nor other applications in the mixer.
 
 `TrackSnapshot` carries `bitrate_kbps` beside the codec, rate and depth: the encoded audio's own
 rate as the container declares it, read with the ReplayGain tags when the decoder opens
