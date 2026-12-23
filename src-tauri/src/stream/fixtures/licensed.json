@@ -1,0 +1,147 @@
+{
+ "metadata": {
+  "identifier": "pandacd-9270-ep-2008",
+  "collection": [
+   "pandacd-archive",
+   "roiocollection",
+   "folksoundomy"
+  ],
+  "creator": "Big Fat Lukum",
+  "date": "2008",
+  "licenseurl": "https://creativecommons.org/licenses/by-nc-sa/2.0/be/",
+  "mediatype": "audio",
+  "title": "Big Fat Lukum - EP 2008",
+  "collection_added": [
+   "roiocollection",
+   "folksoundomy"
+  ],
+  "publicdate": "2026-11-11 12:03:10",
+  "addeddate": "2026-11-11 12:03:10"
+ },
+ "files": [
+  {
+   "name": "01 - Big Fat Lukum - Don_t wanna be your son.afpk",
+   "source": "derivative",
+   "format": "Columbia Peaks",
+   "original": "01 - Big Fat Lukum - Don_t wanna be your son.flac",
+   "size": "45040"
+  },
+  {
+   "name": "01 - Big Fat Lukum - Don_t wanna be your son.flac",
+   "source": "original",
+   "format": "Flac",
+   "size": "29044450",
+   "length": "266.08",
+   "title": "Don't wanna be your son",
+   "creator": "Big Fat Lukum",
+   "artist": "Big Fat Lukum",
+   "album": "EP 2008",
+   "track": "01"
+  },
+  {
+   "name": "01 - Big Fat Lukum - Don_t wanna be your son.mp3",
+   "source": "derivative",
+   "format": "VBR MP3",
+   "original": "01 - Big Fat Lukum - Don_t wanna be your son.flac",
+   "size": "6158884",
+   "length": "04:26",
+   "title": "Don't wanna be your son",
+   "creator": "Big Fat Lukum",
+   "album": "EP 2008",
+   "track": "01",
+   "bitrate": "185"
+  },
+  {
+   "name": "01 - Big Fat Lukum - Don_t wanna be your son.png",
+   "source": "derivative",
+   "format": "PNG",
+   "original": "01 - Big Fat Lukum - Don_t wanna be your son.flac",
+   "size": "36214"
+  },
+  {
+   "name": "01 - Big Fat Lukum - Don_t wanna be your son_spectrogram.png",
+   "source": "derivative",
+   "format": "Spectrogram",
+   "original": "01 - Big Fat Lukum - Don_t wanna be your son.flac",
+   "size": "318232"
+  },
+  {
+   "name": "02 - Big Fat Lukum - Just wanna kiss you.afpk",
+   "source": "derivative",
+   "format": "Columbia Peaks",
+   "original": "02 - Big Fat Lukum - Just wanna kiss you.flac",
+   "size": "37032"
+  },
+  {
+   "name": "02 - Big Fat Lukum - Just wanna kiss you.flac",
+   "source": "original",
+   "format": "Flac",
+   "size": "20854888",
+   "length": "190.07",
+   "title": "Just wanna kiss you",
+   "creator": "Big Fat Lukum",
+   "artist": "Big Fat Lukum",
+   "album": "EP 2008",
+   "track": "02"
+  },
+  {
+   "name": "02 - Big Fat Lukum - Just wanna kiss you.mp3",
+   "source": "derivative",
+   "format": "VBR MP3",
+   "original": "02 - Big Fat Lukum - Just wanna kiss you.flac",
+   "size": "4287592",
+   "length": "03:10",
+   "title": "Just wanna kiss you",
+   "creator": "Big Fat Lukum",
+   "album": "EP 2008",
+   "track": "02",
+   "bitrate": "180"
+  },
+  {
+   "name": "02 - Big Fat Lukum - Just wanna kiss you.png",
+   "source": "derivative",
+   "format": "PNG",
+   "original": "02 - Big Fat Lukum - Just wanna kiss you.flac",
+   "size": "38285"
+  },
+  {
+   "name": "02 - Big Fat Lukum - Just wanna kiss you_spectrogram.png",
+   "source": "derivative",
+   "format": "Spectrogram",
+   "original": "02 - Big Fat Lukum - Just wanna kiss you.flac",
+   "size": "301234"
+  },
+  {
+   "name": "__ia_thumb.jpg",
+   "source": "original",
+   "format": "Item Tile",
+   "size": "13735"
+  },
+  {
+   "name": "cover.jpg",
+   "source": "original",
+   "format": "JPEG",
+   "size": "39246"
+  },
+  {
+   "name": "cover_thumb.jpg",
+   "source": "derivative",
+   "format": "JPEG Thumb",
+   "original": "cover.jpg",
+   "size": "10145"
+  },
+  {
+   "name": "folder.jpg",
+   "source": "original",
+   "format": "JPEG",
+   "size": "39246"
+  },
+  {
+   "name": "folder_thumb.jpg",
+   "source": "derivative",
+   "format": "JPEG Thumb",
+   "original": "folder.jpg",
+   "size": "10145"
+  }
+ ]
+}

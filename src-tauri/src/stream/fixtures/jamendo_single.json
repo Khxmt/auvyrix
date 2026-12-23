@@ -1,0 +1,35 @@
+{
+ "headers": {
+  "status": "success",
+  "code": 0,
+  "error_message": "",
+  "warnings": "",
+  "results_count": 1
+ },
+ "results": [
+  {
+   "id": "641166",
+   "name": "Broken Heart",
+   "releasedate": "2026-07-09",
+   "artist_id": "561522",
+   "artist_name": "Kirill Kharchenko",
+   "track_id": "2330946",
+   "image": "https://usercontent.jamendo.com?type=album&id=641166&width=600&trackid=2330946",
+   "zip": "https://storage.jamendo.com/download/a641166/flac/",
+   "zip_allowed": true,
+   "tracks": [
+    {
+     "count": "1",
+     "id": "2330946",
+     "position": "1",
+     "name": "Broken Heart",
+     "duration": "183",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-nd/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=2330946&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/2330946/flac/",
+     "audiodownload_allowed": true
+    }
+   ]
+  }
+ ]
+}

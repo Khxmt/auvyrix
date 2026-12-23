@@ -1,0 +1,134 @@
+{
+ "headers": {
+  "status": "success",
+  "code": 0,
+  "error_message": "",
+  "warnings": "",
+  "results_count": 1
+ },
+ "results": [
+  {
+   "id": "104336",
+   "name": "Season One",
+   "releasedate": "2011-12-29",
+   "artist_id": "376782",
+   "artist_name": "WE ARE FM",
+   "track_id": "887202",
+   "image": "https://usercontent.jamendo.com?type=album&id=104336&width=600&trackid=887202",
+   "zip": "https://storage.jamendo.com/download/a104336/flac/",
+   "zip_allowed": true,
+   "tracks": [
+    {
+     "count": "1",
+     "id": "887202",
+     "position": "10",
+     "name": "Press Record",
+     "duration": "192",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887202&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887202/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887203",
+     "position": "3",
+     "name": "No Words (Director's Cut)",
+     "duration": "338",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887203&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887203/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887204",
+     "position": "2",
+     "name": "Dance",
+     "duration": "211",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887204&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887204/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887205",
+     "position": "6",
+     "name": "Episode 4 Pt. 3",
+     "duration": "99",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887205&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887205/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887206",
+     "position": "4",
+     "name": "Episode 4 Pt. 1",
+     "duration": "198",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887206&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887206/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887207",
+     "position": "5",
+     "name": "Episode 4 Pt. 2",
+     "duration": "198",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887207&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887207/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887208",
+     "position": "1",
+     "name": "My World",
+     "duration": "202",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887208&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887208/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887209",
+     "position": "9",
+     "name": "Scene 5",
+     "duration": "325",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887209&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887209/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887210",
+     "position": "7",
+     "name": "God Save The DJ",
+     "duration": "240",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887210&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887210/flac/",
+     "audiodownload_allowed": true
+    },
+    {
+     "count": "1",
+     "id": "887211",
+     "position": "8",
+     "name": "City",
+     "duration": "197",
+     "license_ccurl": "http://creativecommons.org/licenses/by-nc-sa/3.0/",
+     "audio": "https://prod-1.storage.jamendo.com/?trackid=887211&format=flac&from=app-test",
+     "audiodownload": "https://prod-1.storage.jamendo.com/download/track/887211/flac/",
+     "audiodownload_allowed": true
+    }
+   ]
+  }
+ ]
+}

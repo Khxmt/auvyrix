@@ -1,10 +1,11 @@
 import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { milkdropPresets } from './tools/milkdrop-presets.mjs';
 
 // Tauri serves the frontend from a fixed port and needs a predictable build dir.
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [svelte(), milkdropPresets()],
   clearScreen: false,
   server: {
     // Bind IPv4 explicitly. Left to default, Vite binds ::1 only, which

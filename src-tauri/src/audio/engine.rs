@@ -35,7 +35,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use super::decoder::{DecodedBlock, Decoder, SourceSpec};
+use super::decoder::{DecodeError, DecodedBlock, Decoder, SourceSpec};
 use super::dsp::crossfade::Fade;
 use super::dsp::replaygain::ReplayGain;
 use super::dsp::{DspChain, DspConfig};
@@ -46,7 +46,10 @@ use super::output::{
 };
 use super::resample::WindowedSincResampler;
 use super::ring::{self, Producer};
+use super::scope::{Scope, Waveform};
 use crate::library::tags::{self as library_tags, PlaybackFacts};
+use crate::stream::opener::{Opened, StreamOpener};
+use crate::stream::{is_stream_path, TrackLabels};
 
 /// How much audio the ring holds. Long enough to absorb a slow decode or a
 /// scheduling hiccup, short enough that a seek does not have to discard much.
@@ -64,14 +67,36 @@ const ACTIVE_TICK: Duration = Duration::from_millis(4);
 /// Wake-up interval when nothing is playing. Only affects command latency.
 const IDLE_TICK: Duration = Duration::from_millis(100);
 
+/// How often a stream's progress is published. It is a bar filling up.
+const STREAM_STATUS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long the engine goes on keeping waveform history after the last request
+/// for one. Requests come once a frame while a visualiser is on screen, and
+/// stop without notice when its window is closed or hidden.
+const WAVEFORM_LEASE: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlayState {
     Stopped,
     Playing,
     Paused,
-    /// Decoding has not yet produced enough to start cleanly.
+    /// Decoding has not yet produced enough to start cleanly, or a stream has
+    /// not arrived as far as it has been heard.
     Buffering,
+}
+
+/// What a streamed track can say about itself that a file cannot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StreamStatus {
+    /// How far the track has arrived without a gap, as a fraction of it.
+    pub buffered: f64,
+    /// Whether the seek bar works. A server that ignores ranges can only be
+    /// sought in once everything is here.
+    pub can_seek: bool,
+    /// Why it stopped, in words for the listener. The track stays on screen
+    /// and Play tries it again from where it was.
+    pub failure: Option<String>,
 }
 
 impl PlayState {
@@ -174,6 +199,8 @@ pub struct EngineSnapshot {
     /// device, level included; above 1.0 the encoder is clamping it, which is
     /// clipping. Zero unless something is playing.
     pub peak: Peak,
+    /// Set while the track is a stream, `None` for a file.
+    pub stream: Option<StreamStatus>,
     pub track: Option<TrackSnapshot>,
 }
 
@@ -235,6 +262,19 @@ pub enum EngineCommand {
     /// allowed: that is repeat-one looping, and a second decoder on the
     /// same file crosses the boundary like any other swap.
     SetNext(Option<PathBuf>),
+    /// A worker has opened a stream, or could not. Sent by the engine's own
+    /// workers; `ticket` says which request this answers, and one that nobody
+    /// is waiting for any more is dropped.
+    Opened {
+        ticket: u64,
+        result: Result<Box<Opened>, String>,
+    },
+    /// A worker has finished seeking a stream's decoder and hands it back.
+    Sought {
+        ticket: u64,
+        decoder: Box<Decoder>,
+        result: Result<f64, String>,
+    },
     Shutdown,
 }
 
@@ -266,7 +306,19 @@ struct SharedState {
     /// `f32` bits. The bits of non-negative floats sort the way the floats
     /// do, which is what lets `fetch_max` keep the loudest.
     peak: [AtomicU32; 2],
+    /// The visualiser's request and its answer. A lock for the reason `track`
+    /// has one: only the engine thread and the command thread ever take it.
+    waveform: Mutex<WaveformSlot>,
+    stream: Mutex<Option<StreamStatus>>,
     track: Mutex<Option<TrackSnapshot>>,
+}
+
+#[derive(Default)]
+struct WaveformSlot {
+    /// When a waveform was last asked for.
+    asked: Option<Instant>,
+    /// What is being heard, or `None` while nothing is.
+    current: Option<Waveform>,
 }
 
 impl SharedState {
@@ -287,6 +339,8 @@ impl SharedState {
             device_name: Mutex::new(None),
             replay_gain_milli_db: std::sync::atomic::AtomicI32::new(i32::MIN),
             peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            waveform: Mutex::new(WaveformSlot::default()),
+            stream: Mutex::new(None),
             track: Mutex::new(None),
         }
     }
@@ -322,6 +376,7 @@ impl SharedState {
                 }
             },
             peak: [0, 1].map(|side| f32::from_bits(self.peak[side].load(Ordering::Relaxed))),
+            stream: self.stream.lock().clone(),
             track: self.track.lock().clone(),
         }
     }
@@ -340,12 +395,13 @@ impl Engine {
     /// The output device is opened lazily, on the first `Load`, so launching
     /// with no audio hardware is not an error.
     pub fn spawn(device_id: Option<String>) -> Self {
-        Self::spawn_with_output(OutputConfig { device_id, ..OutputConfig::default() })
+        Self::spawn_inner(OutputConfig { device_id, ..OutputConfig::default() }, None, None)
     }
 
-    /// Start the engine thread with an explicit output configuration.
-    pub fn spawn_with_output(config: OutputConfig) -> Self {
-        Self::spawn_inner(config.sanitized(), None)
+    /// Start the engine thread with an explicit output configuration, and the
+    /// way to open the streams it will be asked to play.
+    pub fn spawn_with_output(config: OutputConfig, streams: Arc<dyn StreamOpener>) -> Self {
+        Self::spawn_inner(config.sanitized(), None, Some(streams))
     }
 
     /// Test-only: start an engine whose sink is a [`FileSink`](super::output::file::FileSink)
@@ -353,17 +409,37 @@ impl Engine {
     /// compare the samples — the null test.
     #[cfg(test)]
     pub(crate) fn spawn_with_file_sink(path: PathBuf) -> Self {
-        Self::spawn_inner(OutputConfig::default(), Some(path))
+        Self::spawn_inner(OutputConfig::default(), Some(path), None)
     }
 
-    fn spawn_inner(config: OutputConfig, file_sink_path: Option<PathBuf>) -> Self {
+    /// [`spawn_with_file_sink`](Self::spawn_with_file_sink) that can also play
+    /// streams.
+    #[cfg(test)]
+    pub(crate) fn spawn_streaming_with_file_sink(
+        path: PathBuf,
+        streams: Arc<dyn StreamOpener>,
+    ) -> Self {
+        Self::spawn_inner(OutputConfig::default(), Some(path), Some(streams))
+    }
+
+    fn spawn_inner(
+        config: OutputConfig,
+        file_sink_path: Option<PathBuf>,
+        streams: Option<Arc<dyn StreamOpener>>,
+    ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let shared = Arc::new(SharedState::new());
 
-        let worker_shared = Arc::clone(&shared);
+        let worker = WorkerSetup {
+            shared: Arc::clone(&shared),
+            config,
+            file_sink_path,
+            streams,
+            tx: tx.clone(),
+        };
         let thread = std::thread::Builder::new()
             .name("auvyrix-engine".into())
-            .spawn(move || run(rx, worker_shared, config, file_sink_path))
+            .spawn(move || run(rx, worker))
             .expect("spawning the engine thread");
 
         Self { tx, shared, thread: Some(thread) }
@@ -387,6 +463,18 @@ impl Engine {
         let peak = self.shared.take_peak();
         EngineSnapshot { peak, ..self.shared.snapshot() }
     }
+
+    /// The waveform being heard, or `None` while nothing is playing.
+    ///
+    /// Asking is also what keeps it coming: the engine starts keeping history
+    /// at the first request and stops [`WAVEFORM_LEASE`] after the last, so
+    /// there is no switch for a closed window to leave on. The first answers
+    /// are therefore `None` or silence, for as long as the ring is.
+    pub fn waveform(&self) -> Option<Waveform> {
+        let mut slot = self.shared.waveform.lock();
+        slot.asked = Some(Instant::now());
+        slot.current
+    }
 }
 
 impl Drop for Engine {
@@ -400,13 +488,18 @@ impl Drop for Engine {
     }
 }
 
-fn run(
-    rx: Receiver<EngineCommand>,
+/// What the engine thread is started with.
+struct WorkerSetup {
     shared: Arc<SharedState>,
     config: OutputConfig,
     file_sink_path: Option<PathBuf>,
-) {
-    let mut worker = Worker::new(shared, config, file_sink_path);
+    streams: Option<Arc<dyn StreamOpener>>,
+    /// For the engine's own workers to answer on.
+    tx: Sender<EngineCommand>,
+}
+
+fn run(rx: Receiver<EngineCommand>, setup: WorkerSetup) {
+    let mut worker = Worker::new(setup);
 
     loop {
         let tick = if worker.is_active() { ACTIVE_TICK } else { IDLE_TICK };
@@ -429,6 +522,27 @@ struct Worker {
     config: OutputConfig,
     /// Test-only sink override; `None` in production.
     file_sink_path: Option<PathBuf>,
+    streams: Option<Arc<dyn StreamOpener>>,
+    tx: Sender<EngineCommand>,
+
+    /// Number of the last request handed to a worker thread.
+    ticket: u64,
+    /// The stream being opened to play, while nothing is loaded.
+    opening: Option<Opening>,
+    /// The stream being opened to follow the current track.
+    opening_next: Option<Opening>,
+    /// The stream to open behind the current track once the line is free.
+    next_wanted: Option<PathBuf>,
+    /// The decoder is with a worker, which is seeking it.
+    away: Option<Away>,
+    /// The last attempt to decode found that the stream had not arrived.
+    starved: bool,
+    /// Playback is held until the stream is comfortably ahead again. The
+    /// device is paused for it, so nothing is lost and no silence is played.
+    holding: bool,
+    /// The stream that failed, for Play to try again.
+    failed: Option<FailedStream>,
+    stream_published: Instant,
 
     sink: Option<Box<dyn AudioSink>>,
     producer: Option<Producer<u8>>,
@@ -490,6 +604,8 @@ struct Worker {
     pending_source_frames: f64,
     /// Levels measured on the way into `pending`, held until they are heard.
     meter: Meter,
+    /// The samples themselves, kept only while a visualiser is asking.
+    scope: Scope,
 
     volume: f32,
     state: PlayState,
@@ -518,6 +634,41 @@ struct Worker {
     boundary_pushed: Option<u64>,
     boundary_source: f64,
     pending_shown: Option<TrackSnapshot>,
+}
+
+/// A stream a worker is opening.
+struct Opening {
+    ticket: u64,
+    path: PathBuf,
+    start_at: f64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Why a decoder is with a worker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Errand {
+    /// The listener asked for another position. What is buffered is from the
+    /// old one and is dropped when the decoder comes back.
+    Seek,
+    /// A read came up empty and the decoder lost its place. It is being put
+    /// back where it was, and what is buffered plays on meanwhile.
+    Return,
+}
+
+struct Away {
+    ticket: u64,
+    errand: Errand,
+    /// Another seek arrived while this one was running.
+    then: Option<f64>,
+    /// Where to go back to if the format cannot be sought in after all.
+    back: Option<f64>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct FailedStream {
+    path: PathBuf,
+    position: f64,
+    next: Option<PathBuf>,
 }
 
 /// The incoming half of a crossfade: a second decode path, producing the
@@ -551,18 +702,29 @@ struct Crossfade {
     /// The incoming track ran out before the fade did — a next track shorter
     /// than the crossfade. The rest of the curve is fed silence.
     eof: bool,
+    /// The incoming track is a stream and a read of it came up empty. Silence
+    /// until the fade is over, and then its decoder is put back in place.
+    lost: bool,
 }
 
 impl Worker {
-    fn new(
-        shared: Arc<SharedState>,
-        config: OutputConfig,
-        file_sink_path: Option<PathBuf>,
-    ) -> Self {
+    fn new(setup: WorkerSetup) -> Self {
+        let WorkerSetup { shared, config, file_sink_path, streams, tx } = setup;
         Self {
             shared,
             config,
             file_sink_path,
+            streams,
+            tx,
+            ticket: 0,
+            opening: None,
+            opening_next: None,
+            next_wanted: None,
+            away: None,
+            starved: false,
+            holding: false,
+            failed: None,
+            stream_published: Instant::now(),
             sink: None,
             producer: None,
             decoder: None,
@@ -586,6 +748,7 @@ impl Worker {
             encoded: Vec::new(),
             pending_source_frames: 0.0,
             meter: Meter::new(),
+            scope: Scope::default(),
             volume: 0.75,
             state: PlayState::Stopped,
             eof: false,
@@ -627,6 +790,10 @@ impl Worker {
             EngineCommand::SetOutput(config) => self.set_output(config),
             EngineCommand::SetDsp(config) => self.set_dsp(config),
             EngineCommand::SetNext(path) => self.set_next(path),
+            EngineCommand::Opened { ticket, result } => self.opened(ticket, result),
+            EngineCommand::Sought { ticket, decoder, result } => {
+                self.sought(ticket, *decoder, result);
+            }
             EngineCommand::SetVolume(v) => {
                 self.volume = v.clamp(0.0, 1.0);
                 self.shared.volume_milli.store((self.volume * 1000.0) as u32, Ordering::Relaxed);
@@ -637,9 +804,33 @@ impl Worker {
     }
 
     fn load(&mut self, path: &std::path::Path, play: bool) -> Result<(), String> {
+        // Trying a failed stream again carries on where it failed. The rest of
+        // a twenty-minute track should not cost its first nineteen.
+        let resume_at =
+            self.failed.as_ref().filter(|failed| failed.path == path).map_or(0.0, |f| f.position);
         self.unload();
 
+        if is_stream_path(path) {
+            self.open_stream(path, play, resume_at);
+            return Ok(());
+        }
         let decoder = Decoder::open(path).map_err(|e| e.to_string())?;
+        // What this file declares, read here on the engine thread: the file
+        // actually playing is the authority, indexed or not, so the library's
+        // copy is never consulted for playback.
+        let facts = library_tags::playback_facts(path);
+        self.install(path, Opened { decoder, facts, position: 0.0 }, play)
+    }
+
+    /// Make an opened decoder the current track. Nothing is loaded when this
+    /// runs, though a next track may already be named.
+    fn install(
+        &mut self,
+        path: &std::path::Path,
+        opened: Opened,
+        play: bool,
+    ) -> Result<(), String> {
+        let Opened { decoder, facts, position } = opened;
         let spec = decoder.spec().clone();
         if spec.sample_rate == 0 || spec.channels == 0 {
             return Err(format!("unusable stream: {spec:?}"));
@@ -663,7 +854,7 @@ impl Worker {
         self.current_path = path.to_path_buf();
         self.decoder = Some(decoder);
         self.eof = false;
-        self.base_seconds = 0.0;
+        self.base_seconds = position;
         self.pushed = 0;
         self.source_pushed = 0.0;
         self.shown_track_start_source = 0.0;
@@ -677,22 +868,18 @@ impl Worker {
         self.pending.clear();
         self.pending_at = 0;
 
-        // What this file declares, read here on the engine thread: the file
-        // actually playing is the authority, indexed or not, so the library's
-        // copy is never consulted for playback.
-        self.facts = library_tags::playback_facts(path);
+        self.facts = facts;
         self.refresh_replay_gain(true);
 
-        let track = track_snapshot(path, &spec, &self.facts);
+        let track = track_snapshot(path, &spec, &self.facts, self.labels());
         self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
+        self.shared.position_ms.store((position * 1000.0) as u64, Ordering::Relaxed);
         *self.shared.track.lock() = Some(track);
 
         self.publish_bit_perfect();
         self.set_state(PlayState::Buffering);
-
-        // Fill before starting the device, so the first callback finds audio
-        // rather than the silence `read_full` would pad with.
-        self.fill_ring();
+        self.prime_ring();
+        self.publish_stream();
 
         if play {
             self.resume();
@@ -703,8 +890,199 @@ impl Worker {
         Ok(())
     }
 
+    /// Fill the ring before the device starts, so the first callback finds
+    /// audio rather than the silence `read_full` would pad with. A stream is
+    /// held instead, until enough of it has arrived.
+    fn prime_ring(&mut self) {
+        self.starved = false;
+        self.holding = self.feed().is_some();
+        if !self.holding {
+            self.fill_ring();
+        }
+    }
+
+    fn feed(&self) -> Option<&Arc<crate::stream::progressive::Feed>> {
+        self.decoder.as_ref()?.feed()
+    }
+
+    fn labels(&self) -> Option<&TrackLabels> {
+        self.decoder.as_ref()?.labels()
+    }
+
+    /// Have a worker open the stream `path`, and show it as loading.
+    fn open_stream(&mut self, path: &std::path::Path, play: bool, start_at: f64) {
+        self.opening = self.start_opening(path, start_at);
+        let labels = path
+            .to_str()
+            .zip(self.streams.as_ref())
+            .and_then(|(key, streams)| streams.known_labels(key))
+            .unwrap_or_default();
+        *self.shared.track.lock() = Some(TrackSnapshot {
+            path: path.display().to_string(),
+            title: labels.title,
+            artist: labels.artist,
+            album: labels.album,
+            duration: 0.0,
+            sample_rate: 0,
+            bit_depth: 0,
+            codec: String::new(),
+            bitrate_kbps: 0,
+            replay_gain_track_db: None,
+            replay_gain_album_db: None,
+        });
+        self.shared.position_ms.store((start_at * 1000.0) as u64, Ordering::Relaxed);
+        *self.shared.stream.lock() = Some(StreamStatus::default());
+        if self.opening.is_none() {
+            self.fail(path.to_path_buf(), start_at, "Streaming is not available".into());
+            return;
+        }
+        self.set_state(if play { PlayState::Buffering } else { PlayState::Paused });
+    }
+
+    /// Start a worker on `path`. Its answer comes back as
+    /// [`EngineCommand::Opened`] with this ticket.
+    fn start_opening(&mut self, path: &std::path::Path, start_at: f64) -> Option<Opening> {
+        let streams = Arc::clone(self.streams.as_ref()?);
+        let key = path.to_str()?.to_string();
+        self.ticket += 1;
+        let (ticket, tx) = (self.ticket, self.tx.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        std::thread::Builder::new()
+            .name("auvyrix-stream-open".into())
+            .spawn(move || {
+                let result = streams.open(&key, start_at, &flag).map(Box::new);
+                let _ = tx.send(EngineCommand::Opened { ticket, result });
+            })
+            .map_err(|e| tracing::error!(error = %e, "could not start a stream worker"))
+            .ok()?;
+        Some(Opening { ticket, path: path.to_path_buf(), start_at, cancel })
+    }
+
+    /// A worker's answer to [`start_opening`](Self::start_opening).
+    fn opened(&mut self, ticket: u64, result: Result<Box<Opened>, String>) {
+        let usable = result.and_then(|opened| {
+            let spec = opened.decoder.spec();
+            if spec.sample_rate == 0 || spec.channels == 0 {
+                return Err("This track cannot be played".to_string());
+            }
+            Ok(opened)
+        });
+        if let Some(opening) = self.opening.take_if(|opening| opening.ticket == ticket) {
+            let play = self.state == PlayState::Buffering;
+            let installed = usable.and_then(|opened| self.install(&opening.path, *opened, play));
+            if let Err(reason) = installed {
+                self.fail(opening.path, opening.start_at, reason);
+            }
+        } else if let Some(opening) = self.opening_next.take_if(|next| next.ticket == ticket) {
+            match usable {
+                Ok(opened) => {
+                    self.next_facts = opened.facts;
+                    self.next_decoder = Some(opened.decoder);
+                    self.next_path = Some(opening.path);
+                }
+                // Said again when the queue gets there and loads it.
+                Err(e) => tracing::warn!(error = %e, "could not pre-open the next stream"),
+            }
+        }
+    }
+
+    /// Stop on a stream that cannot go on, and say why.
+    ///
+    /// Not [`unload`](Self::unload) and a plain stop, which is what a track's
+    /// end looks like: the queue would move on, fail the next track the same
+    /// way, and walk itself to the end. The track stays on screen for the
+    /// reason to be about, and the next one stays named.
+    fn fail(&mut self, path: PathBuf, position: f64, reason: String) {
+        tracing::warn!(path = %path.display(), position, reason, "stream failed");
+        let track = self.shared.track.lock().clone();
+        let next = self
+            .next_path
+            .take()
+            .or_else(|| self.opening_next.as_ref().map(|next| next.path.clone()))
+            .or_else(|| self.next_wanted.take());
+        self.unload();
+        let duration = track.as_ref().map_or(0.0, |track| track.duration);
+        self.shared.duration_ms.store((duration * 1000.0) as u64, Ordering::Relaxed);
+        self.shared.position_ms.store((position * 1000.0) as u64, Ordering::Relaxed);
+        *self.shared.track.lock() = track;
+        *self.shared.stream.lock() =
+            Some(StreamStatus { failure: Some(reason), ..StreamStatus::default() });
+        self.failed = Some(FailedStream { path, position, next });
+        self.set_state(PlayState::Stopped);
+    }
+
+    /// [`fail`](Self::fail) for the track that is loaded.
+    fn fail_current(&mut self, reason: String) {
+        let position = self.heard_position_seconds();
+        self.fail(self.current_path.clone(), position, reason);
+    }
+
+    /// Give the decoder to a worker to put at `seconds`. Its bytes may not be
+    /// here, and this thread does not wait for them.
+    fn send_away(&mut self, seconds: f64, errand: Errand) {
+        let Some(mut decoder) = self.decoder.take() else { return };
+        self.ticket += 1;
+        let (ticket, tx) = (self.ticket, self.tx.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let spawned =
+            std::thread::Builder::new().name("auvyrix-stream-seek".into()).spawn(move || {
+                let feed = decoder.feed().map(Arc::clone);
+                if let Some(feed) = &feed {
+                    feed.begin_wait(&flag);
+                }
+                let result = decoder.seek(seconds).map_err(|e| {
+                    feed.as_ref().and_then(|feed| feed.failure()).unwrap_or(e.to_string())
+                });
+                if let Some(feed) = &feed {
+                    feed.end_wait();
+                }
+                let _ =
+                    tx.send(EngineCommand::Sought { ticket, decoder: Box::new(decoder), result });
+            });
+        if let Err(e) = spawned {
+            self.fail_current(e.to_string());
+            return;
+        }
+        self.away = Some(Away { ticket, errand, then: None, back: None, cancel });
+    }
+
+    /// The decoder is back from [`send_away`](Self::send_away).
+    fn sought(&mut self, ticket: u64, decoder: Decoder, result: Result<f64, String>) {
+        let Some(away) = self.away.take_if(|away| away.ticket == ticket) else { return };
+        self.decoder = Some(decoder);
+        if let Some(seconds) = away.then {
+            self.seek(seconds);
+            return;
+        }
+        let connected = self.feed().is_none_or(|feed| feed.failure().is_none());
+        match (result, away.errand, away.back) {
+            (Ok(reached), Errand::Seek, _) => self.land(reached),
+            (Ok(_), Errand::Return, _) => {}
+            (Err(reason), _, Some(back)) if connected => {
+                tracing::warn!(reason, back, "seek failed; going back");
+                self.send_away(back, Errand::Seek);
+            }
+            (Err(reason), _, _) => self.fail_current(reason),
+        }
+    }
+
     /// Close the stream and release the device. Must run on this thread.
     fn unload(&mut self) {
+        // Workers first. They hold no device, but they do hold the network.
+        for opening in [self.opening.take(), self.opening_next.take()].into_iter().flatten() {
+            opening.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(away) = self.away.take() {
+            away.cancel.store(true, Ordering::Relaxed);
+        }
+        self.next_wanted = None;
+        self.starved = false;
+        self.holding = false;
+        self.failed = None;
+        *self.shared.stream.lock() = None;
+
         if let Some(sink) = self.sink.as_mut() {
             sink.stop();
         }
@@ -736,6 +1114,7 @@ impl Worker {
         self.next_facts = PlaybackFacts::default();
         self.shared.replay_gain_milli_db.store(i32::MIN, Ordering::Relaxed);
         self.meter.reset(0, 0);
+        self.scope.reset(0, 0);
         self.shared.take_peak();
 
         *self.shared.track.lock() = None;
@@ -749,7 +1128,21 @@ impl Worker {
     }
 
     fn resume(&mut self) {
-        if self.decoder.is_none() {
+        if let Some((path, next)) = self.failed.as_ref().map(|f| (f.path.clone(), f.next.clone())) {
+            // Only a stream ends up here, and opening one cannot fail yet.
+            let _ = self.load(&path, true);
+            self.set_next(next);
+            return;
+        }
+        let seeking = self.away.as_ref().is_some_and(|away| away.errand == Errand::Seek);
+        if self.opening.is_some() || seeking || self.holding {
+            // `pump` starts the device when there is something to play.
+            self.set_state(PlayState::Buffering);
+            return;
+        }
+        // Away being put back in place counts as loaded: the ring still has
+        // the audio that comes before it.
+        if self.decoder.is_none() && self.away.is_none() {
             return;
         }
         match self.sink.as_mut().map(|s| s.play()) {
@@ -771,22 +1164,54 @@ impl Worker {
         // What is still waiting belongs to audio not heard yet and stays for
         // the resume; what was heard is over.
         self.shared.take_peak();
-        if self.decoder.is_some() {
+        if self.decoder.is_some() || self.opening.is_some() || self.away.is_some() {
             self.set_state(PlayState::Paused);
         }
     }
 
     fn seek(&mut self, seconds: f64) {
+        if let Some(away) = self.away.as_mut() {
+            // One worker has the decoder. It is told to give up, and this is
+            // where the decoder goes when it is back.
+            away.then = Some(seconds);
+            away.cancel.store(true, Ordering::Relaxed);
+            self.shared.position_ms.store((seconds.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+            return;
+        }
         let Some(decoder) = self.decoder.as_mut() else { return };
 
-        let reached = match decoder.seek(seconds) {
-            Ok(reached) => reached,
-            Err(e) => {
-                tracing::warn!(error = %e, "seek failed");
+        if let Some(feed) = decoder.feed().filter(|feed| !feed.is_complete()) {
+            if !feed.can_seek() {
+                tracing::debug!("this stream cannot be sought in until all of it is here");
                 return;
             }
-        };
+            feed.retry();
+            // The very end is past the last frame of some files.
+            let last = (decoder.spec().duration - 0.1).max(0.0);
+            let seconds = if last > 0.0 { seconds.min(last) } else { seconds };
+            if let Some(sink) = self.sink.as_mut() {
+                let _ = sink.pause();
+            }
+            if self.state == PlayState::Playing {
+                self.set_state(PlayState::Buffering);
+            }
+            let back = self.heard_position_seconds();
+            self.shared.position_ms.store((seconds.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+            self.send_away(seconds, Errand::Seek);
+            if let Some(away) = self.away.as_mut() {
+                away.back = Some(back);
+            }
+            return;
+        }
 
+        match decoder.seek(seconds) {
+            Ok(reached) => self.land(reached),
+            Err(e) => tracing::warn!(error = %e, "seek failed"),
+        }
+    }
+
+    /// Carry on from `reached`, where the decoder has just been put.
+    fn land(&mut self, reached: f64) {
         // Everything buffered is from before the jump, and the ring has no
         // producer-side flush: the consumer half lives in the output callback,
         // and rewinding the tail underneath a running callback is a data race.
@@ -825,16 +1250,15 @@ impl Worker {
         // walking from wherever it was.
         self.refresh_replay_gain(true);
         if let Some(spec) = self.source_spec.clone() {
-            let track = track_snapshot(&self.current_path.clone(), &spec, &self.facts);
+            let track = track_snapshot(&self.current_path, &spec, &self.facts, self.labels());
             *self.shared.track.lock() = Some(track);
         }
         self.shared.position_ms.store((reached * 1000.0) as u64, Ordering::Relaxed);
 
-        // Prime the new ring before handing the device back, so the first
-        // callback after a seek finds audio rather than padded silence.
         self.set_state(PlayState::Buffering);
-        self.fill_ring();
+        self.prime_ring();
         self.publish_bit_perfect();
+        self.publish_stream();
 
         if was_playing {
             self.resume();
@@ -854,7 +1278,12 @@ impl Worker {
             return;
         }
 
-        if !self.is_active() {
+        self.renew_waveform();
+        if self.stream_published.elapsed() >= STREAM_STATUS_INTERVAL {
+            self.publish_stream();
+        }
+        self.open_next_stream();
+        if !self.is_active() || !self.stream_flows() {
             return;
         }
         self.fill_ring();
@@ -862,6 +1291,10 @@ impl Worker {
         self.publish_position();
         if let Some(peak) = self.meter.heard(self.heard_total_frames(), Instant::now()) {
             self.shared.raise_peak(peak);
+        }
+        if self.scope.is_running() {
+            let waveform = self.scope.heard(self.meter.play_point());
+            self.shared.waveform.lock().current = Some(waveform);
         }
 
         // A next-track hint that arrives after the decoder already hit EOF
@@ -876,7 +1309,20 @@ impl Worker {
             return;
         }
 
+        if !self.eof && self.starved && self.ring_backlog_frames() == 0 {
+            self.stall();
+            return;
+        }
+
         if self.eof && self.ring_backlog_frames() == 0 {
+            // The next track is a stream that is not open yet. It is loaded
+            // like any other, and what its worker has fetched is still there.
+            let late = self.opening_next.as_ref().map(|next| next.path.clone());
+            if let Some(path) = late.or_else(|| self.next_wanted.take()) {
+                self.unload();
+                self.open_stream(&path, true, 0.0);
+                return;
+            }
             if self.next_decoder.is_some() {
                 // The next track needs the device at a different clock:
                 // its decoder was pre-opened, so the switch is a reopen,
@@ -897,8 +1343,124 @@ impl Worker {
         }
     }
 
+    /// Whether playback may go on this tick, as far as streaming is concerned.
+    /// Always, for a file.
+    ///
+    /// Everything in here looks and nothing waits: this is the thread that
+    /// answers Pause and Stop.
+    fn stream_flows(&mut self) -> bool {
+        if self.opening.is_some() {
+            return false;
+        }
+        if let Some(away) = &self.away {
+            // Put back in place, the decoder has missed nothing and the ring
+            // plays on. When that runs dry too, it is a stall like any other.
+            return away.errand == Errand::Return && !self.holding;
+        }
+        if !self.holding {
+            return true;
+        }
+        let Some(decoder) = self.decoder.as_ref() else { return false };
+        let Some(feed) = decoder.feed() else {
+            self.holding = false;
+            return true;
+        };
+        let incoming = self.crossfade.as_ref().and_then(|fade| fade.decoder.feed());
+        if feed.comfortable() && incoming.is_none_or(|feed| feed.comfortable()) {
+            self.holding = false;
+            self.fill_ring();
+            if self.starved && self.ring_backlog_frames() == 0 {
+                // The guess was wrong and the decoder is on its way back.
+                self.holding = true;
+                return false;
+            }
+            self.resume();
+            return true;
+        }
+        if let Some(reason) = feed.failure().or_else(|| incoming.and_then(|f| f.failure())) {
+            self.fail_current(reason);
+        }
+        false
+    }
+
+    /// The listener has heard everything that has arrived.
+    fn stall(&mut self) {
+        tracing::debug!("stream ran dry; buffering");
+        // A transfer that gave up while there was still something to play gets
+        // a fresh start now that it matters.
+        for feed in [
+            self.decoder.as_ref().and_then(|decoder| decoder.feed()),
+            self.crossfade.as_ref().and_then(|fade| fade.decoder.feed()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            feed.retry();
+        }
+        if let Some(sink) = self.sink.as_mut() {
+            let _ = sink.pause();
+        }
+        self.holding = true;
+        self.set_state(PlayState::Buffering);
+        self.publish_stream();
+    }
+
+    /// Open the next stream once the current track no longer needs the line.
+    /// While paused too: the wait is then over before anyone notices it.
+    fn open_next_stream(&mut self) {
+        if self.next_wanted.is_none() || self.opening_next.is_some() || self.decoder.is_none() {
+            return;
+        }
+        if self.feed().is_some_and(|feed| !feed.is_settled()) {
+            return;
+        }
+        if let Some(path) = self.next_wanted.take() {
+            self.opening_next = self.start_opening(&path, 0.0);
+        }
+    }
+
+    fn publish_stream(&mut self) {
+        self.stream_published = Instant::now();
+        // While a worker has the decoder the last answer stands, and so does
+        // the reason a stream failed.
+        if self.decoder.is_none() {
+            return;
+        }
+        let status = self.feed().map(|feed| StreamStatus {
+            buffered: feed.buffered(),
+            can_seek: feed.can_seek(),
+            failure: None,
+        });
+        *self.shared.stream.lock() = status;
+    }
+
+    /// Start or stop keeping waveform history, by whether anyone still asks.
+    ///
+    /// A pause does not count against the lease. The picture stops asking when
+    /// the sound stops, but the ring still holds audio that was recorded on its
+    /// way in, and forgetting it would leave the picture flat for half a second
+    /// after every resume.
+    fn renew_waveform(&mut self) {
+        let active = self.is_active();
+        let mut slot = self.shared.waveform.lock();
+        if !active {
+            slot.current = None;
+            if self.scope.is_running() {
+                slot.asked = Some(Instant::now());
+            }
+            return;
+        }
+        let wanted = slot.asked.is_some_and(|asked| asked.elapsed() < WAVEFORM_LEASE);
+        if !wanted {
+            slot.current = None;
+        }
+        drop(slot);
+        self.scope.set_running(wanted);
+    }
+
     /// Decode, convert and write until the ring is full or the source ends.
     fn fill_ring(&mut self) {
+        self.starved = false;
         loop {
             // Drain whatever is already staged before decoding more.
             if self.pending_at < self.pending.len() {
@@ -941,8 +1503,18 @@ impl Worker {
         }
     }
 
+    /// Whether everything the next block is made from has arrived.
+    fn is_fed(&self) -> bool {
+        let incoming = self
+            .crossfade
+            .as_ref()
+            .is_none_or(|fade| fade.eof || fade.lost || fade.decoder.is_ready());
+        incoming && (self.decoder_eof || self.decoder.as_ref().is_some_and(Decoder::is_ready))
+    }
+
     /// Decode one block into `pending` (device-format bytes). Returns false
-    /// at end of stream or on a fatal error.
+    /// at end of stream or on a fatal error, and with `starved` set when a
+    /// stream has not arrived that far.
     ///
     /// The end of a track is a sequence rather than an event. In order: what
     /// the tempo stage is still holding, then the rest of a crossfade that
@@ -969,6 +1541,11 @@ impl Worker {
             };
 
             self.maybe_begin_crossfade(fmt, &spec);
+
+            if !self.is_fed() {
+                self.starved = true;
+                return false;
+            }
 
             if self.decoder_eof {
                 // The resampler's delayed tail first: those frames still have
@@ -1000,6 +1577,11 @@ impl Worker {
                 Ok(None) => {
                     self.decoder_eof = true;
                     continue;
+                }
+                Err(DecodeError::Starved) => {
+                    self.starved = true;
+                    self.put_back();
+                    return false;
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "decode failed, stopping the track");
@@ -1038,6 +1620,7 @@ impl Worker {
                     // `pending` is empty here, so this block starts exactly
                     // where the ring's writing has got to.
                     self.meter.measure_i32(self.pushed, samples);
+                    self.scope.record_i32(self.pushed, samples);
                     encode_i32_into(samples, fmt.format, &mut self.pending);
                 }
                 DecodedBlock::Integer(samples) => {
@@ -1094,6 +1677,13 @@ impl Worker {
         }
     }
 
+    /// Return a decoder that lost its place to the end of what it has given.
+    fn put_back(&mut self) {
+        let Some(decoder) = self.decoder.as_ref() else { return };
+        let rate = f64::from(decoder.spec().sample_rate.max(1));
+        self.send_away(decoder.frames_emitted() as f64 / rate, Errand::Return);
+    }
+
     /// Run `floats` through the chain, apply the level, and append the
     /// device bytes to `pending`.
     ///
@@ -1111,6 +1701,10 @@ impl Worker {
         self.pending_source_frames += (floats.len() / channels) as f64;
 
         self.dsp.process(floats);
+
+        // Ahead of the level: the picture is of the music, and one that went
+        // flat when the volume was turned down would be of the knob.
+        self.scope.record_f32(self.staged_frames(fmt), floats);
 
         // Level last, so it applies to exactly what reaches the device.
         if self.volume != 1.0 {
@@ -1144,6 +1738,7 @@ impl Worker {
             // flush comes out of the chain; a constant gain commutes with
             // every stage after it, the tempo tail's own walk included.
             self.replay_gain.process(&mut tail);
+            self.scope.record_f32(self.staged_frames(fmt), &tail);
             if self.volume != 1.0 {
                 for sample in tail.iter_mut() {
                     *sample *= self.volume;
@@ -1186,6 +1781,13 @@ impl Worker {
     /// next track is pre-opened and compatible.
     fn maybe_begin_crossfade(&mut self, fmt: StreamFormat, spec: &SourceSpec) {
         if self.crossfade.is_some() || self.decoder_eof || self.next_decoder.is_none() {
+            return;
+        }
+        // Both sides are decoded during a fade, so it waits for the incoming
+        // one to have arrived. Late, it is a shorter overlap; short of bytes,
+        // it would stop both.
+        let incoming = self.next_decoder.as_ref().and_then(|next| next.feed());
+        if incoming.is_some_and(|feed| !feed.comfortable()) {
             return;
         }
         let frames = self.dsp.config().crossfade_frames(fmt.sample_rate);
@@ -1253,6 +1855,7 @@ impl Worker {
             mapped: Vec::new(),
             chain: Vec::new(),
             eof: false,
+            lost: false,
         });
         // Two tracks added together is processing, so the claim comes off for
         // the length of the transition and goes back on by itself after it.
@@ -1345,13 +1948,17 @@ impl Worker {
         // in, which is exactly how far into it the listener is.
         if let Some(spec) = self.source_spec.as_ref() {
             self.boundary_pushed = Some(self.pushed);
-            self.pending_shown = Some(track_snapshot(&self.current_path, spec, &self.facts));
+            self.pending_shown =
+                Some(track_snapshot(&self.current_path, spec, &self.facts, self.labels()));
         }
         // Whatever it had decoded past the end of the fade: encoded first,
         // before anything else is pulled from the decoder it came from.
         self.carry = crossfade.ready;
         self.decoder_eof = crossfade.eof;
         self.eof = false;
+        if crossfade.lost {
+            self.put_back();
+        }
         self.publish_bit_perfect();
         true
     }
@@ -1509,7 +2116,7 @@ impl Worker {
     /// configuration); without one, the settings apply on the next load.
     fn set_output(&mut self, config: OutputConfig) {
         self.config = config.sanitized();
-        if self.decoder.is_none() {
+        if self.decoder.is_none() && self.away.is_none() {
             return;
         }
         let heard = self.heard_position_seconds();
@@ -1520,6 +2127,21 @@ impl Worker {
     /// format-switch — starts from an opened, primed decoder rather than a
     /// cold file probe at the boundary.
     fn set_next(&mut self, path: Option<PathBuf>) {
+        // Kept for when the listener tries the failed track again.
+        if let Some(failed) = self.failed.as_mut() {
+            failed.next = path;
+            return;
+        }
+        let on_its_way = path.is_some()
+            && (path == self.next_wanted
+                || path == self.opening_next.as_ref().map(|next| next.path.clone()));
+        if on_its_way {
+            return;
+        }
+        self.next_wanted = None;
+        if let Some(opening) = self.opening_next.take() {
+            opening.cancel.store(true, Ordering::Relaxed);
+        }
         let Some(path) = path else {
             self.next_path = None;
             self.next_decoder = None;
@@ -1532,6 +2154,13 @@ impl Worker {
         // crosses exactly like any other gapless swap; the refusal this used
         // to carry is what forced repeat-one to stop, reload and gap.
         if self.next_path.as_deref() == Some(path.as_path()) && self.next_decoder.is_some() {
+            return;
+        }
+        if is_stream_path(&path) {
+            self.next_path = None;
+            self.next_decoder = None;
+            self.next_facts = PlaybackFacts::default();
+            self.next_wanted = Some(path);
             return;
         }
         match Decoder::open(&path) {
@@ -1595,7 +2224,7 @@ impl Worker {
         self.facts = self.next_facts;
         self.next_facts = PlaybackFacts::default();
         self.refresh_replay_gain(false);
-        self.pending_shown = Some(track_snapshot(&path, &spec, &self.facts));
+        self.pending_shown = Some(track_snapshot(&path, &spec, &self.facts, next.labels()));
 
         self.current_path = path;
         self.source_spec = Some(spec.clone());
@@ -1648,13 +2277,13 @@ impl Worker {
         self.next_facts = PlaybackFacts::default();
         self.refresh_replay_gain(true);
 
-        let track = track_snapshot(&path, &spec, &self.facts);
+        let track = track_snapshot(&path, &spec, &self.facts, self.labels());
         self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
         *self.shared.track.lock() = Some(track);
 
         self.publish_bit_perfect();
         self.set_state(PlayState::Buffering);
-        self.fill_ring();
+        self.prime_ring();
         if was_playing {
             self.resume();
         } else {
@@ -1674,6 +2303,7 @@ impl Worker {
         self.producer = None;
         self.device_format = None;
         self.meter.reset(0, 0);
+        self.scope.reset(0, 0);
         self.shared.take_peak();
         self.publish_output_facts();
 
@@ -1787,6 +2417,7 @@ impl Worker {
                     self.dsp.prepare(negotiated.sample_rate, negotiated.channels);
                     self.replay_gain.prepare(negotiated.sample_rate, negotiated.channels);
                     self.meter.reset(negotiated.sample_rate, negotiated.channels);
+                    self.scope.reset(negotiated.sample_rate, negotiated.channels);
                     self.publish_output_facts();
                     return Ok(negotiated);
                 }
@@ -1844,9 +2475,13 @@ impl Crossfade {
     /// Decode and convert until `ready` holds at least `wanted` samples, or
     /// the incoming track runs out.
     fn fill(&mut self, wanted: usize, fmt: StreamFormat) {
-        while self.ready.len() < wanted && !self.eof {
+        while self.ready.len() < wanted && !self.eof && !self.lost {
             let block = match self.decoder.next_block() {
                 Ok(Some(block)) => block,
+                Err(DecodeError::Starved) => {
+                    self.lost = true;
+                    break;
+                }
                 Ok(None) => {
                     self.eof = true;
                     break;
@@ -1976,19 +2611,24 @@ fn to_device_floats(
     resampler.process(mapped, chain);
 }
 
-/// Snapshot for a path/spec pair (phase 3 fills artist/album from tags).
+/// Snapshot for a path/spec pair. A stream brings its own `labels`; a file's
+/// artist and album come from the library, and inventing them from the path
+/// would show wrong data rather than no data.
 fn track_snapshot(
     path: &std::path::Path,
     spec: &SourceSpec,
     facts: &PlaybackFacts,
+    labels: Option<&TrackLabels>,
 ) -> TrackSnapshot {
+    let labels = labels.cloned().unwrap_or_else(|| TrackLabels {
+        title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown").to_string(),
+        ..TrackLabels::default()
+    });
     TrackSnapshot {
         path: path.display().to_string(),
-        title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown").to_string(),
-        // Phase 3 fills these from real tags; inventing them from the path
-        // would show wrong data rather than no data.
-        artist: String::new(),
-        album: String::new(),
+        title: labels.title,
+        artist: labels.artist,
+        album: labels.album,
         duration: spec.duration,
         sample_rate: spec.sample_rate,
         bit_depth: spec.bit_depth,
@@ -2167,6 +2807,7 @@ mod tests {
 mod null_and_gapless {
     use super::*;
     use crate::audio::decoder::{pattern_value, write_pattern_wav};
+    use crate::stream::convert::{convert, Convert};
 
     fn wait_for(
         engine: &Engine,
@@ -2227,12 +2868,18 @@ mod null_and_gapless {
 
     #[test]
     fn null_test_integer_sources_round_trip_exactly() {
-        for bits in [16u32, 24, 32] {
+        for (bits, alac) in [(16u32, false), (24, false), (32, false), (16, true), (24, true)] {
             let dir = tempfile::tempdir().expect("temp dir");
-            let src = dir.path().join("source.wav");
+            let mut src = dir.path().join("source.wav");
             let out_path = dir.path().join("rendered.wav");
             let frames = 44_100 * 2;
             write_pattern_wav(&src, 44_100, 2, bits, frames);
+            if alac {
+                let made = dir.path().join("source.m4a");
+                let go = std::sync::atomic::AtomicBool::new(false);
+                convert(&src, &made, Convert::Alac, &go).expect("converting");
+                src = made;
+            }
 
             let engine = Engine::spawn_with_file_sink(out_path.clone());
             // Sample-exactness is a unity-gain property, and the engine no
@@ -2668,6 +3315,60 @@ mod null_and_gapless {
         assert!(clipped > 1.0, "a boost past full scale read {clipped}");
     }
 
+    /// A visualiser watching changes nothing it watches: the badge stays lit
+    /// and every sample still arrives as it left the file. The level is not in
+    /// the picture either, which is what the second render is for.
+    #[test]
+    fn being_watched_leaves_the_output_exact() {
+        for volume in [1.0_f32, 0.1] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let source_path = dir.path().join("source.wav");
+            let out_path = dir.path().join("rendered.wav");
+            let frames = 44_100 * 20;
+            write_pattern_wav(&source_path, 44_100, 2, 16, frames);
+
+            let engine = Engine::spawn_with_file_sink(out_path.clone());
+            assert!(engine.waveform().is_none(), "nothing is playing");
+            engine.send(EngineCommand::SetVolume(volume)).expect("sending SetVolume");
+            engine
+                .send(EngineCommand::Load { path: source_path, play: false })
+                .expect("sending Load");
+
+            wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+                .expect("the track never loaded");
+            // Watching from before the first sample, or a render this fast is
+            // over before it has been looked at.
+            engine.waveform();
+            engine.send(EngineCommand::Play).expect("sending Play");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut loudest = 0;
+            loop {
+                let watched = engine.waveform();
+                let snapshot = engine.snapshot();
+                if snapshot.state == PlayState::Stopped {
+                    break;
+                }
+                assert_eq!(snapshot.bit_perfect, volume == 1.0);
+                for byte in watched.iter().flatten() {
+                    loudest = loudest.max(byte.abs_diff(128));
+                }
+                assert!(Instant::now() < deadline, "the render never finished");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            assert!(loudest > 64, "at volume {volume} the waveform only reached {loudest}");
+            wait_for(&engine, Duration::from_secs(1), |_| engine.waveform().is_none())
+                .expect("a stopped engine has no waveform");
+            if volume == 1.0 {
+                let (.., data) = read_output_wav(&out_path);
+                assert!(
+                    output_samples(&data, 16) == expected_samples(16, frames as usize * 2),
+                    "the render changed while it was being watched"
+                );
+            }
+        }
+    }
+
     #[test]
     fn pausing_puts_the_meter_out() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2894,7 +3595,8 @@ mod exclusive_hardware {
     use crate::audio::decoder::write_pattern_wav;
 
     fn exclusive_engine() -> Engine {
-        Engine::spawn_with_output(OutputConfig { device_id: None, exclusive: true, buffer_ms: 50 })
+        let config = OutputConfig { device_id: None, exclusive: true, buffer_ms: 50 };
+        Engine::spawn_inner(config.sanitized(), None, None)
     }
 
     fn load_paused(engine: &Engine, path: &std::path::Path) -> EngineSnapshot {

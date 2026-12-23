@@ -1,0 +1,145 @@
+{
+ "metadata": {
+  "identifier": "gd1970-05-02.138227.sbd.miller.flac1648",
+  "addeddate": "2017-05-04 01:18:00",
+  "date": "1970-05-02",
+  "title": "Grateful Dead Live at Harpur College on 1970-05-02",
+  "creator": "Grateful Dead",
+  "mediatype": "etree",
+  "collection": [
+   "GratefulDead",
+   "etree",
+   "stream_only"
+  ],
+  "type": "sound",
+  "year": "1970",
+  "venue": "Harpur College",
+  "coverage": "Binghamton, NY",
+  "source": "SBD > Master Reel (7inch @ 7.5ips 1/2trk) > Dat/48k",
+  "lineage": "Dat (Sony PCM-R500) > Sound Devices 744T > Adobe Audition CC 2015 >Samplitude Pro X3 Suite > FLAC/",
+  "transferer": "Charlie Miller",
+  "runtime": "253:06.823",
+  "publicdate": "2017-05-08 01:07:15",
+  "access-restricted-item": "true"
+ },
+ "files": [
+  {
+   "name": "01Tuning.afpk",
+   "source": "derivative",
+   "format": "Columbia Peaks",
+   "original": "01Tuning.flac",
+   "size": "16544",
+   "private": "true"
+  },
+  {
+   "name": "01Tuning.flac",
+   "source": "original",
+   "format": "Flac",
+   "size": "9963726",
+   "length": "107.08",
+   "title": "01 Tuning",
+   "creator": "Grateful Dead",
+   "album": "1970-05-02 - Harpur College",
+   "track": "01",
+   "private": "true"
+  },
+  {
+   "name": "01Tuning.mp3",
+   "source": "derivative",
+   "format": "VBR MP3",
+   "original": "01Tuning.flac",
+   "size": "2511360",
+   "length": "01:47",
+   "title": "01 Tuning",
+   "creator": "Grateful Dead",
+   "album": "1970-05-02 - Harpur College",
+   "track": "01",
+   "bitrate": "188"
+  },
+  {
+   "name": "01Tuning.ogg",
+   "source": "derivative",
+   "format": "Ogg Vorbis",
+   "original": "01Tuning.flac",
+   "size": "1194721",
+   "length": "107.08"
+  },
+  {
+   "name": "01Tuning.png",
+   "source": "derivative",
+   "format": "PNG",
+   "original": "01Tuning.flac",
+   "size": "8161"
+  },
+  {
+   "name": "01Tuning_spectrogram.png",
+   "source": "derivative",
+   "format": "Spectrogram",
+   "original": "01Tuning.flac",
+   "size": "273115",
+   "private": "true"
+  },
+  {
+   "name": "02DontEaseMeIn.afpk",
+   "source": "derivative",
+   "format": "Columbia Peaks",
+   "original": "02DontEaseMeIn.flac",
+   "size": "32768",
+   "private": "true"
+  },
+  {
+   "name": "02DontEaseMeIn.flac",
+   "source": "original",
+   "format": "Flac",
+   "size": "20401217",
+   "length": "177.71",
+   "title": "02 Don't Ease Me In",
+   "creator": "Grateful Dead",
+   "album": "1970-05-02 - Harpur College",
+   "track": "02",
+   "private": "true"
+  },
+  {
+   "name": "02DontEaseMeIn.mp3",
+   "source": "derivative",
+   "format": "VBR MP3",
+   "original": "02DontEaseMeIn.flac",
+   "size": "4427264",
+   "length": "02:57",
+   "title": "02 Don't Ease Me In",
+   "creator": "Grateful Dead",
+   "album": "1970-05-02 - Harpur College",
+   "track": "02",
+   "bitrate": "199"
+  },
+  {
+   "name": "02DontEaseMeIn.ogg",
+   "source": "derivative",
+   "format": "Ogg Vorbis",
+   "original": "02DontEaseMeIn.flac",
+   "size": "2074117",
+   "length": "177.71"
+  },
+  {
+   "name": "02DontEaseMeIn.png",
+   "source": "derivative",
+   "format": "PNG",
+   "original": "02DontEaseMeIn.flac",
+   "size": "12400"
+  },
+  {
+   "name": "02DontEaseMeIn_spectrogram.png",
+   "source": "derivative",
+   "format": "Spectrogram",
+   "original": "02DontEaseMeIn.flac",
+   "size": "295183",
+   "private": "true"
+  },
+  {
+   "name": "__ia_thumb.jpg",
+   "source": "original",
+   "format": "Item Tile",
+   "size": "2456"
+  }
+ ]
+}

@@ -28,6 +28,7 @@
    *  The active line is found by binary search over the stamps, and kept
    *  centred in the scroller while following is on. */
 
+  import { t } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import { ipc, IpcUnavailableError, type LyricsResult } from '../ipc';
   import { settings } from '../stores/settings.svelte';
@@ -274,18 +275,18 @@
   /** The no-lyrics line, honest about whether looking online was tried. */
   const emptyText = $derived.by(() => {
     if (fetchStatus === 'rate_limited') {
-      return 'LRCLIB is rate-limiting requests right now, and this track has no lyrics locally. Try again later.';
+      return t('lyrics.rateLimited');
     }
     if (fetchStatus === 'not_found') {
-      return 'No lyrics found for this track — none embedded, no .lrc beside it, and no match on LRCLIB.';
+      return t('lyrics.notFoundOnline');
     }
     if (fetchStatus === 'error') {
-      return 'The lyrics lookup failed, and this track has no lyrics locally.';
+      return t('lyrics.lookupFailed');
     }
     if (!settings.lyricsAutoSearch) {
-      return 'No lyrics found for this track. Lyrics embedded in the file (MP3, M4A, FLAC or any other format), or a .lrc file beside it, will show here. Auto-search is off — it can be turned on in Settings › Lyrics.';
+      return t('lyrics.noneSearchOff');
     }
-    return 'No lyrics found for this track. Lyrics embedded in the file (MP3, M4A, FLAC or any other format), or a .lrc file beside it, will show here.';
+    return t('lyrics.none');
   });
 </script>
 
@@ -297,23 +298,23 @@
   bind:clientWidth={boxW}
   bind:clientHeight={boxH}
   style:--lyrics-scale={scale}
-  aria-label="Lyrics"
+  aria-label={t('nav.lyrics')}
 >
   <header class="head">
-    <span class="title"><Icon name="lyrics" size={14} /> Lyrics</span>
+    <span class="title"><Icon name="lyrics" size={14} /> {t('nav.lyrics')}</span>
   </header>
 
   <div class="scroller" bind:this={scroller}>
     {#if path === null}
-      <p class="empty">Nothing is playing.</p>
+      <p class="empty">{t('lyrics.nothingPlaying')}</p>
     {:else if searching}
-      <p class="empty">Searching LRCLIB…</p>
+      <p class="empty">{t('lyrics.searching')}</p>
     {:else if loading && result === null}
-      <p class="empty">Finding lyrics…</p>
+      <p class="empty">{t('lyrics.finding')}</p>
     {:else if failedOutsideTauri}
-      <p class="empty">Lyrics need the desktop app; they are unavailable in a browser.</p>
+      <p class="empty">{t('lyrics.needsApp')}</p>
     {:else if error !== null}
-      <p class="empty" role="alert">Lyrics could not be read: {error}</p>
+      <p class="empty" role="alert">{t('lyrics.unreadable', { reason: error })}</p>
     {:else if result === null || result.lines.length === 0}
       <p class="empty">{emptyText}</p>
     {:else if result.synced}
@@ -327,7 +328,7 @@
             class:upcoming={settings.lyricsHighlight && i > activeIndex}
             data-line={i}
             aria-current={i === activeIndex && settings.lyricsHighlight ? 'true' : undefined}
-            aria-label={line.time === null ? undefined : `Seek to ${line.text || '…'}`}
+            aria-label={line.time === null ? undefined : t('lyrics.seekTo', { text: line.text || '…' })}
             disabled={line.time === null || onSeek === undefined}
             onclick={() => line.time !== null && onSeek?.(line.time)}
           >

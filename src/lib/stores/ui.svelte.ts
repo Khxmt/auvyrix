@@ -9,6 +9,8 @@ export type ViewId =
   | 'genres'
   | 'playlists'
   | 'queue'
+  | 'discover'
+  | 'downloads'
   | 'radio'
   | 'podcasts'
   | 'servers'
@@ -16,7 +18,15 @@ export type ViewId =
 
 /** A Settings sub-page. Settings is a root list of categories that drill into
  *  one of these; null is the list itself. */
-export type SettingsPageId = 'look' | 'lyrics' | 'audio' | 'library' | 'streaming' | 'dsp';
+export type SettingsPageId =
+  | 'general'
+  | 'look'
+  | 'visualizer'
+  | 'lyrics'
+  | 'audio'
+  | 'library'
+  | 'streaming'
+  | 'dsp';
 
 /** Below this window width the open rail leaves the content less room than its
  *  own controls need. The same step the now-playing bar and the player's
@@ -47,6 +57,13 @@ class UiState {
   windowNarrow = $state(false);
   /** Whether the rail is drawn as icons only, for either reason. */
   readonly railCompact = $derived(this.railCollapsed || this.windowNarrow);
+  /** The loading screen has gone, or is on its way out. See `lib/boot.ts`. */
+  booted = $state(false);
+  /** The keyboard shortcuts dialog. */
+  hotkeysOpen = $state(false);
+  /** A hotkey asked for the search box. The shell focuses it, once nothing is
+   *  covering it, and clears this. */
+  searchWanted = $state(false);
   /** Live search query for the active view. */
   query = $state('');
 

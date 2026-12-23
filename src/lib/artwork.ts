@@ -110,6 +110,67 @@ export function preloadArtwork(key: string | null, large = false): void {
   });
 }
 
+/** Most pictures asked of a source at once. It is a free and shared service,
+ *  and a screen of tiles would otherwise be a burst of thirty requests. */
+const STREAM_COVERS_AT_ONCE = 4;
+
+/** Thumbnail keys of streamed albums and artists, by their stream key. */
+const streamCovers = new Map<string, string | null>();
+/** Questions on their way, so a banner and a tile showing one album ask once. */
+const askedCovers = new Map<string, Promise<string | null>>();
+const waiting: (() => void)[] = [];
+let asking = 0;
+
+/** The cover of something streamed, if known: `null` for one that has none and
+ *  `undefined` for one nobody has asked about. */
+export function knownStreamCover(key: string): string | null | undefined {
+  return streamCovers.get(key);
+}
+
+/**
+ * Find the picture of a streamed album or artist, taking turns with others.
+ *
+ * `signal` gives up the place in the queue: a list that is scrolled past fast
+ * should fetch what is on screen, not everything that went by. A failure is
+ * not remembered, so the next tile to want the picture asks again.
+ */
+export async function streamCover(
+  key: string,
+  fallback: string | null,
+  signal?: AbortSignal
+): Promise<string | null> {
+  const asked = askedCovers.get(key);
+  if (asked) return asked.catch(() => null);
+  if (asking >= STREAM_COVERS_AT_ONCE) {
+    // Whoever finishes hands over the place, so the count stays as it is.
+    await new Promise<void>((go) => waiting.push(go));
+  } else {
+    asking += 1;
+  }
+  try {
+    const known = streamCovers.get(key);
+    if (known !== undefined) return known;
+    if (signal?.aborted) return null;
+    const myEpoch = epoch;
+    let request = askedCovers.get(key);
+    if (!request) {
+      request = ipc.streamThumbnail(key, fallback).finally(() => askedCovers.delete(key));
+      askedCovers.set(key, request);
+    }
+    const id = await request;
+    if (epoch === myEpoch) streamCovers.set(key, id);
+    return id;
+  } catch (e) {
+    // Offline, or asked to slow down. The page says so; a tile need not.
+    if (!(e instanceof IpcUnavailableError)) console.debug('stream_thumbnail failed', e);
+    return null;
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else asking -= 1;
+  }
+}
+
 async function fetchUrl(key: string, large: boolean): Promise<string | null> {
   try {
     const path = await ipc.artworkPath(key, large);
@@ -136,4 +197,5 @@ export function forgetArtwork() {
   epoch += 1;
   resolved.clear();
   pending.clear();
+  streamCovers.clear();
 }

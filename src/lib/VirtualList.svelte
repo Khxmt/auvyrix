@@ -13,6 +13,7 @@
 
   import { untrack } from 'svelte';
   import type { Snippet } from 'svelte';
+  import { listKeys } from './list-keys';
 
   interface Props {
     items: T[];
@@ -24,6 +25,9 @@
      *  and a scrolled list re-renders every row on any change. */
     key: (item: T, index: number) => string;
     row: Snippet<[T, number]>;
+    /** Something above the first row that scrolls away with the rows. Any
+     *  height: it is measured. Its margins must be inside it. */
+    lead?: Snippet;
     /** Index of the first visible row, for an alphabet strip to follow. */
     firstVisible?: number;
     /** Space below the last row, so a floating control does not cover it. */
@@ -37,6 +41,7 @@
     overscan = 6,
     key,
     row,
+    lead,
     firstVisible = $bindable(0),
     padBottom = 0,
     label
@@ -45,15 +50,22 @@
   let viewport = $state<HTMLDivElement | undefined>();
   let scrollTop = $state(0);
   let viewportH = $state(600);
+  /** Height of `lead`, which is where the rows start. */
+  let leadH = $state(0);
 
-  const first = $derived(Math.max(0, Math.floor(scrollTop / rowHeight) - overscan));
+  /** The row at a scroll offset. */
+  function rowAt(top: number): number {
+    return Math.max(0, Math.floor((top - leadH) / rowHeight));
+  }
+
+  const first = $derived(Math.max(0, rowAt(scrollTop) - overscan));
   const count = $derived(Math.ceil(viewportH / rowHeight) + overscan * 2);
   const slice = $derived(items.slice(first, first + count));
 
   function onScroll() {
     if (!viewport) return;
     scrollTop = viewport.scrollTop;
-    firstVisible = Math.floor(scrollTop / rowHeight);
+    firstVisible = rowAt(scrollTop);
   }
 
   /** Scroll to a pixel offset and record where the viewport actually landed.
@@ -94,9 +106,9 @@
   export function scrollToIndex(index: number) {
     untrack(() => {
       if (!viewport) return;
-      const want = Math.max(0, index) * rowHeight;
+      const want = leadH + Math.max(0, index) * rowHeight;
       const landed = scrollTo(want);
-      firstVisible = landed === want ? index : Math.floor(landed / rowHeight);
+      firstVisible = landed === want ? index : rowAt(landed);
     });
   }
 
@@ -122,7 +134,7 @@
       if (!viewport || index < 0 || index >= items.length) return;
       const view = viewport.clientHeight;
       const pad = Math.min(margin * rowHeight, Math.max(0, (view - rowHeight) / 2));
-      const top = index * rowHeight;
+      const top = leadH + index * rowHeight;
       const current = viewport.scrollTop;
       let landed: number;
 
@@ -131,14 +143,38 @@
         landed = scrollTo(top + rowHeight + pad - view);
       } else return;
 
-      firstVisible = Math.floor(landed / rowHeight);
+      firstVisible = rowAt(landed);
     });
   }
 
-  /** Back to the top, for when the list itself is replaced. */
+  /** Back to the top, `lead` included, for when the list itself is replaced. */
   export function reset() {
-    scrollToIndex(0);
+    untrack(() => {
+      scrollTo(0);
+      firstVisible = 0;
+    });
   }
+
+  /** The height the scroll position was last right for. */
+  let heightWas = 0;
+
+  /** Keep the same rows on screen when their height changes under the reader,
+   *  which touching the window does (`stores/input.svelte.ts`). The offset is
+   *  in pixels, and would otherwise be some other row's.
+   *
+   *  From the state rather than the element: a list that got shorter has been
+   *  clamped by the browser before this runs. */
+  $effect(() => {
+    const height = rowHeight;
+    const before = heightWas;
+    heightWas = height;
+    if (before === 0 || before === height) return;
+    untrack(() => {
+      const into = scrollTop - leadH;
+      if (into <= 0) return;
+      firstVisible = rowAt(scrollTo(leadH + (into / before) * height));
+    });
+  });
 
   /** Dev-only: shout when the parent is not constraining this list's height.
    *
@@ -165,13 +201,23 @@
   bind:this={viewport}
   bind:clientHeight={viewportH}
   onscroll={onScroll}
-  role="list"
-  aria-label={label}
+  {@attach listKeys({ count: () => items.length, reveal: (index) => revealIndex(index, 0) })}
+  role={lead ? undefined : 'list'}
+  aria-label={lead ? undefined : label}
 >
-  <div class="spacer" style:height="{items.length * rowHeight + padBottom}px">
+  {#if lead}
+    <div class="lead" bind:clientHeight={leadH}>{@render lead()}</div>
+  {/if}
+  <!-- With a lead the rows are the list, and the lead is not an item of it. -->
+  <div
+    class="spacer"
+    role={lead ? 'list' : undefined}
+    aria-label={lead ? label : undefined}
+    style:height="{items.length * rowHeight + padBottom}px"
+  >
     <div class="window" style:transform="translateY({first * rowHeight}px)">
       {#each slice as item, i (key(item, first + i))}
-        <div class="row" style:height="{rowHeight}px" role="listitem">
+        <div class="row" style:height="{rowHeight}px" role="listitem" data-index={first + i}>
           {@render row(item, first + i)}
         </div>
       {/each}
@@ -191,6 +237,11 @@
     padding-inline: 6px;
   }
 
+  /* Its own formatting context, so a margin inside is part of its height. */
+  .lead {
+    display: flow-root;
+  }
+
   .spacer {
     position: relative;
   }
@@ -204,5 +255,10 @@
 
   .row {
     overflow: hidden;
+  }
+
+  /* Inside the edge: the row clips, and a ring drawn outside it loses a side. */
+  .row :global(:focus-visible) {
+    outline-offset: -2px;
   }
 </style>

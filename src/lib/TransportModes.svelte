@@ -17,10 +17,11 @@
    *  one component anyway — what matters is that the choices and the state
    *  behind them cannot drift, not that the two buttons are adjacent. */
 
+  import { t } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
   import TransportButton from './player/TransportButton.svelte';
   import Menu, { type MenuItem } from './Menu.svelte';
-  import { playlist } from './stores/playlist.svelte';
+  import { playlist, repeatLabel } from './stores/playlist.svelte';
   import { toast } from './stores/toast.svelte';
   import type { RepeatMode } from './stores/player.svelte';
 
@@ -43,40 +44,26 @@
   let repeatButton = $state<HTMLButtonElement | undefined>(undefined);
   let shuffleButton = $state<HTMLButtonElement | undefined>(undefined);
 
-  const repeatItems: MenuItem<RepeatMode>[] = [
-    { value: 'off', label: 'Repeat off' },
-    { value: 'one', label: 'Repeat this song' },
-    { value: 'all', label: 'Repeat this category' }
-  ];
+  const repeatItems: MenuItem<RepeatMode>[] = $derived([
+    { value: 'off', label: t('repeat.offLong') },
+    { value: 'one', label: t('repeat.songLong') },
+    { value: 'all', label: t('repeat.categoryLong') }
+  ]);
 
-  const shuffleItems: MenuItem<ShuffleChoice>[] = [
-    { value: 'off', label: 'Shuffle off' },
-    { value: 'songs', label: 'Shuffle songs' },
-    { value: 'category', label: 'Shuffle category' }
-  ];
+  const shuffleItems: MenuItem<ShuffleChoice>[] = $derived([
+    { value: 'off', label: t('shuffle.offLong') },
+    { value: 'songs', label: t('shuffle.songsLong') },
+    { value: 'category', label: t('shuffle.categoryLong') }
+  ]);
 
   /** What the shuffle menu shows as current. A library shuffle is still
    *  shuffle-on over a list, so it reads as `songs` once it is playing —
    *  `category` is the action, not a state the list remembers. */
   const shuffleValue = $derived<ShuffleChoice>(playlist.shuffle ? 'songs' : 'off');
 
-  const repeatLabel = $derived(
-    playlist.repeat === 'one'
-      ? 'Repeat: this song'
-      : playlist.repeat === 'all'
-        ? 'Repeat: this category'
-        : 'Repeat: off'
-  );
-
   function chooseRepeat(mode: RepeatMode) {
     playlist.setRepeat(mode);
-    toast.info(
-      mode === 'one'
-        ? 'Repeat: this song'
-        : mode === 'all'
-          ? 'Repeat: this category'
-          : 'Repeat: off'
-    );
+    toast.info(repeatLabel(mode));
     close();
   }
 
@@ -84,14 +71,14 @@
     close();
     if (choice === 'category') {
       const result = await playlist.shuffleLibrary();
-      if (result === 'ok') toast.success('Shuffled the library');
-      else if (result === 'empty') toast.warning('Nothing in the library to shuffle');
-      else if (result === 'failed') toast.error('Could not shuffle the library');
+      if (result === 'ok') toast.success(t('shuffle.libraryDone'));
+      else if (result === 'empty') toast.warning(t('shuffle.libraryEmpty'));
+      else if (result === 'failed') toast.error(t('shuffle.libraryFailed'));
       return;
     }
     const on = choice === 'songs';
     playlist.setShuffle(on);
-    toast.info(on ? 'Shuffle: songs' : 'Shuffle: off');
+    toast.info(on ? t('shuffle.songs') : t('shuffle.off'));
   }
 
   function close() {
@@ -102,7 +89,7 @@
 {#if show !== 'repeat'}
   <TransportButton
     bind:element={shuffleButton}
-    label={playlist.shuffle ? 'Shuffle: on' : 'Shuffle: off'}
+    label={playlist.shuffle ? t('shuffle.on') : t('shuffle.off')}
     active={playlist.shuffle}
     popup
     expanded={open === 'shuffle'}
@@ -115,7 +102,7 @@
 {#if show !== 'shuffle'}
   <TransportButton
     bind:element={repeatButton}
-    label={repeatLabel}
+    label={repeatLabel(playlist.repeat)}
     active={playlist.repeat !== 'off'}
     popup
     expanded={open === 'repeat'}
@@ -132,7 +119,7 @@
     value={playlist.repeat}
     onChoose={chooseRepeat}
     onClose={close}
-    label="Repeat mode"
+    label={t('repeat.menu')}
   />
 {:else if open === 'shuffle'}
   <Menu
@@ -141,6 +128,6 @@
     value={shuffleValue}
     onChoose={chooseShuffle}
     onClose={close}
-    label="Shuffle mode"
+    label={t('shuffle.menu')}
   />
 {/if}

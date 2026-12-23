@@ -5,13 +5,18 @@
    *  drill into the same detail screen, so they are one component with a
    *  `kind` rather than two files that would have to be kept identical. */
 
+  import { untrack } from 'svelte';
+  import { t, tn } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import VirtualList from '../VirtualList.svelte';
   import FastScroller from '../FastScroller.svelte';
+  import LibraryHero from '../LibraryHero.svelte';
   import LibraryShell from './LibraryShell.svelte';
   import type { NamedGroup } from '../ipc';
+  import { heroes } from '../stores/heroes.svelte';
   import { library } from '../stores/library.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { input } from '../stores/input.svelte';
   import { tokenPx } from '../tokens';
   import { letterAtIndex, letterOf, letterStops } from '../letters';
 
@@ -30,12 +35,13 @@
   const rowHeight = $derived.by(() => {
     void settings.skin;
     void settings.density;
+    void input.mode;
     return Math.max(tokenPx('--row-h', 36) + 18, 44);
   });
 
   const groups = $derived(kind === 'artist' ? library.artists : library.genres);
-  const title = $derived(kind === 'artist' ? 'Artists' : 'Genres');
-  const noun = $derived(kind === 'artist' ? 'artists' : 'genres');
+  const title = $derived(kind === 'artist' ? t('nav.artists') : t('nav.genres'));
+  const noun = $derived(kind === 'artist' ? 'count.artists' : 'count.genres');
 
   $effect(() => {
     if (kind === 'artist') void library.ensureArtists();
@@ -51,6 +57,13 @@
     list?.reset();
   });
 
+  $effect(() => {
+    if (!settings.heroes.show || groups.length === 0) return;
+    const [of, from] = [kind, groups];
+    // Settling reads the picks it is about to change.
+    untrack(() => void heroes.settle(of, from));
+  });
+
   const stops = $derived(letterStops(groups.map((g) => g.name)));
   const activeLetter = $derived(letterAtIndex(stops, firstVisible));
 
@@ -59,14 +72,17 @@
   }
 
   function counts(group: NamedGroup): string {
-    const tracks = `${group.track_count} ${group.track_count === 1 ? 'track' : 'tracks'}`;
+    const tracks = tn('count.tracks', group.track_count);
     if (group.album_count <= 0) return tracks;
-    return `${group.album_count} ${group.album_count === 1 ? 'album' : 'albums'} · ${tracks}`;
+    return tn('count.albumsAndTracks', group.album_count, { tracks });
   }
 </script>
 
 <LibraryShell {title} list={kind === 'artist' ? 'artists' : 'genres'} count={groups.length} {noun}>
   {#snippet browse()}
+    {#snippet hero()}
+      <LibraryHero {kind} />
+    {/snippet}
     <div class="body">
       <VirtualList
         bind:this={list}
@@ -75,6 +91,7 @@
         rowHeight={rowHeight}
         key={(group) => group.name}
         label={title}
+        lead={settings.heroes.show ? hero : undefined}
       >
         {#snippet row(group: NamedGroup)}
           <button class="row" onclick={() => open(group)}>

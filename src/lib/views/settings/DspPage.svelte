@@ -6,6 +6,7 @@
    *  *setting* rather than a control: the colour of the indicator lamps.
    */
 
+  import { t, type MessageKey } from '../../i18n/index.svelte';
   import SettingsPage from '../../settings/SettingsPage.svelte';
   import SettingRow from '../../settings/SettingRow.svelte';
   import ColorField from '../../settings/ColorField.svelte';
@@ -16,26 +17,26 @@
 
   /** The lamps, in the order they appear on the panel, then the one that is
    *  only on the player. */
-  const LAMPS: { id: LedId; label: string; description: string }[] = [
+  const LAMPS: { id: LedId; label: MessageKey; description: MessageKey }[] = [
     {
       id: 'eq',
-      label: 'Equaliser',
+      label: 'dsp.equaliser',
       description:
-        'Beside the Equaliser switch, and under the equaliser key on the player.'
+        'lamp.eq'
     },
-    { id: 'tone', label: 'Tone', description: 'Beside the Tone switch: the bass and treble shelves.' },
-    { id: 'limiter', label: 'Limiter', description: 'Beside the Limiter switch.' },
+    { id: 'tone', label: 'dsp.tone', description: 'lamp.tone' },
+    { id: 'limiter', label: 'dsp.limiter', description: 'lamp.limiter' },
     {
       id: 'crossfade',
-      label: 'Crossfade',
+      label: 'dsp.crossfade',
       description:
-        'Beside the Crossfade heading. Lit for any length but Off, including while the chain is switched out — a crossfade happens between two decoders, not inside the chain.'
+        'lamp.crossfade'
     },
     {
       id: 'sound',
-      label: 'Sound key',
+      label: 'lamp.soundKey',
       description:
-        'Under the Sound key on the player. Lit while anything behind that key is switched in: ReplayGain, tone, limiter, balance, width, tempo or crossfade.'
+        'lamp.sound'
     }
   ];
 
@@ -46,7 +47,7 @@
 
 <SettingsPage
   title="DSP"
-  blurb="ReplayGain, equaliser, tone, limiter, stereo image, tempo and crossfade. Everything here is applied inside the running stream — no restart, no reload — and anything engaged takes the signal off the bit-perfect path while it is."
+  blurb={t('dsp.blurb')}
   bare
 >
   <DspPanel />
@@ -54,42 +55,39 @@
   <!-- Its own card, because these are labelled rows and the panel above is
        not. `SettingsPage` draws the card for a page of rows; this page is
        `bare` for the panel's sake, so the rows bring their own. -->
-  <section class="card" aria-label="Indicator lamps">
+  <section class="card" aria-label={t('lamp.title')}>
     <header class="card-head">
-      <h2>Indicator lamps</h2>
+      <h2>{t('lamp.title')}</h2>
       <button
         type="button"
         class="ghost"
         disabled={!customised}
         onclick={() => {
           settings.resetLeds();
-          toast.success('Indicator lamps reset');
+          toast.success(t('lamp.resetDone'));
         }}
       >
-        Reset
+        {t('common.reset')}
       </button>
     </header>
 
     <p class="card-blurb">
-      Each lamp reports whether what it stands beside is in the signal path. They are not
-      controls — the switch beside each one is — and the colour changes nothing
-      about the audio. Different colours rather than one so a lamp belongs to the
-      switch beside it at a glance.
+      {t('lamp.note')}
     </p>
 
     <div class="rows">
       {#each LAMPS as lamp (lamp.id)}
-        <SettingRow label={lamp.label} description={lamp.description}>
+        <SettingRow label={t(lamp.label)} description={t(lamp.description)}>
           <div class="pick">
             <!-- Lit, whatever the stage is doing: this is a colour preview, and
                  a swatch you cannot see because the stage is switched off is no
                  use for picking a colour. -->
-            <Led on={true} color={settings.led[lamp.id]} size={14} title="{lamp.label} lamp, lit" />
+            <Led on={true} color={settings.led[lamp.id]} size={14} title={t('lamp.lit', { label: t(lamp.label) })} />
             <ColorField
-              label="{lamp.label} lamp colour"
+              label={t('lamp.colour', { label: t(lamp.label) })}
               value={settings.ledOverride(lamp.id)}
               presets={LED_PRESETS}
-              defaultName="Default"
+              defaultName={t('common.default')}
               defaultColor={LED_DEFAULTS[lamp.id]}
               onChange={(color) => settings.setLed(lamp.id, color)}
             />

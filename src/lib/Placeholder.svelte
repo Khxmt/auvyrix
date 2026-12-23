@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t, type MessageKey } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
   import type { IconName } from './icons/paths';
   import { ui, type ViewId } from './stores/ui.svelte';
@@ -9,15 +10,15 @@
    *  compile error until the route exists. */
   type PendingView = Exclude<
     ViewId,
-    'settings' | 'songs' | 'folders' | 'albums' | 'artists' | 'genres'
+    'settings' | 'songs' | 'folders' | 'albums' | 'artists' | 'genres' | 'discover' | 'downloads'
   >;
 
-  const views: Record<PendingView, { title: string; icon: IconName; blurb: string; phase: number }> = {
-    playlists: { title: 'Playlists', icon: 'playlist', blurb: 'Saved and imported playlists.', phase: 6 },
-    queue: { title: 'Queue', icon: 'queue', blurb: 'What plays next.', phase: 6 },
-    radio: { title: 'Radio', icon: 'radio', blurb: 'Thousands of stations, no account needed.', phase: 7 },
-    podcasts: { title: 'Podcasts', icon: 'podcast', blurb: 'Subscribe by feed URL and listen offline.', phase: 7 },
-    servers: { title: 'Servers', icon: 'server', blurb: 'Stream from your own Subsonic or DLNA server.', phase: 7 }
+  const views: Record<PendingView, { title: MessageKey; icon: IconName; blurb: MessageKey; phase: number }> = {
+    playlists: { title: 'nav.playlists', icon: 'playlist', blurb: 'placeholder.playlists', phase: 6 },
+    queue: { title: 'nav.queue', icon: 'queue', blurb: 'placeholder.queue', phase: 6 },
+    radio: { title: 'nav.radio', icon: 'radio', blurb: 'placeholder.radio', phase: 7 },
+    podcasts: { title: 'nav.podcasts', icon: 'podcast', blurb: 'placeholder.podcasts', phase: 7 },
+    servers: { title: 'nav.servers', icon: 'server', blurb: 'placeholder.servers', phase: 7 }
   };
 
   /** Narrows rather than casts, so adding a real screen without removing its
@@ -29,7 +30,9 @@
       view !== 'folders' &&
       view !== 'albums' &&
       view !== 'artists' &&
-      view !== 'genres'
+      view !== 'genres' &&
+      view !== 'discover' &&
+      view !== 'downloads'
     );
   }
 
@@ -43,9 +46,9 @@
     <div class="mark">
       <Icon name={v.icon} size={40} weight={1.4} />
     </div>
-    <h1>{v.title}</h1>
-    <p class="blurb">{v.blurb}</p>
-    <span class="chip">Arrives in phase {v.phase}</span>
+    <h1>{t(v.title)}</h1>
+    <p class="blurb">{t(v.blurb)}</p>
+    <span class="chip">{t('placeholder.arrives', { phase: v.phase })}</span>
   </div>
 {/if}
 

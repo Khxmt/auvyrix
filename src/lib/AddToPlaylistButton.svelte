@@ -9,6 +9,7 @@
    *  palette. It opens the same `AddToPlaylistMenu` the queue rows use,
    *  anchored to its own key. */
 
+  import { t } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
   import TransportButton from './player/TransportButton.svelte';
   import AddToPlaylistMenu from './AddToPlaylistMenu.svelte';
@@ -49,7 +50,7 @@
 </script>
 
 <TransportButton
-  label="Add to playlist"
+  label={t('playlist.add')}
   {size}
   popup
   expanded={opened !== null}

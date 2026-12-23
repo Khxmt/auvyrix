@@ -10,8 +10,9 @@
  *  accepted the native format and whether the DSP chain was genuinely
  *  bypassed. See docs/ipc.md. */
 
+import { t } from '../i18n/index.svelte';
 import { ipc, IpcUnavailableError } from '../ipc';
-import type { EngineSnapshot, PlayState, TrackSnapshot } from '../ipc';
+import type { EngineSnapshot, PlayState, StreamStatus, TrackSnapshot } from '../ipc';
 
 export type { PlayState, TrackSnapshot };
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -27,6 +28,11 @@ const SEEK_SETTLE_SECONDS = 0.6;
  *  a failed decoder seek returns early and never moves the position, and
  *  without this the read-out would sit at a place playback never reached. */
 const SEEK_SETTLE_TIMEOUT_MS = 800;
+
+/** How long after the last nudge the seek is sent. Longer than the keyboard's
+ *  repeat interval, so a held key is one seek rather than thirty a second, each
+ *  of them reopening the output device. */
+const NUDGE_COMMIT_MS = 200;
 
 /** Swallow the one error that means "running in a browser", log anything else. */
 function ignoreOutsideTauri(what: string) {
@@ -86,6 +92,23 @@ class PlayerState {
    *  ~60Hz and nothing watches one side of it. */
   peak = $state.raw<readonly [number, number]>([0, 0]);
 
+  /** Progress and trouble of a streamed track, null for a file. Raw, for the
+   *  same reason as `peak`. */
+  stream = $state.raw<StreamStatus | null>(null);
+
+  /** Why the streamed track stopped, or null. Pressing Play tries again. */
+  readonly failure = $derived(this.stream?.failure ?? null);
+
+  /** What to say in place of the artist while a stream is not playing: the
+   *  reason it stopped, or that it is waiting for the network. */
+  readonly streamNote = $derived(
+    this.failure ?? (this.stream && this.state === 'buffering' ? t('player.buffering') : null)
+  );
+
+  /** Whether the seek bar can be used. It needs a length, and a stream whose
+   *  server cannot jump has to arrive whole first. */
+  readonly seekable = $derived.by(() => this.duration > 0 && (this.stream?.can_seek ?? true));
+
   /** Position shown while the user drags the seek bar, so engine updates at
    *  60Hz do not fight the drag. Null when not scrubbing. */
   scrubbing = $state<number | null>(null);
@@ -117,7 +140,8 @@ class PlayerState {
   /** "FLAC 16/44.1" style badge, or null when nothing is loaded. */
   readonly formatLabel = $derived.by(() => {
     const t = this.track;
-    if (!t) return null;
+    // A stream that is still being opened has no format yet.
+    if (!t || t.sample_rate <= 0) return null;
     const khz =
       t.sample_rate % 1000 === 0 ? t.sample_rate / 1000 : (t.sample_rate / 1000).toFixed(1);
     return t.bit_depth > 0 ? `${t.codec} ${t.bit_depth}/${khz}` : `${t.codec} ${khz}kHz`;
@@ -192,6 +216,7 @@ class PlayerState {
     this.deviceName = s.device_name ?? null;
     this.replayGainDb = s.replay_gain_db ?? null;
     this.peak = s.peak ?? [0, 0];
+    this.stream = s.stream ?? null;
   }
 
   load(path: string, play = true) {
@@ -232,6 +257,25 @@ class PlayerState {
     this.seekPending = seconds;
     this.seekDeadline = performance.now() + SEEK_SETTLE_TIMEOUT_MS;
     ipc.seek(seconds).catch(ignoreOutsideTauri('player_seek'));
+  }
+
+  private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Move the position by some seconds, as a hotkey does. The bar follows every
+   *  press; the engine hears about the last. */
+  nudge(seconds: number) {
+    if (!this.hasTrack || !this.seekable) return;
+    const path = this.track?.path;
+    // Short of the very end, which is not a place there is anything to play from.
+    const last = Math.max(0, this.duration - 1);
+    this.scrubbing = Math.min(last, Math.max(0, this.displayPosition + seconds));
+    clearTimeout(this.nudgeTimer);
+    this.nudgeTimer = setTimeout(() => {
+      const target = this.scrubbing;
+      this.scrubbing = null;
+      // The track may have run out while the key was down.
+      if (target !== null && this.track?.path === path) this.seekTo(target / this.duration);
+    }, NUDGE_COMMIT_MS);
   }
 
   setVolume(volume: number) {

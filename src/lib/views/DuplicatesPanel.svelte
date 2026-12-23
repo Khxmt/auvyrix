@@ -26,6 +26,7 @@
    *  Nothing here computes what a duplicate *is*: grouping, scoring, the
    *  reasons and the advice all come from `library_duplicates`. */
 
+  import { t, tn } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { library } from '../stores/library.svelte';
@@ -209,8 +210,8 @@
 
   const confirmMessage = $derived(
     permanent
-      ? `${doomed.length} ${doomed.length === 1 ? 'file' : 'files'} (${formatBytes(doomedBytes)}) will be deleted from disk permanently. There is no undo — the Recycle Bin will not hold a copy. The copies marked Keep are not touched.`
-      : `${doomed.length} ${doomed.length === 1 ? 'file' : 'files'} (${formatBytes(doomedBytes)}) will be moved to the Recycle Bin, where you can restore them. The copies marked Keep are not touched.`
+      ? tn('dup.warnPermanent', doomed.length, { size: formatBytes(doomedBytes) })
+      : tn('dup.warnRecycle', doomed.length, { size: formatBytes(doomedBytes) })
   );
 
   async function runDelete() {
@@ -225,12 +226,11 @@
       const failed = report.failed.length;
 
       if (removed > 0) {
-        const where = permanent ? 'deleted' : 'moved to the Recycle Bin';
-        toast.success(`${removed} duplicate ${removed === 1 ? 'file' : 'files'} ${where}.`);
+        toast.success(tn(permanent ? 'dup.deletedPermanent' : 'dup.deletedBin', removed));
       }
       if (stale > 0) {
         toast.info(
-          `${stale} ${stale === 1 ? 'row was' : 'rows were'} already missing from disk and left the library.`
+          tn('dup.stale', stale)
         );
       }
       if (failed > 0) {
@@ -239,13 +239,17 @@
         const first = report.failed[0];
         toast.error(
           failed === 1 && first !== undefined
-            ? `${fileName(first.path)} could not be deleted — ${first.error}`
-            : `${failed} files could not be deleted. The first: ${fileName(first?.path ?? '')} — ${first?.error ?? 'unknown error'}`,
+            ? t('dup.oneFailed', { file: fileName(first.path), reason: first.error })
+            : t('dup.manyFailed', {
+                count: failed,
+                file: fileName(first?.path ?? ''),
+                reason: first?.error ?? t('dup.unknownError')
+              }),
           { duration: 0 }
         );
       }
       if (removed === 0 && stale === 0 && failed === 0 && asked > 0) {
-        toast.warning('Nothing was deleted.');
+        toast.warning(t('dup.nothingDeleted'));
       }
       if (library.duplicates.length === 0) onClose();
     } catch (e) {
@@ -261,18 +265,18 @@
    *  rows can look alike: a different pressing of one performance, and a
    *  different performance altogether. */
   function confidenceLabel(confidence: DuplicateConfidence): string {
-    if (confidence === 'exact') return 'Same release';
-    return confidence === 'release' ? 'Other pressing' : 'Other version';
+    if (confidence === 'exact') return t('dup.same');
+    return confidence === 'release' ? t('dup.otherPressing') : t('dup.otherVersion');
   }
 
   function confidenceNote(confidence: DuplicateConfidence): string {
     if (confidence === 'exact') {
-      return 'Title, artist, album and length all agree — the extra copies are spares.';
+      return t('dup.noteExact');
     }
     if (confidence === 'release') {
-      return 'The same performance issued differently — a remaster, a reissue, a single against an album cut. Nothing here is preselected.';
+      return t('dup.noteRelease');
     }
-    return 'Different performances of one song — acoustic, live, instrumental, demo or remix. Not duplicates: every copy is kept.';
+    return t('dup.noteVariant');
   }
 
   /** Binary units, which is what Explorer shows for the same file, so the two
@@ -351,44 +355,43 @@
   >
     <header class="head">
       <span class="mark" aria-hidden="true"><Icon name="copies" size={16} /></span>
-      <h2 id="dup-title">Duplicate songs</h2>
+      <h2 id="dup-title">{t('dup.title')}</h2>
       {#if library.duplicates.length > 0}
         <span class="tally">
-          {library.duplicates.length}
-          {library.duplicates.length === 1 ? 'group' : 'groups'} · {totalCopies} copies
+          {tn('dup.summary', library.duplicates.length, { copies: totalCopies })}
         </span>
       {/if}
-      <button class="icon" onclick={() => library.findDuplicates()} disabled={library.duplicatesLoading} title="Scan the library again" aria-label="Scan the library again">
+      <button class="icon" onclick={() => library.findDuplicates()} disabled={library.duplicatesLoading} title={t('dup.rescan')} aria-label={t('dup.rescan')}>
         <Icon name="repeat" size={14} />
       </button>
-      <button class="icon" onclick={onClose} title="Close" aria-label="Close duplicate review">
+      <button class="icon" onclick={onClose} title={t('common.close')} aria-label={t('dup.close')}>
         <Icon name="close" size={14} />
       </button>
     </header>
 
     {#if library.duplicatesLoading}
-      <p class="state">Scanning the library…</p>
+      <p class="state">{t('dup.scanning')}</p>
     {:else if library.duplicates.length === 0}
-      <p class="state">No duplicates found. Every indexed recording appears once.</p>
+      <p class="state">{t('dup.none')}</p>
     {:else}
       <div class="tools">
-        <div class="tabs" role="group" aria-label="Filter duplicate groups">
-          {#each [['all', 'All'], ['exact', 'Same release'], ['release', 'Other pressings'], ['variant', 'Other versions']] as const as [value, label] (value)}
+        <div class="tabs" role="group" aria-label={t('dup.filter')}>
+          {#each [['all', t('common.all')], ['exact', t('dup.same')], ['release', t('dup.otherPressings')], ['variant', t('dup.otherVersions')]] as const as [value, label] (value)}
             <button class="tab" class:on={filter === value} onclick={() => (filter = value as Filter)}>
               {label}
             </button>
           {/each}
         </div>
-        <button class="link" onclick={applyAdvice} title="Tick the spare copies of every exact duplicate, and nothing else">
-          Suggested
+        <button class="link" onclick={applyAdvice} title={t('dup.suggestedHint')}>
+          {t('dup.suggested')}
         </button>
-        <button class="link" onclick={clearSelection}>Clear</button>
+        <button class="link" onclick={clearSelection}>{t('dup.clearTicks')}</button>
         <button class="link" onclick={() => setCollapsedAll(!anyCollapsed)}>
-          {anyCollapsed ? 'Expand all' : 'Collapse all'}
+          {anyCollapsed ? t('dup.expandAll') : t('dup.collapseAll')}
         </button>
         {#if dismissed.size > 0}
           <button class="link" onclick={() => (dismissed = new Set())}>
-            Show {dismissed.size} hidden
+            {t('dup.showHidden', { count: dismissed.size })}
           </button>
         {/if}
       </div>
@@ -405,7 +408,7 @@
                 class:open={!collapsed[group.id]}
                 onclick={() => (collapsed = { ...collapsed, [group.id]: !collapsed[group.id] })}
                 aria-expanded={!collapsed[group.id]}
-                aria-label={collapsed[group.id] ? `Show the copies of ${group.key}` : `Hide the copies of ${group.key}`}
+                aria-label={collapsed[group.id] ? t('dup.showCopies', { name: group.key }) : t('dup.hideCopies', { name: group.key })}
               >
                 <Icon name="chevronDown" size={13} />
               </button>
@@ -416,19 +419,19 @@
                 indeterminate={picked > 0 && picked < extras}
                 disabled={extras === 0}
                 onchange={(e) => setGroup(group, e.currentTarget.checked)}
-                aria-label="Select every copy of {group.key} but the best one"
+                aria-label={t('dup.selectAll', { name: group.key })}
               />
               <span class="label" title={group.key}>{group.key}</span>
               <span class="conf conf--{group.confidence}" title={confidenceNote(group.confidence)}>
                 {confidenceLabel(group.confidence)}
               </span>
-              <span class="meta">{group.tracks.length} copies</span>
-              <span class="meta pick" class:armed={picked > 0}>{picked} selected</span>
+              <span class="meta">{t('dup.copies', { count: group.tracks.length })}</span>
+              <span class="meta pick" class:armed={picked > 0}>{t('dup.selected', { count: picked })}</span>
               <button
                 class="icon small"
                 onclick={() => dismiss(group)}
-                title="Set this group aside"
-                aria-label="Set {group.key} aside"
+                title={t('dup.setAsideHint')}
+                aria-label={t('dup.setAside', { name: group.key })}
               >
                 <Icon name="close" size={12} />
               </button>
@@ -445,11 +448,11 @@
                     disabled={copy.missing || kept}
                     onclick={() => keepOnly(copy.track.path)}
                     title={copy.missing
-                      ? 'This file is no longer on disk'
+                      ? t('dup.gone')
                       : kept
-                        ? 'Kept'
-                        : 'Keep this copy'}
-                    aria-label="Keep {fileName(copy.track.path)}"
+                        ? t('dup.kept')
+                        : t('dup.keepThis')}
+                    aria-label={t('dup.keepFile', { file: fileName(copy.track.path) })}
                     aria-pressed={kept}
                   >
                     {#if kept}<Icon name="check" size={12} />{/if}
@@ -463,8 +466,8 @@
                       checked={selected.has(copy.track.path)}
                       disabled={last}
                       onchange={() => toggle(copy.track.path)}
-                      title={last ? 'A group keeps at least one copy' : 'Delete this copy'}
-                      aria-label="Delete {fileName(copy.track.path)}"
+                      title={last ? t('dup.keepOne') : t('dup.deleteThis')}
+                      aria-label={t('dup.deleteFile', { file: fileName(copy.track.path) })}
                     />
                   {/if}
                   <span class="file" title={copy.track.path}>
@@ -478,7 +481,7 @@
                   <span class="meta num">{formatTime(copy.track.duration)}</span>
                   <span class="meta num size">{copy.missing ? '—' : formatBytes(copy.size_bytes)}</span>
                   <span class="why" title={copy.reasons.join(' · ')}>
-                    {copy.missing ? 'file is missing' : (copy.reasons[0] ?? '')}
+                    {copy.missing ? t('dup.missing') : (copy.reasons[0] ?? '')}
                   </span>
                 </div>
               {/each}
@@ -490,19 +493,19 @@
       <footer class="foot">
         <label class="perm">
           <input type="checkbox" bind:checked={permanent} />
-          <span>Delete permanently (skip the Recycle Bin)</span>
+          <span>{t('dup.skipBin')}</span>
         </label>
         <span class="sum" aria-live="polite">
-          {doomed.length} selected · {formatBytes(doomedBytes)}
+          {t('dup.selectedSize', { count: doomed.length, size: formatBytes(doomedBytes) })}
         </span>
-        <button class="act" onclick={onClose}>Close</button>
+        <button class="act" onclick={onClose}>{t('common.close')}</button>
         <button
           class="act go"
           disabled={doomed.length === 0 || busy}
           onclick={() => (confirming = true)}
         >
           <Icon name="trash" size={14} />
-          {permanent ? 'Delete' : 'Move to Recycle Bin'}
+          {permanent ? t('common.delete') : t('dup.toBin')}
         </button>
       </footer>
     {/if}
@@ -511,9 +514,9 @@
 
 {#if confirming}
   <ConfirmDialog
-    title={permanent ? 'Delete these files permanently?' : 'Move these files to the Recycle Bin?'}
+    title={permanent ? t('dup.askPermanent') : t('dup.askBin')}
     message={confirmMessage}
-    confirmLabel={permanent ? 'Delete permanently' : 'Move to Recycle Bin'}
+    confirmLabel={permanent ? t('dup.deletePermanently') : t('dup.toBin')}
     {busy}
     {error}
     onConfirm={runDelete}

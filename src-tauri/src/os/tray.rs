@@ -16,13 +16,14 @@
 //! Rust since phase 6, so the tray needs no window alive to know what
 //! follows the current track.
 
+use parking_lot::Mutex;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
 
 use crate::audio::engine::{Engine, EngineCommand, EngineSnapshot, PlayState};
 use crate::os::window;
-use crate::settings::MiniModeId;
+use crate::settings::{LanguageId, MiniModeId, Settings};
 
 /// Menu item ids. Strings because that is what `muda` reports back; collected
 /// here so the builder and the handler cannot drift apart.
@@ -34,15 +35,86 @@ const ID_SHOW: &str = "tray:show";
 const ID_QUIT: &str = "tray:quit";
 const ID_MINI_PREFIX: &str = "tray:mini:";
 
-/// What the tray shows when nothing has been loaded yet.
-const NOTHING_PLAYING: &str = "Nothing playing";
+/// Everything the menu says, in one language.
+///
+/// Here rather than in the webview's `src/lib/i18n`: the menu is built before
+/// there is a webview, and is all there is while the windows are hidden.
+struct Labels {
+    /// What the tray shows when nothing has been loaded yet.
+    nothing_playing: &'static str,
+    play: &'static str,
+    pause: &'static str,
+    previous: &'static str,
+    next: &'static str,
+    show: &'static str,
+    quit: &'static str,
+    mini: &'static str,
+    /// The sizes, in the order of [`MINI_MODES`].
+    ///
+    /// They carry their pixels because the whole point of the choice is how
+    /// much screen it takes, and "Small square" alone does not say.
+    mini_sizes: [&'static str; MINI_MODES.len()],
+}
 
-/// The handles [`update`] needs to keep the menu current, kept as managed
-/// state. The [`TrayIcon`] is held because dropping it removes the icon from
+static ENGLISH: Labels = Labels {
+    nothing_playing: "Nothing playing",
+    play: "Play",
+    pause: "Pause",
+    previous: "Previous",
+    next: "Next",
+    show: "Show Auvyrix",
+    quit: "Quit",
+    mini: "Mini player",
+    mini_sizes: [
+        "Small square  ·  220 x 220",
+        "Medium square  ·  320 x 320",
+        "Footer strip  ·  420 x 96",
+        "Small footer  ·  280 x 72",
+    ],
+};
+
+static TAGALOG: Labels = Labels {
+    nothing_playing: "Walang tumutugtog",
+    play: "I-play",
+    pause: "I-pause",
+    previous: "Nakaraan",
+    next: "Susunod",
+    show: "Ipakita ang Auvyrix",
+    quit: "Isara ang Auvyrix",
+    mini: "Mini player",
+    mini_sizes: [
+        "Maliit na parisukat  ·  220 x 220",
+        "Katamtamang parisukat  ·  320 x 320",
+        "Pahabang strip  ·  420 x 96",
+        "Maliit na strip  ·  280 x 72",
+    ],
+};
+
+fn labels(language: LanguageId) -> &'static Labels {
+    match language {
+        LanguageId::EnUs => &ENGLISH,
+        LanguageId::Fil => &TAGALOG,
+    }
+}
+
+/// The labels for the language in the settings.
+fn current_labels(app: &AppHandle) -> &'static Labels {
+    let language = app.try_state::<Mutex<Settings>>().map(|s| s.lock().general.language);
+    labels(language.unwrap_or_default())
+}
+
+/// The handles [`update`] and [`relabel`] need to keep the menu current, kept as
+/// managed state. The [`TrayIcon`] is held because dropping it removes the icon from
 /// the notification area.
 pub struct TrayHandles {
     now_playing: MenuItem<Wry>,
     play_pause: MenuItem<Wry>,
+    previous: MenuItem<Wry>,
+    next: MenuItem<Wry>,
+    show: MenuItem<Wry>,
+    quit: MenuItem<Wry>,
+    mini: Submenu<Wry>,
+    mini_sizes: Vec<MenuItem<Wry>>,
     icon: TrayIcon<Wry>,
 }
 
@@ -61,14 +133,25 @@ pub const fn supported() -> bool {
 /// missing tray means; `lib.rs` warns and continues, because an app that will
 /// not start because of a notification-area icon is worse than one without it.
 pub fn build(app: &AppHandle) -> tauri::Result<TrayHandles> {
-    let now_playing = MenuItem::with_id(app, ID_NOW_PLAYING, NOTHING_PLAYING, false, None::<&str>)?;
-    let play_pause = MenuItem::with_id(app, ID_PLAY_PAUSE, "Play", true, None::<&str>)?;
-    let previous = MenuItem::with_id(app, ID_PREVIOUS, "Previous", true, None::<&str>)?;
-    let next = MenuItem::with_id(app, ID_NEXT, "Next", true, None::<&str>)?;
-    let show = MenuItem::with_id(app, ID_SHOW, "Show Auvyrix", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, ID_QUIT, "Quit", true, None::<&str>)?;
+    let text = current_labels(app);
+    let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
 
-    let mini = mini_submenu(app)?;
+    let now_playing =
+        MenuItem::with_id(app, ID_NOW_PLAYING, text.nothing_playing, false, None::<&str>)?;
+    let play_pause = item(ID_PLAY_PAUSE, text.play)?;
+    let previous = item(ID_PREVIOUS, text.previous)?;
+    let next = item(ID_NEXT, text.next)?;
+    let show = item(ID_SHOW, text.show)?;
+    let quit = item(ID_QUIT, text.quit)?;
+
+    let mini_sizes: Vec<MenuItem<Wry>> = MINI_MODES
+        .iter()
+        .zip(text.mini_sizes)
+        .map(|(&mode, label)| item(&mini_id(mode), label))
+        .collect::<tauri::Result<_>>()?;
+    let refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> =
+        mini_sizes.iter().map(|item| item as &dyn tauri::menu::IsMenuItem<Wry>).collect();
+    let mini = Submenu::with_items(app, text.mini, true, &refs)?;
 
     let menu = Menu::with_items(
         app,
@@ -115,32 +198,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<TrayHandles> {
     let icon = builder.build(app)?;
 
     tracing::info!("tray icon created");
-    Ok(TrayHandles { now_playing, play_pause, icon })
+    Ok(TrayHandles { now_playing, play_pause, previous, next, show, quit, mini, mini_sizes, icon })
 }
 
-/// The four mini-player sizes, as a submenu.
-///
-/// The labels carry their pixel sizes because the whole point of the choice is
-/// how much screen it takes, and "Small square" alone does not say.
-fn mini_submenu(app: &AppHandle) -> tauri::Result<Submenu<Wry>> {
-    let items: Vec<MenuItem<Wry>> = MINI_MODES
-        .iter()
-        .map(|&(mode, label)| MenuItem::with_id(app, mini_id(mode), label, true, None::<&str>))
-        .collect::<tauri::Result<_>>()?;
-
-    let refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> =
-        items.iter().map(|item| item as &dyn tauri::menu::IsMenuItem<Wry>).collect();
-
-    Submenu::with_items(app, "Mini player", true, &refs)
-}
-
-/// The mini modes in menu order, with their labels.
-const MINI_MODES: [(MiniModeId, &str); 4] = [
-    (MiniModeId::SquareSm, "Small square  ·  220 x 220"),
-    (MiniModeId::SquareMd, "Medium square  ·  320 x 320"),
-    (MiniModeId::Footer, "Footer strip  ·  420 x 96"),
-    (MiniModeId::FooterSm, "Small footer  ·  280 x 72"),
-];
+/// The mini modes in menu order. Their labels are [`Labels::mini_sizes`].
+const MINI_MODES: [MiniModeId; 4] =
+    [MiniModeId::SquareSm, MiniModeId::SquareMd, MiniModeId::Footer, MiniModeId::FooterSm];
 
 /// Menu id for a mini mode. Built from the same string serde writes into the
 /// settings file, so the two spellings cannot diverge.
@@ -167,7 +230,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     let id = event.id().as_ref();
 
     if let Some(slug) = id.strip_prefix(ID_MINI_PREFIX) {
-        let Some(&(mode, _)) = MINI_MODES.iter().find(|(mode, _)| mode_slug(*mode) == slug) else {
+        let Some(&mode) = MINI_MODES.iter().find(|mode| mode_slug(**mode) == slug) else {
             tracing::warn!(id, "unknown mini mode in the tray menu");
             return;
         };
@@ -208,10 +271,12 @@ fn send(app: &AppHandle, command: EngineCommand) {
 /// because `muda` mutation belongs on the thread owning the message loop; the
 /// strings are built here, on the pump's thread, so the hop carries no work.
 pub fn update(app: &AppHandle, snapshot: &EngineSnapshot) {
+    let text = current_labels(app);
+    let loaded = snapshot.track.is_some();
     let title = match snapshot.track.as_ref() {
         Some(track) if track.artist.is_empty() => track.title.clone(),
         Some(track) => format!("{} — {}", track.artist, track.title),
-        None => NOTHING_PLAYING.to_string(),
+        None => text.nothing_playing.to_string(),
     };
     let playing = snapshot.state == PlayState::Playing;
 
@@ -222,12 +287,12 @@ pub fn update(app: &AppHandle, snapshot: &EngineSnapshot) {
         if let Err(e) = tray.now_playing.set_text(&title) {
             tracing::warn!(error = %e, "could not retitle the tray menu");
         }
-        if let Err(e) = tray.play_pause.set_text(if playing { "Pause" } else { "Play" }) {
+        if let Err(e) = tray.play_pause.set_text(if playing { text.pause } else { text.play }) {
             tracing::warn!(error = %e, "could not retitle the tray play item");
         }
         // The tooltip is the one place the track is visible without opening the
         // menu, so it carries the same text rather than a static product name.
-        let tooltip = if title == NOTHING_PLAYING { "Auvyrix".to_string() } else { title };
+        let tooltip = if loaded { title } else { "Auvyrix".to_string() };
         if let Err(e) = tray.icon.set_tooltip(Some(tooltip)) {
             tracing::warn!(error = %e, "could not set the tray tooltip");
         }
@@ -236,6 +301,35 @@ pub fn update(app: &AppHandle, snapshot: &EngineSnapshot) {
     if let Err(e) = result {
         tracing::warn!(error = %e, "could not reach the main thread to update the tray");
     }
+}
+
+/// Put the whole menu in the language now in the settings.
+pub fn relabel(app: &AppHandle, snapshot: &EngineSnapshot) {
+    let text = current_labels(app);
+    let handle = app.clone();
+    let result = app.run_on_main_thread(move || {
+        let Some(tray) = handle.try_state::<TrayHandles>() else { return };
+        let fixed = [
+            (&tray.previous, text.previous),
+            (&tray.next, text.next),
+            (&tray.show, text.show),
+            (&tray.quit, text.quit),
+        ];
+        let sizes = tray.mini_sizes.iter().zip(text.mini_sizes);
+        for (item, label) in fixed.into_iter().chain(sizes) {
+            if let Err(e) = item.set_text(label) {
+                tracing::warn!(error = %e, label, "could not translate a tray menu item");
+            }
+        }
+        if let Err(e) = tray.mini.set_text(text.mini) {
+            tracing::warn!(error = %e, "could not translate the tray submenu");
+        }
+    });
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "could not reach the main thread to translate the tray");
+    }
+    // The two lines that also say what is playing.
+    update(app, snapshot);
 }
 
 #[cfg(test)]
@@ -250,10 +344,7 @@ mod tests {
         for mode in
             [MiniModeId::SquareSm, MiniModeId::SquareMd, MiniModeId::Footer, MiniModeId::FooterSm]
         {
-            assert!(
-                MINI_MODES.iter().any(|(listed, _)| *listed == mode),
-                "{mode:?} has no tray menu item"
-            );
+            assert!(MINI_MODES.contains(&mode), "{mode:?} has no tray menu item");
             let json = serde_json::to_string(&mode).expect("serialising a mode");
             assert_eq!(json, format!("\"{}\"", mode_slug(mode)));
         }
@@ -262,11 +353,20 @@ mod tests {
     /// The id a menu item carries round-trips back to the mode it names.
     #[test]
     fn a_mini_menu_id_round_trips_to_its_mode() {
-        for (mode, _) in MINI_MODES {
+        for mode in MINI_MODES {
             let id = mini_id(mode);
             let slug = id.strip_prefix(ID_MINI_PREFIX).expect("id carries the prefix");
-            let found = MINI_MODES.iter().find(|(m, _)| mode_slug(*m) == slug);
-            assert_eq!(found.map(|(m, _)| *m), Some(mode));
+            let found = MINI_MODES.iter().find(|m| mode_slug(**m) == slug);
+            assert_eq!(found.copied(), Some(mode));
+        }
+    }
+
+    /// The sizes are matched to their labels by position, in each language.
+    #[test]
+    fn every_language_labels_the_mini_sizes_in_menu_order() {
+        for language in [LanguageId::EnUs, LanguageId::Fil] {
+            let pixels = labels(language).mini_sizes.map(|l| l.rsplit("  ·  ").next().unwrap());
+            assert_eq!(pixels, ["220 x 220", "320 x 320", "420 x 96", "280 x 72"]);
         }
     }
 }

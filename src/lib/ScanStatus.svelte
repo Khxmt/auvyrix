@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import { t, tn } from './i18n/index.svelte';
   import type { ScanProgress } from './ipc';
 
   /**
@@ -23,17 +24,16 @@
     // backwards as files are found reads as a bug.
     if (scan.phase === 'walking') {
       const folders = scan.dirs_seen ?? 0;
-      const rootNote =
-        (scan.roots_total ?? 0) > 0
-          ? ` — folder ${(scan.roots_done ?? 0) + 1} of ${scan.roots_total}`
-          : '';
-      return `Scanning folders${rootNote} — ${total} files found in ${folders} ${folders === 1 ? 'folder' : 'folders'}`;
+      const roots = scan.roots_total ?? 0;
+      const where =
+        roots > 0 ? ` — ${t('scan.folder', { n: (scan.roots_done ?? 0) + 1, total: roots })}` : '';
+      return tn('scan.walking', folders, { where, files: total });
     }
-    if (scan.phase === 'checking') return 'Checking for changes…';
-    if (scan.phase === 'removing') return 'Removing missing files…';
-    if (total <= 0) return 'Scanning…';
+    if (scan.phase === 'checking') return t('scan.checking');
+    if (scan.phase === 'removing') return t('scan.removing');
+    if (total <= 0) return t('scan.scanning');
     const seen = Math.min(scan.files_seen, total);
-    return `Scanning — ${seen} of ${total} files`;
+    return t('scan.progress', { seen, total });
   }
 
   /** Determinate progress 0..1, or null while the total is still moving

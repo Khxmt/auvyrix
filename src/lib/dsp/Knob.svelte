@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { t } from '../i18n/index.svelte';
+
   /** A knob: a turned control with a gauge around it.
    *
    *  The DSP panel's general-purpose control, where `VolumeKnob` is the
@@ -79,6 +81,8 @@
 
   let el: HTMLDivElement;
   let dragging = $state(false);
+  /** The pointer that started the drag. A second finger is not part of it. */
+  let pointer = -1;
   let draft = $state(0);
   let startY = 0;
   let startValue = 0;
@@ -116,8 +120,9 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (disabled || e.button !== 0) return;
+    if (disabled || dragging || e.button !== 0) return;
     el.setPointerCapture(e.pointerId);
+    pointer = e.pointerId;
     dragging = true;
     draft = clamp(value);
     startValue = draft;
@@ -126,7 +131,7 @@
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     // Up is more. Shift is the fine pass — a quarter of the travel per pixel,
     // which is what makes 0.1 dB reachable on a 24 dB range.
     const scale = e.shiftKey ? 0.25 : 1;
@@ -135,7 +140,7 @@
   }
 
   function onPointerUp(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     el.releasePointerCapture(e.pointerId);
     dragging = false;
   }
@@ -183,7 +188,7 @@
     aria-valuenow={shown}
     aria-valuetext={readout}
     aria-disabled={disabled}
-    title="{label}: {readout} — drag, or double-click to reset"
+    title={t('dsp.knobHint', { label, value: readout })}
     onpointerdown={onPointerDown}
     onpointermove={onPointerMove}
     onpointerup={onPointerUp}

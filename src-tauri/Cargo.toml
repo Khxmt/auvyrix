@@ -70,6 +70,10 @@ image = { version = "0.25.9", default-features = false, features = ["jpeg", "png
 # One job, small tree, no async runtime of its own; the fetch runs on a
 # command worker. MIT/Apache-2.0.
 ureq = "2"
+# Checking a saved file against the SHA-1 its source declares. Against damage on
+# the way, not against an attacker: the checksum comes from the same server.
+# MIT/Apache-2.0.
+sha1 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 # `Win32_UI_Shell_Common` is `COMDLG_FILTERSPEC`, the filter list the playlist
@@ -82,7 +86,15 @@ wasapi = "0.28.0"
 # `Media` and `Win32_System_WinRT` are the media overlay: SMTC itself and the
 # `ISystemMediaTransportControlsInterop::GetForWindow` bridge that hands the
 # main window's HWND to it (`os::media`).
-windows = { version = "0.62.2", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_WinRT", "Media"] }
+# `Win32_UI_WindowsAndMessaging` is the show command `ShellExecuteW` takes when
+# an album's page is opened in the browser (`os::open`).
+# `Win32_Media_MediaFoundation` is the types of Windows' encoders, and
+# `Win32_System_LibraryLoader` is how its functions are found: they are looked
+# up at run time, because an app linked to them does not start on the editions
+# of Windows without media features (`stream::convert`).
+# `Win32_Security_Credentials` is Credential Manager, where a listener's Jamendo
+# ID is kept (`os::credentials`).
+windows = { version = "0.62.2", features = ["Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security_Credentials", "Win32_System_WinRT", "Media"] }
 
 [dev-dependencies]
 # Temp directories for the settings round-trip tests. MIT/Apache-2.0.

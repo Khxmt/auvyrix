@@ -4,6 +4,7 @@
 @import "./skins/mono.css";
 @import "./gradient.css";
 @import "./transparency.css";
+@import "./touch.css";
 /* Must stay last: it wins on source order, not specificity. See the file. */
 @import "./reduced-motion.css";
 

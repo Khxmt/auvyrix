@@ -13,25 +13,36 @@
  *  The accent is the exception: a continuous value rather than an enum, written
  *  as an inline custom property. See `apply`. */
 
+import { language, setLanguage, type MessageKey } from '../i18n/index.svelte';
 import { ipc, IpcUnavailableError } from '../ipc';
 import type {
   ArtBackdropId,
   AudioSettings,
+  BackgroundGradientId,
+  BackgroundSettings,
+  HeroSettings,
   CloseActionId,
   DensityId,
+  LayoutId,
+  GeneralSettings,
   GradientId,
+  LanguageId,
   LyricsFontSizeId,
   LyricsSettings,
   MiniModeId,
   MotionId,
+  PlayerArtId,
   QueuePlacementId,
   SeekStyleId,
   SkinId,
   SkippedFolder,
+  SaveFormatId,
   StreamingSettings,
+  StreamPreferId,
   ThemeId,
   TransparencyId,
   UiSettings,
+  VisualizerSettings,
   WindowEffectStatus,
   WindowSettings
 } from '../ipc';
@@ -49,6 +60,7 @@ export type {
   LyricsSettings,
   MiniModeId,
   MotionId,
+  PlayerArtId,
   QueuePlacementId,
   SeekStyleId,
   SkinId,
@@ -57,18 +69,72 @@ export type {
   WindowEffectStatus
 };
 
+/** What ships, and what a file older than the visualiser loads as. */
+const VISUALIZER_DEFAULTS: VisualizerSettings = {
+  player: false,
+  mini: false,
+  preset: null,
+  cycle: 'random',
+  cycle_seconds: 30,
+  blend_seconds: 3,
+  change_on_track: true,
+  sensitivity_pct: 100,
+  dim_pct: 35,
+  quality: 'medium',
+  fps: 60,
+  hide_art: false
+};
+
+/** What ships, and what a file older than the background loads as. */
+const BACKGROUND_DEFAULTS: BackgroundSettings = {
+  mode: 'gradient',
+  gradient: 'accent',
+  color_a: null,
+  color_b: null,
+  strength_pct: 30,
+  change: 'day',
+  fade_pct: 75,
+  blur_px: 4
+};
+
+/** What ships, and what a file older than the banners loads as. */
+const HERO_DEFAULTS: HeroSettings = { show: true, online: true };
+
+/** The gradients that come with their own colours. Mixed thinly into the page's
+ *  surface, so one pair serves both themes. Original values — see
+ *  CONTRIBUTING.md on provenance. */
+const BACKGROUND_GRADIENTS: Record<
+  Exclude<BackgroundGradientId, 'accent' | 'custom'>,
+  { a: string; b: string }
+> = {
+  ocean: { a: '#0ea5e9', b: '#4338ca' },
+  sunset: { a: '#f97316', b: '#be185d' },
+  forest: { a: '#22c55e', b: '#0f766e' },
+  violet: { a: '#a855f7', b: '#3b82f6' }
+};
+
+/** The two colours of the library background's gradient, as CSS. */
+export function gradientColors(from: BackgroundSettings): { a: string; b: string } {
+  const accent = { a: 'var(--accent)', b: 'var(--accent-alt)' };
+  if (from.gradient === 'accent') return accent;
+  if (from.gradient === 'custom') {
+    return { a: from.color_a ?? accent.a, b: from.color_b ?? accent.b };
+  }
+  return BACKGROUND_GRADIENTS[from.gradient];
+}
+
 /** Accents the picker offers, beside the theme's own.
  *
  *  Chosen for contrast against both themes' surfaces rather than for a palette:
  *  each is readable as a 1px focus ring on `--bg-base` and as a fill behind
  *  `--on-accent`. Original values — see CONTRIBUTING.md on provenance. */
-export const ACCENT_PRESETS: { hex: string; name: string }[] = [
-  { hex: '#2dd4bf', name: 'Teal' },
-  { hex: '#60a5fa', name: 'Azure' },
-  { hex: '#a78bfa', name: 'Iris' },
-  { hex: '#f472b6', name: 'Rose' },
-  { hex: '#fb923c', name: 'Amber' },
-  { hex: '#4ade80', name: 'Lime' }
+export const ACCENT_PRESETS: { hex: string; name: MessageKey }[] = [
+  { hex: '#2dd4bf', name: 'color.teal' },
+  { hex: '#60a5fa', name: 'color.azure' },
+  { hex: '#a78bfa', name: 'color.iris' },
+  { hex: '#f472b6', name: 'color.rose' },
+  { hex: '#fb923c', name: 'color.amber' },
+  { hex: '#4ade80', name: 'color.lime' }
 ];
 
 /** The one shape an accent may take, matching `UiSettings::sanitized` in Rust.
@@ -104,13 +170,13 @@ export const LED_DEFAULTS: Record<LedId, string> = {
  *  they read lit at 11 px rather than for how they read as a fill: each stays
  *  a recognisable hue once the bloom around it has washed its centre towards
  *  white. Original values — see CONTRIBUTING.md on provenance. */
-export const LED_PRESETS: { hex: string; name: string }[] = [
-  { hex: '#4ade80', name: 'Green' },
-  { hex: '#2dd4bf', name: 'Cyan' },
-  { hex: '#60a5fa', name: 'Blue' },
-  { hex: '#a78bfa', name: 'Violet' },
-  { hex: '#fb923c', name: 'Amber' },
-  { hex: '#f43f5e', name: 'Red' }
+export const LED_PRESETS: { hex: string; name: MessageKey }[] = [
+  { hex: '#4ade80', name: 'color.green' },
+  { hex: '#2dd4bf', name: 'color.cyan' },
+  { hex: '#60a5fa', name: 'color.blue' },
+  { hex: '#a78bfa', name: 'color.violet' },
+  { hex: '#fb923c', name: 'color.amber' },
+  { hex: '#f43f5e', name: 'color.red' }
 ];
 
 /** Custom properties the accent override writes, cleared together. */
@@ -145,14 +211,40 @@ const LIGHT_QUERY = '(prefers-color-scheme: light)';
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 
+/** Longest nickname, as `settings.rs` cuts it. */
+export const MAX_NICKNAME = 32;
+
 class SettingsState {
+  /** Country whose clock is shown, or null to follow Windows. What is in force
+   *  is `clock.region`. */
+  region = $state<string | null>(null);
+
+  /** Its time zone, or null to follow Windows. */
+  timeZone = $state<string | null>(null);
+
+  /** What the greeting calls the listener. Empty for no name. */
+  nickname = $state('');
+
+  /** Whether the setup page has been finished or skipped. Not to be read
+   *  before {@link loaded}: until then nobody has said either way. */
+  setupDone = $state(false);
+
+  /** Whether the navigation hints have been finished or skipped. */
+  hintsDone = $state(false);
+
   skin = $state<SkinId>('aurora');
   theme = $state<ThemeId>('dark');
   density = $state<DensityId>('comfortable');
+  /** How the Settings page lays out its categories. */
+  settingsView = $state<LayoutId>('grid');
   motion = $state<MotionId>('full');
   gradient = $state<GradientId>('soft');
   transparency = $state<TransparencyId>('off');
   artBackdrop = $state<ArtBackdropId>('blend');
+
+  /** What the player's artwork is drawn as. Independent of `artBackdrop`,
+   *  which is what is behind it. */
+  playerArt = $state<PlayerArtId>('cover');
 
   /** Whether the playing cover bleeds edge-to-edge into the background of the
    *  player and of the now-playing bar. Only has an effect while
@@ -299,12 +391,39 @@ class SettingsState {
   /** Text size in the lyrics viewer. */
   lyricsFontSize = $state<LyricsFontSizeId>('medium');
 
-  /** Streaming pages shown in the sidebar. All off: streaming is phase 7
-   *  and unbuilt, so its pages are placeholders and stay out of the rail
-   *  until the user shows one — which shows the placeholder, nothing more. */
+  /** Streaming pages shown in the sidebar. Discover works and is on. The rest
+   *  are placeholders and stay out of the rail until the user shows one —
+   *  which shows the placeholder, nothing more. */
+  streamingShowDiscover = $state(true);
   streamingShowRadio = $state(false);
   streamingShowPodcasts = $state(false);
   streamingShowServers = $state(false);
+  /** Which file is played when a source has several of one track. */
+  streamingPrefer = $state<StreamPreferId>('original');
+  /** Most the stream cache may hold on disk, in megabytes. */
+  streamingCacheMb = $state(2048);
+  /** Where saved tracks go. Empty for the default, which Rust knows. */
+  streamingDownloadFolder = $state('');
+  /** What Save converts a lossless track to, or `original` for not at all. */
+  streamingSaveFormat = $state<SaveFormatId>('original');
+
+  /** The MilkDrop visualiser, in the shape Rust stores it. Whether it is
+   *  really on screen is `stores/visualizer.svelte.ts`: a machine without
+   *  WebGL 2 can have it switched on here and still not show it. */
+  readonly visualizer = $state<VisualizerSettings>({ ...VISUALIZER_DEFAULTS });
+
+  /** The background of the library pages, in the shape Rust stores it. */
+  readonly background = $state<BackgroundSettings>({ ...BACKGROUND_DEFAULTS });
+
+  /** Settles once Rust has the last change to {@link background}. Rust answers
+   *  for the wallpaper by its own copy, so asking sooner would be refused. */
+  backgroundWritten: Promise<void> = Promise.resolve();
+
+  /** The banner over the Artists and Genres lists, as Rust stores it. */
+  readonly heroes = $state<HeroSettings>({ ...HERO_DEFAULTS });
+
+  /** The same for {@link heroes}. */
+  heroesWritten: Promise<void> = Promise.resolve();
 
   /** Whether an icon was actually put in the notification area at startup.
    *
@@ -332,6 +451,10 @@ class SettingsState {
     this.theme === 'system' ? (this.systemPrefersLight ? 'light' : 'dark') : this.theme
   );
 
+  /** Whether motion is unwelcome: the OS preference or Settings' own Motion
+   *  axis. For motion the duration tokens cannot reach. */
+  readonly reducedMotion = $derived(this.motion === 'reduced' || this.systemReducedMotion);
+
   /** Whether the brand mark is actually lit and cycling.
    *
    *  Resolved here so no surface that draws it has to know what the switch
@@ -340,9 +463,7 @@ class SettingsState {
    *  Reduced motion wins over the switch in both directions it can: the OS
    *  preference and Settings' own Motion axis both stop it, and there is no
    *  forcing it back on — the same rule as `reduced-motion.css`. */
-  readonly pulseBreathing = $derived(
-    !this.pulseBreathOff && this.motion !== 'reduced' && !this.systemReducedMotion
-  );
+  readonly pulseBreathing = $derived(!this.pulseBreathOff && !this.reducedMotion);
 
   constructor() {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -380,6 +501,9 @@ class SettingsState {
     el.dataset.motion = this.motion;
     el.dataset.gradient = this.gradient;
     el.dataset.transparency = this.transparency;
+    // For hyphenation, for the screen reader's voice, and for the webview not
+    // to offer to translate it.
+    el.lang = language();
 
     const accent = this.accent;
     if (accent !== null && ACCENT_PATTERN.test(accent)) {
@@ -400,6 +524,14 @@ class SettingsState {
   async load() {
     try {
       const stored = await ipc.getSettings();
+      // Guarded like the sections below. A file from before this section leaves
+      // `setup_done` false, which is what shows the setup page once.
+      setLanguage(stored.general?.language ?? 'en-US');
+      this.region = stored.general?.region ?? null;
+      this.timeZone = stored.general?.time_zone ?? null;
+      this.nickname = stored.general?.nickname ?? '';
+      this.setupDone = stored.general?.setup_done ?? false;
+      this.hintsDone = stored.general?.hints_done ?? false;
       this.skin = stored.ui.skin;
       this.theme = stored.ui.theme;
       this.density = stored.ui.density;
@@ -408,8 +540,10 @@ class SettingsState {
       // has no gradient, transparency, art-backdrop or accent field, and a
       // TypeError here would throw away the skin and theme too.
       this.gradient = stored.ui.gradient ?? 'soft';
+      this.settingsView = stored.ui.settings_view ?? 'grid';
       this.transparency = stored.ui.transparency ?? 'off';
       this.artBackdrop = stored.ui.art_backdrop ?? 'blend';
+      this.playerArt = stored.ui.player_art ?? 'cover';
       this.artCoverBg = stored.ui.art_cover_bg ?? false;
       this.artHideCarousel = stored.ui.art_hide_carousel ?? false;
       this.seekStyle = stored.ui.seek_style ?? 'default';
@@ -455,11 +589,21 @@ class SettingsState {
       this.lyricsEmbedFetched = stored.lyrics?.embed_fetched ?? true;
       this.lyricsFontSize = stored.lyrics?.font_size ?? 'medium';
       // Guarded the same way: a file written before the `streaming` section
-      // existed loads with every streaming page hidden, which is also the
-      // shipped default while streaming is unbuilt.
+      // existed loads with the shipped defaults: Discover shown, the
+      // placeholders hidden.
+      this.streamingShowDiscover = stored.streaming?.show_discover ?? true;
+      this.streamingPrefer = stored.streaming?.prefer ?? 'original';
+      this.streamingCacheMb = stored.streaming?.cache_limit_mb ?? 2048;
+      this.streamingDownloadFolder = stored.streaming?.download_folder ?? '';
+      this.streamingSaveFormat = stored.streaming?.save_format ?? 'original';
       this.streamingShowRadio = stored.streaming?.show_radio ?? false;
       this.streamingShowPodcasts = stored.streaming?.show_podcasts ?? false;
       this.streamingShowServers = stored.streaming?.show_servers ?? false;
+      // The defaults first, for the same reason. Assigned into rather than
+      // replaced, so that only what changed is seen to change.
+      Object.assign(this.visualizer, VISUALIZER_DEFAULTS, stored.visualizer);
+      Object.assign(this.background, BACKGROUND_DEFAULTS, stored.background);
+      Object.assign(this.heroes, HERO_DEFAULTS, stored.heroes);
       // The window effect is applied at startup, from the file, before this
       // runs. Asking what it achieved is a separate read because the answer is
       // the compositor's, not the settings file's. The tray is the same kind of
@@ -483,6 +627,53 @@ class SettingsState {
     });
   }
 
+  // --- general -------------------------------------------------------------
+
+  /** The language itself is the i18n module's; this is where it is stored. */
+  setLanguage(id: LanguageId) {
+    if (language() === id) return;
+    setLanguage(id);
+    this.persistGeneral();
+  }
+
+  /** The two go together: a zone belongs to a country. */
+  setRegion(region: string | null, timeZone: string | null) {
+    this.region = region;
+    this.timeZone = timeZone;
+    this.persistGeneral();
+  }
+
+  setNickname(nickname: string) {
+    const name = nickname.trim();
+    if (this.nickname === name) return;
+    this.nickname = name;
+    this.persistGeneral();
+  }
+
+  finishSetup() {
+    this.setupDone = true;
+    this.persistGeneral();
+  }
+
+  setHintsDone(done: boolean) {
+    this.hintsDone = done;
+    this.persistGeneral();
+  }
+
+  private persistGeneral() {
+    const general: GeneralSettings = {
+      language: language(),
+      region: this.region,
+      time_zone: this.timeZone,
+      nickname: this.nickname,
+      setup_done: this.setupDone,
+      hints_done: this.hintsDone
+    };
+    ipc.setGeneralSettings(general).catch((e) => {
+      if (!(e instanceof IpcUnavailableError)) console.error('set_general_settings failed', e);
+    });
+  }
+
   setSkin(skin: SkinId) {
     this.skin = skin;
     this.persist();
@@ -495,6 +686,11 @@ class SettingsState {
 
   setDensity(density: DensityId) {
     this.density = density;
+    this.persist();
+  }
+
+  setSettingsView(view: LayoutId) {
+    this.settingsView = view;
     this.persist();
   }
 
@@ -515,6 +711,11 @@ class SettingsState {
 
   setArtBackdrop(artBackdrop: ArtBackdropId) {
     this.artBackdrop = artBackdrop;
+    this.persist();
+  }
+
+  setPlayerArt(playerArt: PlayerArtId) {
+    this.playerArt = playerArt;
     this.persist();
   }
 
@@ -654,10 +855,12 @@ class SettingsState {
       skin: this.skin,
       theme: this.theme,
       density: this.density,
+      settings_view: this.settingsView,
       motion: this.motion,
       gradient: this.gradient,
       transparency: this.transparency,
       art_backdrop: this.artBackdrop,
+      player_art: this.playerArt,
       art_cover_bg: this.artCoverBg,
       art_hide_carousel: this.artHideCarousel,
       seek_style: this.seekStyle,
@@ -827,9 +1030,40 @@ class SettingsState {
 
   // --- streaming -----------------------------------------------------------
   //
-  // Sidebar visibility for the phase 7 placeholder pages. Its own setter for
-  // the same reason the lyrics section has one: this is shell behaviour, not
+  // Which streaming pages the sidebar shows, and how a stream is played. Its
+  // own setter for the same reason the lyrics section has one: this is not
   // appearance, and writing it must not re-apply a window effect.
+
+  setStreamingShowDiscover(value: boolean) {
+    if (this.streamingShowDiscover === value) return;
+    this.streamingShowDiscover = value;
+    this.persistStreaming();
+  }
+
+  setStreamingPrefer(value: StreamPreferId) {
+    if (this.streamingPrefer === value) return;
+    this.streamingPrefer = value;
+    this.persistStreaming();
+  }
+
+  setStreamingCacheMb(value: number) {
+    if (this.streamingCacheMb === value) return;
+    this.streamingCacheMb = value;
+    this.persistStreaming();
+  }
+
+  /** Resolves when Rust has it, so that the folder it stands for can be read. */
+  async setStreamingDownloadFolder(value: string) {
+    if (this.streamingDownloadFolder === value) return;
+    this.streamingDownloadFolder = value;
+    await this.persistStreaming();
+  }
+
+  setStreamingSaveFormat(value: SaveFormatId) {
+    if (this.streamingSaveFormat === value) return;
+    this.streamingSaveFormat = value;
+    this.persistStreaming();
+  }
 
   setStreamingShowRadio(value: boolean) {
     if (this.streamingShowRadio === value) return;
@@ -849,19 +1083,70 @@ class SettingsState {
     this.persistStreaming();
   }
 
-  /** Current streaming visibility in the shape the Rust side stores it. */
+  /** Current streaming settings in the shape the Rust side stores them. */
   private streamingSnapshot(): StreamingSettings {
     return {
+      show_discover: this.streamingShowDiscover,
       show_radio: this.streamingShowRadio,
       show_podcasts: this.streamingShowPodcasts,
-      show_servers: this.streamingShowServers
+      show_servers: this.streamingShowServers,
+      prefer: this.streamingPrefer,
+      cache_limit_mb: this.streamingCacheMb,
+      download_folder: this.streamingDownloadFolder,
+      save_format: this.streamingSaveFormat
     };
   }
 
-  private persistStreaming() {
-    ipc.setStreamingSettings(this.streamingSnapshot()).catch((e) => {
+  private persistStreaming(): Promise<void> {
+    return ipc.setStreamingSettings(this.streamingSnapshot()).catch((e) => {
       if (!(e instanceof IpcUnavailableError)) console.error('set_streaming_settings failed', e);
     });
+  }
+
+  // --- visualizer ----------------------------------------------------------
+
+  /** Change some of the visualiser settings.
+   *
+   *  Two steps because of the sliders: a drag previews on every move, which
+   *  must not be a file write each, and `saveVisualizer` keeps the last one. */
+  previewVisualizer(change: Partial<VisualizerSettings>) {
+    Object.assign(this.visualizer, change);
+  }
+
+  saveVisualizer(change: Partial<VisualizerSettings> = {}) {
+    this.previewVisualizer(change);
+    ipc.setVisualizerSettings({ ...this.visualizer }).catch((e) => {
+      if (!(e instanceof IpcUnavailableError)) console.error('set_visualizer_settings failed', e);
+    });
+  }
+
+  // --- library background ----------------------------------------------------
+
+  /** Change some of the background settings, in two steps for the reason the
+   *  visualiser has two. */
+  previewBackground(change: Partial<BackgroundSettings>) {
+    Object.assign(this.background, change);
+  }
+
+  saveBackground(change: Partial<BackgroundSettings> = {}) {
+    // The write is started before the change is seen, so that whoever reacts to
+    // it already has this write to wait for.
+    this.backgroundWritten = ipc
+      .setBackgroundSettings({ ...this.background, ...change })
+      .catch((e) => {
+        if (!(e instanceof IpcUnavailableError)) console.error('set_background_settings failed', e);
+      });
+    this.previewBackground(change);
+  }
+
+  // --- library banners -------------------------------------------------------
+
+  saveHeroes(change: Partial<HeroSettings>) {
+    // Written before it is seen, for the reason `saveBackground` does.
+    this.heroesWritten = ipc.setHeroSettings({ ...this.heroes, ...change }).catch((e) => {
+      if (!(e instanceof IpcUnavailableError)) console.error('set_hero_settings failed', e);
+    });
+    Object.assign(this.heroes, change);
   }
 }
 

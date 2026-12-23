@@ -11,6 +11,7 @@
    *  only the engine can know, having negotiated the format and bypassed (or
    *  not) the DSP chain. */
 
+  import { t } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import Artwork from '../Artwork.svelte';
   import Slider from '../Slider.svelte';
@@ -21,6 +22,7 @@
   import LyricsPanel from '../player/LyricsPanel.svelte';
   import LevelMeter from '../player/LevelMeter.svelte';
   import QueuePane from '../player/QueuePane.svelte';
+  import CdCase from '../player/CdCase.svelte';
   import DspModal from '../dsp/DspModal.svelte';
   import Led from '../dsp/Led.svelte';
   import PulseMark from '../PulseMark.svelte';
@@ -30,6 +32,7 @@
   import { library } from '../stores/library.svelte';
   import { ui } from '../stores/ui.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { visualizer } from '../stores/visualizer.svelte';
   import { dsp } from '../stores/dsp.svelte';
   import { toast } from '../stores/toast.svelte';
   import { playSharedArt } from '../shared-art';
@@ -108,19 +111,18 @@
    *  wait for the phase that answers their question. */
   const sourceTitle = $derived(
     [player.codecBitrateLabel, player.sourceFormatLabel].filter(Boolean).join(' · ') ||
-      'Source format'
+      t('player.sourceFormat')
   );
-  const deviceTitle = $derived(
-    player.deviceName
-      ? `Output device: ${player.deviceName}${
-          player.deviceRateLabel ? `, open at ${player.deviceRateLabel}` : ''
-        }`
-      : 'The output device the engine has open'
-  );
+  const deviceTitle = $derived.by(() => {
+    const device = player.deviceName;
+    if (!device) return t('player.deviceHint');
+    const rate = player.deviceRateLabel;
+    return rate ? t('player.deviceIsAt', { device, rate }) : t('player.deviceIs', { device });
+  });
 
   function toggleMute() {
     player.toggleMute();
-    toast.info(player.muted ? 'Muted' : `Volume ${Math.round(player.volume * 100)}%`);
+    toast.info(player.muted ? t('player.muted') : t('player.volumeAt', { volume: Math.round(player.volume * 100) }));
   }
 
   /** The main title, without its track number: the library row’s tagged
@@ -178,8 +180,8 @@
     playlist.retitle(info.path, info.title, info.artist, info.artwork_id);
     toast.info(
       info.deferred
-        ? 'Saved to your library — it will be written to the file when this track unloads'
-        : 'Tags saved'
+        ? t('player.tagsSavedLater')
+        : t('player.tagsSaved')
     );
   }
 
@@ -228,8 +230,22 @@
    *  neither would be a title over a flat surface. The pager keeps its space
    *  in the column either way, so the controls do not jump up the screen when
    *  it goes — and it keeps its drag, so the art still changes track under
-   *  the pointer with nothing drawn there. */
-  const showDeck = $derived(!coverBg || !settings.artHideCarousel);
+   *  the pointer with nothing drawn there.
+   *
+   *  The visualiser has a switch of its own for the same thing: wanting the
+   *  cover gone from in front of itself says nothing about wanting it gone
+   *  from in front of a picture it is not in. */
+  const showDeck = $derived(
+    visualizer.player ? !settings.visualizer.hide_art : !coverBg || !settings.artHideCarousel
+  );
+
+  /** The artwork as a CD case rather than a flat cover. Only what is inside a
+   *  cover's box changes: the boxes, their places in the deck and the drag
+   *  that moves them are the same either way. */
+  const cdArt = $derived(settings.playerArt === 'cd');
+
+  /** The shell has something behind this view, so it paints nothing itself. */
+  const bare = $derived(coverBg || visualizer.player);
 
   let backdrop = $state<string | null>(null);
 
@@ -239,7 +255,7 @@
   // (`player/CoverBackdrop.svelte`); the player goes transparent and lets it
   // through.
   $effect(() => {
-    const key = blending && !coverBg ? artworkId : null;
+    const key = blending && !bare ? artworkId : null;
     if (!key) {
       backdrop = null;
       return;
@@ -270,6 +286,8 @@
   /** Drag/settle offset, in steps: -1 is "next cover centred". */
   let frac = $state(0);
   let dragging = $state(false);
+  /** The pointer that started the drag. A second finger is not part of it. */
+  let pointer = -1;
   let animate = $state(true);
   let startX = 0;
   /** Set when a released drag went far enough; applied once the cover has
@@ -350,9 +368,10 @@
   });
 
   function onPointerDown(e: PointerEvent) {
-    if (e.button !== 0 || !player.hasTrack || closing) return;
+    if (dragging || e.button !== 0 || !player.hasTrack || closing) return;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     dragging = true;
+    pointer = e.pointerId;
     animate = false;
     startX = e.clientX;
   }
@@ -375,7 +394,7 @@
   let frame = 0;
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     queuedX = e.clientX;
     if (frame) return;
     frame = requestAnimationFrame(() => {
@@ -395,7 +414,7 @@
   $effect(() => dropQueuedDrag);
 
   function onPointerUp(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     // The last report may still be waiting for a frame, and the decision
     // below is about where the drag ended, not where it was a frame ago.
     if (queuedX !== null) applyDrag(queuedX);
@@ -462,6 +481,10 @@
   function onKeyDown(e: KeyboardEvent) {
     // A closing player is on its way out; keys (arrows included) do nothing.
     if (closing) return;
+    // Held with anything, a key is one of the app's (`hotkeys.ts`): Shift+→
+    // seeks, and must not change track on the way.
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.shiftKey && e.key.startsWith('Arrow')) return;
     if (e.key === 'Escape') {
       ui.closePlayer();
     } else if ((e.key === 'l' || e.key === 'L') && player.hasTrack) {
@@ -514,7 +537,7 @@
     };
   });
 
-  const seekable = $derived(player.hasTrack && player.duration > 0);
+  const seekable = $derived(player.hasTrack && player.seekable);
 
   // --- lyrics --------------------------------------------------------------
   //
@@ -590,11 +613,12 @@
   bind:this={dialog}
   class="player"
   class:shared={hadSharedOrigin}
-  class:bare={coverBg}
+  class:bare
   class:closing
   role="dialog"
   aria-modal="true"
-  aria-label="Now playing"
+  aria-label={t('player.nowPlaying')}
+  data-hotkeys
   tabindex="-1"
   onkeydown={onKeyDown}
 >
@@ -605,7 +629,7 @@
   {/if}
 
   <header class="bar">
-    <button class="icon" onclick={() => ui.closePlayer()} aria-label="Close the player">
+    <button class="icon" onclick={() => ui.closePlayer()} aria-label={t('player.closePlayer')}>
       <Icon name="chevronDown" size={20} />
     </button>
     <!-- The mark again, bigger and with its bloom, because the deck is where a
@@ -614,9 +638,9 @@
          differently. Decorative: the source beside it is what says where you
          are. -->
     <PulseMark size={22} breathing={settings.pulseBreathing} glow />
-    <p class="source truncate">{playlist.source ?? 'Now playing'}</p>
+    <p class="source truncate">{playlist.source ?? t('player.nowPlaying')}</p>
     <TransportButton
-      label={lyricsOpen ? 'Hide lyrics' : 'Show lyrics'}
+      label={lyricsOpen ? t('lyrics.hide') : t('lyrics.show')}
       active={lyricsOpen}
       disabled={!player.hasTrack}
       onclick={toggleLyrics}
@@ -628,16 +652,30 @@
            disabled without a track — a queue can be read, and played from,
            before anything is playing. -->
       <TransportButton
-        label={queueOpen ? 'Hide the queue' : 'Show the queue'}
+        label={queueOpen ? t('queue.hide') : t('queue.show')}
         active={queueOpen}
         onclick={toggleQueue}
       >
         <Icon name="queue" size={19} />
       </TransportButton>
     {/if}
+    <!-- Off and explained, rather than gone, where it cannot run: the reason is
+         on its settings page. -->
+    <TransportButton
+      label={!visualizer.allowed
+        ? t('visualizer.unavailable')
+        : visualizer.player
+          ? t('visualizer.hide')
+          : t('visualizer.show')}
+      active={visualizer.player}
+      disabled={!visualizer.allowed}
+      onclick={() => settings.saveVisualizer({ player: !settings.visualizer.player })}
+    >
+      <Icon name="visualizer" size={19} />
+    </TransportButton>
     <!-- The ⋯ menu: the playing file’s tags and cover art, in one editor. -->
     <TransportButton
-      label="Song information and tag editor"
+      label={t('player.infoAndTags')}
       active={tagEditorPath !== null}
       disabled={!player.hasTrack}
       onclick={openTagEditor}
@@ -657,7 +695,7 @@
          switch it reports, not on it. -->
     <div class="lamp-key">
       <TransportButton
-        label="Equaliser"
+        label={t('dsp.equaliser')}
         active={dspModal === 'eq'}
         onclick={openEqualiser}
       >
@@ -668,8 +706,8 @@
           on={dsp.enabled && dsp.eqEnabled}
           color={settings.led.eq}
           size={12}
-          label="Equaliser"
-          title="Equaliser"
+          label={t('dsp.equaliser')}
+          title={t('dsp.equaliser')}
         />
       </span>
     </div>
@@ -677,7 +715,7 @@
          switched in. -->
     <div class="lamp-key">
       <TransportButton
-        label="Sound: ReplayGain, tone, limiter and crossfade"
+        label={t('dsp.soundKeyLabel')}
         active={dspModal === 'sound'}
         onclick={openSound}
       >
@@ -688,8 +726,8 @@
           on={dsp.soundEngaged}
           color={settings.led.sound}
           size={12}
-          label="Sound"
-          title="Sound"
+          label={t('dsp.sound')}
+          title={t('dsp.sound')}
         />
       </span>
     </div>
@@ -711,7 +749,7 @@
     onpointercancel={onPointerUp}
     ontransitionend={onCoverTransitionEnd}
     role="group"
-    aria-label="Artwork — drag to change track"
+    aria-label={t('player.artworkHint')}
   >
     {#if playlist.current && showDeck}
       <div class="stage" style:width="{edge}px" style:height="{edge}px">
@@ -720,6 +758,7 @@
             class="cover"
             class:animate
             class:current={cover.index === playlist.index}
+            class:cd={cdArt}
             data-item={cover.item.path}
             data-current={cover.index === playlist.index ? true : undefined}
             style:transform={cover.transform}
@@ -730,16 +769,28 @@
                  because it became the current one. Only a row with no key at
                  all defers to the library, and then only the current one,
                  which is the only row the library has been asked about. -->
-            <Artwork
-              artworkId={cover.item.artwork_id ??
-                (cover.index === playlist.index ? artworkId : null)}
-              size={edge}
-              large
-              radius="var(--r-lg)"
-            />
+            {#if cdArt}
+              <CdCase
+                artworkId={cover.item.artwork_id ??
+                  (cover.index === playlist.index ? artworkId : null)}
+                size={edge}
+                open={cover.index === playlist.index}
+                spinning={cover.index === playlist.index && player.isPlaying}
+              />
+            {:else}
+              <Artwork
+                artworkId={cover.item.artwork_id ??
+                  (cover.index === playlist.index ? artworkId : null)}
+                size={edge}
+                large
+                radius="var(--r-lg)"
+              />
+            {/if}
           </div>
         {/each}
       </div>
+    {:else if showDeck && cdArt}
+      <CdCase {artworkId} size={edge} open spinning={player.isPlaying} />
     {:else if showDeck}
       <Artwork {artworkId} size={edge} large radius="var(--r-lg)" />
     {/if}
@@ -776,9 +827,13 @@
   {/if}
 
   <div class="meta">
-    <h1 class="truncate">{player.hasTrack ? mainTitle : 'Nothing playing'}</h1>
+    <h1 class="truncate">{player.hasTrack ? mainTitle : t('player.nothing')}</h1>
     <p class="truncate">
-      {artist || 'Unknown artist'}{album ? ` — ${album}` : ''}
+      {#if player.streamNote}
+        {player.streamNote}
+      {:else}
+        {artist || t('common.unknownArtist')}{album ? ` — ${album}` : ''}
+      {/if}
     </p>
   </div>
 
@@ -789,7 +844,7 @@
       onInput={(r) => player.scrubTo(r)}
       onCommit={(r) => player.seekTo(r)}
       disabled={!seekable}
-      label="Seek"
+      label={t('player.seek')}
       variant={settings.seekStyle}
       animated={player.isPlaying}
     />
@@ -801,14 +856,14 @@
   <div class="transport">
     <TransportModes show="shuffle" size={19} />
     <TransportButton
-      label="Previous track"
+      label={t('player.previous')}
       disabled={!playlist.hasPrevious && player.position <= 3}
       onclick={() => playlist.previous()}
     >
       <Icon name="prev" size={22} />
     </TransportButton>
     <TransportButton
-      label={player.isPlaying ? 'Pause' : 'Play'}
+      label={player.isPlaying ? t('common.pause') : t('common.play')}
       tone="primary"
       size="xl"
       disabled={!player.hasTrack}
@@ -817,7 +872,7 @@
       <Icon name={player.isPlaying ? 'pause' : 'play'} size={24} />
     </TransportButton>
     <TransportButton
-      label="Next track"
+      label={t('player.next')}
       disabled={!playlist.hasNext}
       onclick={() => playlist.next()}
     >
@@ -831,7 +886,7 @@
        to change the level would be to close the player. -->
   <div class="volume">
     <TransportButton
-      label={player.muted ? 'Unmute' : 'Mute'}
+      label={player.muted ? t('player.unmute') : t('player.mute')}
       size="sm"
       onclick={toggleMute}
     >
@@ -855,7 +910,7 @@
            so the badge still reads as a sentence in either phase: the rate the
            device was opened at, then the device that answered. -->
       <span class="badge" title={deviceTitle}>
-        Device
+        {t('player.device')}
         <CyclingLabel
           items={[player.deviceRateLabel, player.deviceName]}
           maxWidth="200px"
@@ -869,7 +924,7 @@
            depth. The UI never derives it. -->
       <span class="badge exact"><span class="dot"></span> Bit-perfect</span>
     {:else if player.resampling}
-      <span class="badge warn">Resampled <span class="by">by the mixer</span></span>
+      <span class="badge warn">{t('player.resampled')} <span class="by">{t('player.byMixer')}</span></span>
     {/if}
   </div>
 
@@ -1320,6 +1375,15 @@
 
   .cover.current::after {
     opacity: 1;
+  }
+
+  /* A case is not the shape of its box and casts shadows of its own. */
+  .cover.cd {
+    box-shadow: none;
+  }
+
+  .cover.cd::after {
+    content: none;
   }
 
   /* --- text and controls --- */

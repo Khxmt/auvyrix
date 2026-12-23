@@ -1,5 +1,5 @@
+// The global styles are linked from index.html, for the loading screen.
 import { mount } from 'svelte';
-import './lib/styles/global.css';
 import App from './App.svelte';
 
 const target = document.getElementById('app');

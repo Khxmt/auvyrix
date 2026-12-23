@@ -25,13 +25,14 @@ modern, animated Svelte front end.
 browse queries are measured; its one remaining gate is a frame-rate figure nobody has watched
 yet, so the phase stays unticked. Phase 5 (DSP) and phase 6 (the Rust-side queue, saved
 playlists, mini player, tray and background playback, SMTC now-playing, global media keys and
-file associations) are built. Streaming (7) and release engineering (8) are outstanding, which
-is the honest shape of this build: a player that browses a 50k-track library, plays a queue it
-owns in Rust, and renders bit-perfect when all four conditions hold — exclusive engaged, the DSP
+file associations) are built. Of streaming (7), the first three stages are built: searching the
+Internet Archive, playing what is found, saving it to the library and converting it. So is playing from
+Jamendo, out of the fifth. Radio, podcasts, the user's own
+servers and release engineering (8) are outstanding, which is the honest shape of this build: a player that browses a 50k-track library,
+plays a queue it owns in Rust, and renders bit-perfect when all four conditions hold — exclusive engaged, the DSP
 chain bypassed, the device accepting the source's exact rate and depth, and the volume at unity,
 which the shipped 75% default is not
-([the conditions in full](docs/architecture.md#the-bit-perfect-conditions)) — with no streaming
-sources.
+([the conditions in full](docs/architecture.md#the-bit-perfect-conditions)).
 
 See [`docs/roadmap.md`](docs/roadmap.md) for each phase's "done when" and what is deliberately
 carried, and [`docs/architecture.md`](docs/architecture.md) for how the halves fit together.
@@ -45,7 +46,7 @@ carried, and [`docs/architecture.md`](docs/architecture.md) for how the halves f
 | 4 | Player and library UI | built; browse queries measured, frame rate not |
 | 5 | DSP: equalizer, tone, ReplayGain | done |
 | 6 | Queue, playlists, OS integration | done |
-| 7 | Streaming: radio, podcasts, Subsonic, DLNA | planned |
+| 7 | Streaming and downloads: open catalogues, radio, podcasts, your own server | first three of five stages built: playing, saving and converting from the Internet Archive. Jamendo built, to play only |
 | 8 | Packaging and release | planned |
 
 ## Features
@@ -81,6 +82,14 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
   engine's output level included, timed to what is heard rather than what has been decoded,
   and metering only reads samples — it cannot take a stream off the bit-perfect path
 
+**First run and language**
+- English (US) and Tagalog, switchable without a restart, in the tray menu as well. Error messages
+  from Windows and the audio engine stay in English
+- A setup page, shown once, for the language, the country the clock follows and an optional nickname
+  for the greeting. It can be skipped, and all of it is under Settings → General
+- A clock in the title bar, in the country's time zone and its 12 or 24 hours
+- Six short hints round the window after setup, which can be shown again
+
 **Appearance**
 - Three interface skins (`aurora`, `deck`, `mono`) selectable at runtime
 - Dark, light, and follow-system themes; comfortable or compact density
@@ -92,6 +101,14 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 - The breathing pulse brand mark can be stilled in Look and Feel ("Logo breathing");
   reduced motion stops it whatever the setting says
 - Floating, skin- and theme-aware toast feedback for actions across the app, with no hard-coded colours
+
+**Visualizer**
+- MilkDrop presets drawn from the music, as the background of the full-screen player, the mini
+  player, or both — each with its own switch, and off until one is turned on
+- Thirty presets, credited to their authors, kept or cycled in order or at random, with a live
+  preview and settings for blend, sensitivity, dimming, quality and frame rate
+- Reads the audio without touching it: it cannot take a stream off the bit-perfect path. It
+  follows the reduced-motion preference and stops drawing while paused, minimized or in the tray
 
 **Window**
 - Mini player in four sizes — two squares and two strips — always on top, remembering
@@ -107,6 +124,8 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 - Now-playing overlay (Windows SMTC) showing title, artist, album, playback state and a
   timeline, with play/pause, stop, next and previous; the hardware media keys are routed
   through it, so they work while Auvyrix is in the tray and play on the active session
+- Hotkeys for the transport, every page, search and moving through lists, so the app can be
+  used without a mouse. Press `?` for the list, or see [Hotkeys](#hotkeys)
 - File associations for FLAC, MP3, M4A, AAC, WAV, AIFF and Ogg, registered by the
   installer; files opened from Explorer start playing whether or not Auvyrix is already
   running
@@ -114,18 +133,63 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 **Library**
 - Fast parallel folder scanning with incremental rescan
 - Browse by folder, album, artist, genre and song
+- Songs filtered by genre, year, format and how recently they were added
 - Full-text search, embedded and folder artwork
 
-**Streaming** — phase 7, not built yet; all without an account
+**Streaming** — no account needed, except for Jamendo
+- Search and play live concerts, netlabel releases and openly licensed music from the
+  [Internet Archive](https://archive.org/details/audio), many of them in FLAC
+- A home page to browse: concerts played on this day, what is popular this week, artists, new
+  netlabel releases, and what you streamed last
+- What each recording was made from, as its uploader described it
+- Save a track or an album to the library from the same transfer that is playing it, as the file the
+  source has: checked against its checksum, tagged, and with its cover. A Downloads page with pause and
+  resume, kept across a restart
+- Convert a lossless recording while saving it: to M4A lossless (ALAC) with the same samples, or to a
+  smaller M4A (AAC) or MP3. Tags and cover are kept, and no gap is added between tracks
+- Creative Commons music from [Jamendo](https://www.jamendo.com), to play and not to save, for listeners
+  who register for a free developer ID there ([how to get one](docs/jamendo-client-id.md))
+- One player for both: streamed and local tracks share the queue, playlists and controls
+
+Planned, not built yet:
 - Internet radio via the keyless [Radio Browser](https://api.radio-browser.info) database
 - Podcasts by RSS feed, with offline download
 - Your own Subsonic / Navidrome / Jellyfin server
 - DLNA / UPnP media servers on the local network
+- An Android version: a design only, in [`docs/android/`](docs/android/README.md)
+
+Auvyrix does not fetch music from Spotify, YouTube or other commercial services;
+[`docs/streaming.md`](docs/streaming.md#what-counts-as-a-source) says why.
 
 ### Not supported (yet)
 
 DSD/DSF, WavPack, APE, and Musepack have no decoder in the current audio backend. ASIO output is
 not planned, since its SDK cannot be redistributed with an open-source build.
+
+### Hotkeys
+
+These work while an Auvyrix window has the focus. From another application, use the keyboard's
+media keys.
+
+| Key | Does |
+|---|---|
+| Space, or Ctrl+Space while typing | play or pause |
+| Ctrl+→ / Ctrl+← | next / previous track |
+| Shift+→ / Shift+← | forward / back 5 seconds |
+| Ctrl+↑ / Ctrl+↓ | volume |
+| M, S, R | mute, shuffle, repeat |
+| Ctrl+1 to Ctrl+9 | the sidebar's pages, in order, as far as Downloads |
+| Ctrl+, | Settings |
+| Ctrl+F or / | search |
+| ↓ ↑ PgUp PgDn Home End | into the list, and along it |
+| Enter | play the song, open the album |
+| Esc | back, or close |
+| P | full-screen player |
+| Ctrl+M | mini player, and back |
+| ? or F1 | the whole list, in the app |
+| Ctrl+Q | quit, even when closing hides to the tray |
+
+The mini player answers the transport keys, M, Ctrl+M and Ctrl+Q.
 
 ## Building
 
@@ -167,9 +231,13 @@ build, the incremental cache for the crate is corrupt — see Troubleshooting in
 
 - [`docs/roadmap.md`](docs/roadmap.md) — phases 0–8, what is done, and what is deliberately carried
 - [`docs/architecture.md`](docs/architecture.md) — threading model, output backends, and the bit-perfect conditions in full
+- [`docs/streaming.md`](docs/streaming.md) — streaming: sources, how the engine is fed from a network, and saving
+- [`docs/jamendo.md`](docs/jamendo.md) — Jamendo: what its terms allow, what was built, and what is still to be asked
+- [`docs/jamendo-client-id.md`](docs/jamendo-client-id.md) — how a listener gets their own Jamendo client ID
 - [`docs/ipc.md`](docs/ipc.md) — the Tauri command surface and events
 - [`docs/settings.md`](docs/settings.md) — the settings file, its defaults and versioning
 - [`docs/ui-skins.md`](docs/ui-skins.md) — the appearance axes and the skin token contract
+- [`docs/android/`](docs/android/README.md) — Android: the design for a phone version, not built yet
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — clean-room requirement, dev setup, and the audio-path rules
 
 ## About this project
@@ -178,8 +246,10 @@ Auvyrix is an **independent, clean-room implementation**. It is inspired by the 
 player that Poweramp defined on Android — full-bleed album art, gesture-driven navigation, a
 direct-manipulation equalizer, deep output control — but it shares no code, assets, or resources
 with Poweramp or any other proprietary player. All source, icons, and artwork here are original
-and GPL-3.0 licensed. Auvyrix is not affiliated with or endorsed by Max MP.
+and GPL-3.0 licensed, except the visualizer's engine and presets and the country flags, which are other people's work and
+credited in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Auvyrix is not affiliated with or endorsed by Max MP.
 
 ## License
 
-GPL-3.0-or-later. See [`LICENSE`](LICENSE).
+GPL-3.0-or-later. See [`LICENSE`](LICENSE), and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+for the visualizer and the country flags.

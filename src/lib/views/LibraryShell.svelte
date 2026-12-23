@@ -11,6 +11,7 @@
    *  titles, artists, albums and genres together, so filtering it down to
    *  "albums only" would hide the track the user is typing the name of. */
 
+  import { t, tn, type CountKey } from '../i18n/index.svelte';
   import type { Snippet } from 'svelte';
   import Icon from '../icons/Icon.svelte';
   import ScanStatus from '../ScanStatus.svelte';
@@ -26,8 +27,8 @@
     list: BrowseList;
     /** Rows in the browse list, for the count line. */
     count: number;
-    /** Plural noun for the count line — "albums", "artists", "genres". */
-    noun: string;
+    /** What the count line counts. */
+    noun: CountKey;
     /** Optional controls beside the search box — a sort picker, filters. */
     controls?: Snippet;
     /** What to say when the browse list is empty for a reason this screen
@@ -50,18 +51,18 @@
    *  which of the three it is. */
   const dimension = $derived(
     list === 'genres'
-      ? 'a genre tag'
+      ? 'library.none.genres'
       : list === 'artists'
-        ? 'an artist tag'
+        ? 'library.none.artists'
         : list === 'albums'
-          ? 'an album tag'
+          ? 'library.none.albums'
           : null
   );
 
   /** The sentence for an empty browse list, or null when an empty list needs
    *  no explaining and the view's own rendering of nothing will do. */
   const emptyMessage = $derived(
-    emptyNote ?? (dimension !== null ? `Nothing here — no indexed file carries ${dimension}.` : null)
+    emptyNote ?? (dimension !== null ? t(dimension) : null)
   );
 
   const query = $derived(ui.query.trim());
@@ -91,11 +92,11 @@
       const hits = library.hits.length;
       // "2000 results" with nothing else said reads as "all of them".
       const count = library.hitsTruncated
-        ? `First ${hits} results`
-        : `${hits} ${hits === 1 ? 'result' : 'results'}`;
-      return `${count} for “${query}”`;
+        ? t('library.firstResults', { count: hits })
+        : tn('count.results', hits);
+      return t('library.resultsFor', { results: count, query });
     }
-    return `${count} ${count === 1 ? noun.replace(/s$/, '') : noun}`;
+    return tn(noun, count);
   });
 </script>
 
@@ -111,18 +112,19 @@
     <ScanStatus />
 
     <div class="toolbar">
-      <div class="search">
+      <div class="search" data-hint="search">
         <Icon name="search" size={15} />
         <input
           type="text"
+          data-search
           bind:value={ui.query}
-          placeholder="Search titles, artists, albums, genres"
+          placeholder={t('library.searchHint')}
           spellcheck="false"
           autocomplete="off"
-          aria-label="Search the library"
+          aria-label={t('library.search')}
         />
         {#if ui.query !== ''}
-          <button class="clear" onclick={() => (ui.query = '')} aria-label="Clear search">
+          <button class="clear" onclick={() => (ui.query = '')} aria-label={t('common.clearSearch')}>
             <Icon name="close" size={14} />
           </button>
         {/if}
@@ -145,29 +147,29 @@
       {#if library.hits.length > 0}
         <TrackList
           tracks={library.hits}
-          source="Search: {query}"
+          source={t('library.searchSource', { query })}
           showArtwork
           showAlbum
-          label="Search results"
+          label={t('common.searchResults')}
         />
       {:else}
         <div class="empty">
           <Icon name="search" size={36} weight={1.4} />
-          <p>{library.searching ? 'Searching…' : `Nothing matches “${query}”.`}</p>
+          <p>{library.searching ? t('common.searching') : t('common.nothingMatches', { query })}</p>
         </div>
       {/if}
     {:else if library.isEmpty && !library.scanning}
       <div class="empty">
         <Icon name="folder" size={36} weight={1.4} />
-        <p>No music indexed yet.</p>
+        <p>{t('library.empty')}</p>
         <button class="link" onclick={() => ui.go('settings')}>
-          Add a music folder in Settings
+          {t('library.addInSettings')}
         </button>
       </div>
     {:else if count === 0 && loading}
       <div class="empty">
         <Icon name="waveform" size={36} weight={1.4} />
-        <p>Loading…</p>
+        <p>{t('common.loading')}</p>
       </div>
     {:else if count === 0 && emptyMessage !== null}
       <div class="empty">
@@ -196,7 +198,6 @@
     position: absolute;
     inset: 0;
     z-index: 5;
-    background: var(--bg-sunken);
   }
 
   .screen {
@@ -207,6 +208,13 @@
     min-height: 0;
     padding: 22px 24px 0;
     gap: 12px;
+  }
+
+  /* The detail has no backing of its own, so that the library background shows
+     behind it as it does behind the list. The list goes instead; it keeps its
+     layout, which is what the scroll position and the cover's way back need. */
+  .screen[inert] {
+    opacity: 0;
   }
 
   .head {

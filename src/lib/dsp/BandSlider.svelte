@@ -59,6 +59,8 @@
 
   let el: HTMLDivElement;
   let dragging = $state(false);
+  /** The pointer that started the drag. A second finger is not part of it. */
+  let pointer = -1;
   let draft = $state(0);
 
   const shown = $derived(dragging ? draft : Math.min(1, Math.max(0, value)));
@@ -71,8 +73,9 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (disabled || e.button !== 0) return;
+    if (disabled || dragging || e.button !== 0) return;
     el.setPointerCapture(e.pointerId);
+    pointer = e.pointerId;
     dragging = true;
     draft = ratioFrom(e.clientX);
     onInput?.(draft);
@@ -80,13 +83,13 @@
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     draft = ratioFrom(e.clientX);
     onInput?.(draft);
   }
 
   function onPointerUp(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     el.releasePointerCapture(e.pointerId);
     dragging = false;
   }

@@ -4,6 +4,7 @@
    *  Virtualized, because a tile is an image and a 4000-album grid with every
    *  tile in the DOM is a 4000-element layout on every scroll frame. */
 
+  import { t } from '../i18n/index.svelte';
   import Artwork from '../Artwork.svelte';
   import VirtualGrid from '../VirtualGrid.svelte';
   import FastScroller from '../FastScroller.svelte';
@@ -61,7 +62,7 @@
   }
 </script>
 
-<LibraryShell title="Albums" list="albums" count={library.albums.length} noun="albums">
+<LibraryShell title={t('nav.albums')} list="albums" count={library.albums.length} noun="count.albums">
   {#snippet browse()}
     <div class="body">
       <VirtualGrid
@@ -71,15 +72,15 @@
         key={(album) => `${album.album}\u0000${album.artist}`}
         minTileWidth={tileMin}
         captionHeight={54}
-        label="Albums"
+        label={t('nav.albums')}
       >
         {#snippet cell(album: Album, _index: number, edge: number)}
           <button class="tile" onclick={(e) => open(album, e)}>
             <Artwork artworkId={album.artwork_id} size={edge} />
             <span class="caption">
-              <span class="name truncate">{album.album || 'Unknown album'}</span>
+              <span class="name truncate">{album.album || t('common.unknownAlbum')}</span>
               <span class="by truncate">
-                {album.artist || 'Unknown artist'}{album.year ? ` · ${album.year}` : ''}
+                {album.artist || t('common.unknownArtist')}{album.year ? ` · ${album.year}` : ''}
               </span>
             </span>
           </button>

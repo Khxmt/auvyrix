@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { t } from './i18n/index.svelte';
+
   /** Direct-manipulation slider used for seeking.
    *  Scrubbing is local until pointerup so the value doesn't fight engine
    *  position updates mid-drag.
@@ -9,7 +11,7 @@
    *  the app that moves on every engine event, roughly 60 times a second, and
    *  a layout property at that rate is what made a drag stutter.
    *
-   *  `variant` is presentation and nothing else. The three are one control
+   *  `variant` is presentation and nothing else. They are all one control
    *  with the same drag, the same keyboard and the same ARIA; they differ in
    *  what is drawn along the rail and in what marks the position. */
 
@@ -25,11 +27,12 @@
     /** Keyboard step as a fraction of the range. */
     step?: number;
     size?: 'sm' | 'md';
-    /** How it is drawn: a round handle, a thin marker, or an ECG trace over
-     *  the part already played. */
-    variant?: 'default' | 'line' | 'pulse';
-    /** Whether a `pulse` trace is scrolling. The caller decides what playing
-     *  means to it; a trace frozen on a paused track is the point. */
+    /** How it is drawn: a round handle, a thin marker, an ECG trace over the
+     *  part already played, a travelling wave over it, a thick bar with no
+     *  handle at all, or a row of ticks that light up. */
+    variant?: 'default' | 'line' | 'pulse' | 'wave' | 'capsule' | 'segments';
+    /** Whether a `pulse` or `wave` trace is moving. The caller decides what
+     *  playing means to it; a trace at rest on a paused track is the point. */
     animated?: boolean;
   }
 
@@ -38,7 +41,7 @@
     onInput,
     onCommit,
     disabled = false,
-    label = 'Slider',
+    label = t('common.slider'),
     step = 0.02,
     size = 'md',
     variant = 'default',
@@ -98,8 +101,18 @@
     return [...beats, ...beats].map((d, i) => `M${i * TILE} 10 ${d}`).join(' ');
   })();
 
+  /** The wave: one 32-unit period on the same 20-unit staff, repeated. Every
+   *  period is identical, so the scroll only has to travel one of them and the
+   *  rest is there to cover the bar — 48 periods is 76.8 times its height,
+   *  1228px at the compact 16px, against a bar that is never past 620px. */
+  const WAVE_PERIOD = 32;
+  const WAVE_COUNT = 48;
+  const WAVE = `M0 10 q8 -7 16 0 ${'t16 0 '.repeat(WAVE_COUNT * 2 - 1)}`;
+
   let el: HTMLDivElement;
   let dragging = $state(false);
+  /** The pointer that started the drag. A second finger is not part of it. */
+  let pointer = -1;
   let draft = $state(0);
 
   const shown = $derived(dragging ? draft : value);
@@ -111,8 +124,9 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (disabled || e.button !== 0) return;
+    if (disabled || dragging || e.button !== 0) return;
     el.setPointerCapture(e.pointerId);
+    pointer = e.pointerId;
     dragging = true;
     draft = ratioFrom(e.clientX);
     onInput?.(draft);
@@ -120,13 +134,13 @@
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     draft = ratioFrom(e.clientX);
     onInput?.(draft);
   }
 
   function onPointerUp(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     el.releasePointerCapture(e.pointerId);
     dragging = false;
     onCommit?.(draft);
@@ -177,12 +191,24 @@
         <path d={ECG} />
       </svg>
     </div>
+  {:else if variant === 'wave'}
+    <!-- Settles into a straight line when paused, and while dragging, where a
+         moving edge would be in the way of aiming. -->
+    <div class="ripple" class:running={animated && !dragging}>
+      <svg
+        viewBox="0 0 {WAVE_PERIOD * WAVE_COUNT} 20"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <path d={WAVE} />
+      </svg>
+    </div>
   {/if}
 
   <div class="track">
     <div class="bed">
       <div class="rail"></div>
-      {#if variant !== 'pulse'}
+      {#if variant !== 'pulse' && variant !== 'wave'}
         <div class="fill"></div>
       {/if}
     </div>
@@ -206,6 +232,17 @@
     touch-action: none;
     flex: 1;
     min-width: 0;
+  }
+
+  /* A finger's worth of height to press, without the bar taking any more room.
+     No taller than the bar itself with a mouse. */
+  .slider::before {
+    content: '';
+    position: absolute;
+    inset-inline: 0;
+    top: 50%;
+    height: max(100%, var(--hit-min));
+    translate: 0 -50%;
   }
 
   /* The compact variant stays proportional to whatever the skin set, rather
@@ -294,6 +331,7 @@
 
   .slider:hover .thumb,
   .slider:focus-visible .thumb,
+  :global([data-input='touch']) .slider .thumb,
   .slider.dragging .thumb {
     opacity: 1;
     scale: 1;
@@ -307,20 +345,24 @@
     display: none;
   }
 
-  /* --- line, and the marker both it and pulse use --- */
+  /* --- line, and the marker it shares with pulse, wave and segments --- */
 
   /* A marker rather than a handle: a thin bar standing across the rail,
      taller than it is wide and no wider than it has to be to be aimed at. It
      keeps the handle's manners — nothing is drawn until the pointer is over
      the bar or the bar is being dragged. */
   .slider.line,
-  .slider.pulse {
+  .slider.pulse,
+  .slider.wave,
+  .slider.segments {
     --thumb-w: 3px;
     --thumb-h: max(12px, calc(var(--h) * 3.2));
   }
 
   .slider.line .thumb,
-  .slider.pulse .thumb {
+  .slider.pulse .thumb,
+  .slider.wave .thumb,
+  .slider.segments .thumb {
     border-radius: var(--r-full);
     background: var(--accent);
   }
@@ -386,17 +428,177 @@
     }
   }
 
-  /* This duration is hand-written rather than a motion token, because a token
+  /* --- wave --- */
+
+  /* The played part is a wave, the rest a plain rail, and the marker stands in
+     a gap between them. It is the one style whose marker is always drawn:
+     without it the gap is just a hole in the bar. */
+  .slider.wave {
+    --wave-h: 20px;
+    --gap: 6px;
+    --thumb-w: 4px;
+    --thumb-h: max(14px, calc(var(--h) * 3));
+    height: var(--wave-h);
+  }
+
+  .slider.wave.sm {
+    --wave-h: 16px;
+    --gap: 5px;
+    --thumb-h: max(12px, calc(var(--h) * 3));
+  }
+
+  /* No marker when disabled, so nothing to leave a gap for. */
+  .slider.wave.disabled {
+    --gap: 0px;
+  }
+
+  .slider.wave:not(.disabled) .thumb {
+    opacity: 1;
+    scale: 1;
+  }
+
+  .slider.wave.dragging .thumb {
+    scale: 1 1.15;
+  }
+
+  /* The wave and the rail are the same thickness, and only one of them is in
+     `.bed`; thickening it on hover would break the match. */
+  .slider.wave .bed {
+    scale: none;
+  }
+
+  /* Clipped rather than scaled, for the reason `.ecg` is, and because a clip
+     can leave a gap of fixed pixels and round the end it cuts. */
+  .slider.wave .rail {
+    clip-path: inset(0 0 0 calc(var(--p, 0) * 100% + var(--gap)) round var(--r-full));
+  }
+
+  .ripple {
+    position: absolute;
+    inset: 0;
+    clip-path: inset(0 calc(100% - var(--p, 0) * 100% + var(--gap)) 0 0);
+    pointer-events: none;
+  }
+
+  /* As with the ECG, the width is the viewBox's own proportion (1536 / 20), so
+     `preserveAspectRatio: none` has nothing to distort. */
+  .ripple svg {
+    position: absolute;
+    left: 0;
+    top: 0;
+    height: 100%;
+    width: calc(var(--wave-h) * 76.8);
+    fill: none;
+    stroke: var(--accent);
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    /* One 32-unit period per cycle, so the restart is invisible. */
+    animation: wave-scroll 1.8s linear infinite;
+    animation-play-state: paused;
+  }
+
+  /* Flattened by scaling the path, with a stroke that does not scale with it,
+     so a wave at rest is a line of the rail's own thickness. Not quite to
+     zero: a transform with no inverse stops the path being drawn at all. */
+  .ripple path {
+    stroke-width: var(--h);
+    vector-effect: non-scaling-stroke;
+    transform-origin: 0 50%;
+    scale: 1 0.01;
+    transition: scale var(--t-slow) var(--ease-out);
+  }
+
+  .ripple.running svg {
+    animation-play-state: running;
+  }
+
+  .ripple.running path {
+    scale: 1 1;
+  }
+
+  @keyframes wave-scroll {
+    from {
+      translate: 0;
+    }
+    to {
+      translate: calc(var(--wave-h) * -1.6);
+    }
+  }
+
+  /* --- capsule --- */
+
+  /* Twice the skin's rail and no handle: the edge of the fill is the position,
+     and the bar growing under the pointer is what says it can be held. The
+     ends of the fill are cut by the capsule, not rounded by the fill. */
+  .slider.capsule .track {
+    height: calc(var(--h) * 2);
+  }
+
+  .slider.capsule .bed {
+    overflow: hidden;
+    transition: scale var(--t-med) var(--ease-spring);
+  }
+
+  .slider.capsule:hover .bed,
+  .slider.capsule:focus-visible .bed,
+  .slider.capsule.dragging .bed {
+    scale: 1 1.4;
+  }
+
+  .slider.capsule.disabled .bed {
+    scale: none;
+  }
+
+  .slider.capsule .rail {
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+
+  .slider.capsule .fill {
+    border-radius: 0;
+  }
+
+  .slider.capsule .thumb {
+    display: none;
+  }
+
+  /* --- segments --- */
+
+  /* The rail and fill of the default style, seen through a row of slots. The
+     mask is on the box that holds both, so it never moves and the tick the
+     position is inside is lit part-way rather than rounded to the nearest.
+     `round` fits a whole number of slots to whatever width the bar has. */
+  .slider.segments .track {
+    height: calc(var(--h) * 2.5);
+  }
+
+  .slider.segments .bed {
+    border-radius: 0;
+    mask: linear-gradient(90deg, transparent 1px, #000 1px 4px, transparent 4px) 0 0 / 5px 100%
+      round;
+  }
+
+  .slider.segments:hover .bed,
+  .slider.segments.dragging .bed {
+    scale: 1 1.2;
+  }
+
+  .slider.segments {
+    --thumb-h: max(14px, calc(var(--h) * 3.2));
+  }
+
+  /* These durations are hand-written rather than motion tokens, because a token
      collapsed to 1ms would spin the trace rather than stop it — so reduced
      motion is honoured here by hand instead, in both its halves: the OS
      setting, and the one in Settings that may force it on regardless. */
   @media (prefers-reduced-motion: reduce) {
-    .ecg svg {
+    .ecg svg,
+    .ripple svg {
       animation: none;
     }
   }
 
-  :global([data-motion="reduced"]) .ecg svg {
+  :global([data-motion="reduced"]) .ecg svg,
+  :global([data-motion="reduced"]) .ripple svg {
     animation: none;
   }
 </style>

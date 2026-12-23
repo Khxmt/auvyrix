@@ -1,0 +1,98 @@
+{
+ "metadata": {
+  "identifier": "AA104",
+  "mediatype": "audio",
+  "collection": [
+   "artoartian",
+   "netlabels"
+  ],
+  "scanner": "Internet Archive HTML5 Uploader 1.5.1",
+  "title": "AA104",
+  "publicdate": "2014-02-27 23:34:35",
+  "addeddate": "2014-02-27 23:34:35"
+ },
+ "files": [
+  {
+   "name": "01 - Live at El Tanque Gallery.flac",
+   "source": "original",
+   "format": "Flac",
+   "size": "107928727",
+   "length": "1296.19",
+   "title": "Live at El Tanque Gallery",
+   "artist": "miguel a. garcía",
+   "album": "Live at El Tanque Gallery",
+   "track": "1"
+  },
+  {
+   "name": "01 - Live at El Tanque Gallery.mp3",
+   "source": "derivative",
+   "format": "VBR MP3",
+   "original": "01 - Live at El Tanque Gallery.flac",
+   "size": "31504896",
+   "length": "21:36",
+   "title": "Live at El Tanque Gallery",
+   "creator": "miguel a. garcía",
+   "album": "Live at El Tanque Gallery",
+   "track": "1",
+   "bitrate": "194"
+  },
+  {
+   "name": "01 - Live at El Tanque Gallery.ogg",
+   "source": "derivative",
+   "format": "Ogg Vorbis",
+   "original": "01 - Live at El Tanque Gallery.flac",
+   "size": "14563959",
+   "length": "1296.19"
+  },
+  {
+   "name": "01 - Live at El Tanque Gallery.png",
+   "source": "derivative",
+   "format": "PNG",
+   "original": "01 - Live at El Tanque Gallery.flac",
+   "size": "8822"
+  },
+  {
+   "name": "AA104.ffp",
+   "source": "derivative",
+   "format": "Flac FingerPrint",
+   "original": "01 - Live at El Tanque Gallery.flac",
+   "size": "69"
+  },
+  {
+   "name": "AA104.md5",
+   "source": "derivative",
+   "format": "Checksums",
+   "original": "01 - Live at El Tanque Gallery.flac",
+   "size": "70"
+  },
+  {
+   "name": "AA104_archive.torrent",
+   "source": "metadata",
+   "format": "Archive BitTorrent",
+   "size": "8492"
+  },
+  {
+   "name": "AA104_files.xml",
+   "source": "original",
+   "format": "Metadata"
+  },
+  {
+   "name": "AA104_meta.sqlite",
+   "source": "original",
+   "format": "Metadata",
+   "size": "9216"
+  },
+  {
+   "name": "AA104_meta.xml",
+   "source": "original",
+   "format": "Metadata",
+   "size": "633"
+  },
+  {
+   "name": "__ia_thumb.jpg",
+   "source": "original",
+   "format": "Item Tile",
+   "size": "2567"
+  }
+ ]
+}

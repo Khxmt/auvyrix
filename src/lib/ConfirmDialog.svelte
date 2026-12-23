@@ -12,6 +12,7 @@
    *  a click on the scrim cancel while idle; both are ignored while the
    *  request is in flight. */
 
+  import { t } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
 
   interface Props {
@@ -29,7 +30,7 @@
     title,
     message,
     confirmLabel,
-    cancelLabel = 'Cancel',
+    cancelLabel = t('common.cancel'),
     busy = false,
     error = null,
     onConfirm,
@@ -110,7 +111,7 @@
         disabled={busy}
         onclick={onConfirm}
       >
-        {busy ? 'Working…' : confirmLabel}
+        {busy ? t('common.working') : confirmLabel}
       </button>
     </div>
   </div>

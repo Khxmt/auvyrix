@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::audio::dsp::DspConfig;
+use crate::stream::{PreferId, SaveFormatId};
 
 /// The DSP section, as stored.
 ///
@@ -76,6 +77,15 @@ pub enum DensityId {
     #[default]
     Comfortable,
     Compact,
+}
+
+/// How the Settings page lays out its categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutId {
+    #[default]
+    Grid,
+    List,
 }
 
 /// Motion preference. `Reduced` forces the reduced-motion token collapse on
@@ -137,6 +147,18 @@ pub enum ArtBackdropId {
     Plain,
 }
 
+/// What the player's artwork is drawn as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayerArtId {
+    /// The flat cover.
+    #[default]
+    Cover,
+    /// A CD case standing ajar, with the cover on its lid and a disc behind it
+    /// that turns while the track plays.
+    Cd,
+}
+
 /// How the seek bar is drawn.
 ///
 /// `Plain` is spelled `default` in the file and labelled "Default" on the
@@ -154,6 +176,13 @@ pub enum SeekStyleId {
     /// An ECG trace across the played part of the rail, scrolling while the
     /// track plays.
     Pulse,
+    /// A travelling wave across the played part, flat while paused, with a
+    /// marker standing in a gap between it and the rail.
+    Wave,
+    /// A thick bar with no handle, which grows under the pointer.
+    Capsule,
+    /// A row of ticks, lit as far as the position.
+    Segments,
 }
 
 /// Where the player's queue pane sits when it is open.
@@ -192,6 +221,8 @@ pub struct UiSettings {
     #[serde(default, deserialize_with = "lenient")]
     pub density: DensityId,
     #[serde(default, deserialize_with = "lenient")]
+    pub settings_view: LayoutId,
+    #[serde(default, deserialize_with = "lenient")]
     pub motion: MotionId,
     #[serde(default, deserialize_with = "lenient")]
     pub gradient: GradientId,
@@ -199,6 +230,11 @@ pub struct UiSettings {
     pub transparency: TransparencyId,
     #[serde(default, deserialize_with = "lenient")]
     pub art_backdrop: ArtBackdropId,
+    /// What stands in front of that backdrop. A field of its own because the
+    /// two are independent: a case reads as well over a blurred cover as over
+    /// a plain surface.
+    #[serde(default, deserialize_with = "lenient")]
+    pub player_art: PlayerArtId,
     /// Whether the playing cover bleeds edge-to-edge into the background of the
     /// player *and* of the now-playing bar, instead of only backing the player
     /// with a blurred wash of itself.
@@ -603,20 +639,31 @@ fn default_true() -> bool {
     true
 }
 
-/// Streaming pages in the sidebar, and whether each is shown there.
+/// Smallest and largest size offered for the stream cache, in megabytes. The
+/// floor still holds a long track at CD quality, which has to fit while it is
+/// being played.
+const STREAM_CACHE_MB: (u32, u32) = (256, 65_536);
+
+fn default_cache_limit_mb() -> u32 {
+    2048
+}
+
+/// Streaming: which pages the sidebar shows, and how a stream is played.
 ///
-/// Streaming itself is phase 7 and does not exist yet: Radio, Podcasts and
-/// Servers are placeholder screens. They are therefore hidden by default —
-/// the sidebar offers only what the app can do — and showing one puts its
-/// placeholder in the rail, nothing more. The switches are visibility, not
-/// capability, and this section claims nothing else.
+/// Discover (phase 7a) exists and is shown by default. Radio, Podcasts and
+/// Servers are placeholder screens, hidden by default because the sidebar
+/// offers only what the app can do; showing one puts its placeholder in the
+/// rail and nothing more.
 ///
 /// Its own section for the same reason `window` and `lyrics` are: behaviour
 /// of the shell, not appearance, written through its own setter with no
-/// window effect to re-apply. Adding it does not bump `version`; a file
-/// written before it existed loads with every page hidden.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// window effect to re-apply. Adding it did not bump `version`, and neither
+/// did adding to it: a file without a field loads with that field's default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamingSettings {
+    /// Show Discover in the sidebar.
+    #[serde(default = "default_true")]
+    pub show_discover: bool,
     /// Show Radio in the sidebar.
     #[serde(default)]
     pub show_radio: bool,
@@ -626,6 +673,376 @@ pub struct StreamingSettings {
     /// Show Servers (Subsonic/DLNA) in the sidebar.
     #[serde(default)]
     pub show_servers: bool,
+    /// Which file is played when a source has several of one track.
+    #[serde(default)]
+    pub prefer: PreferId,
+    /// Most the stream cache may hold on disk, in megabytes.
+    #[serde(default = "default_cache_limit_mb")]
+    pub cache_limit_mb: u32,
+    /// Where saved tracks go. Empty means `Auvyrix` in the user's Music folder,
+    /// so that the file does not name a folder nobody chose.
+    #[serde(default)]
+    pub download_folder: String,
+    /// What a saved track is converted to, if it is.
+    #[serde(default)]
+    pub save_format: SaveFormatId,
+}
+
+impl Default for StreamingSettings {
+    fn default() -> Self {
+        Self {
+            show_discover: true,
+            show_radio: false,
+            show_podcasts: false,
+            show_servers: false,
+            prefer: PreferId::Original,
+            cache_limit_mb: default_cache_limit_mb(),
+            download_folder: String::new(),
+            save_format: SaveFormatId::Original,
+        }
+    }
+}
+
+impl StreamingSettings {
+    /// Clamp what a hand-edited file or the webview may have got wrong.
+    pub fn sanitized(mut self) -> Self {
+        self.cache_limit_mb = self.cache_limit_mb.clamp(STREAM_CACHE_MB.0, STREAM_CACHE_MB.1);
+        // Relative to what, it could not say.
+        if !Path::new(&self.download_folder).is_absolute() {
+            self.download_folder.clear();
+        }
+        self
+    }
+
+    pub fn cache_limit_bytes(&self) -> u64 {
+        u64::from(self.cache_limit_mb) * 1024 * 1024
+    }
+}
+
+/// What the visualiser does when a preset has had its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisualizerCycleId {
+    /// Stay on the chosen preset.
+    Off,
+    /// Walk the list.
+    Order,
+    /// Any other preset.
+    #[default]
+    Random,
+}
+
+/// How many pixels the visualiser draws, as a share of those it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisualizerQualityId {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+/// The MilkDrop visualiser: which backgrounds it takes, and how it draws.
+///
+/// Its own section for the reason `lyrics` is, and off on both surfaces by
+/// default: it is constant full-window motion and constant work for the GPU,
+/// neither of which is something to hand someone without asking.
+///
+/// Whole numbers throughout, percentages included, so the section compares
+/// and round-trips exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualizerSettings {
+    /// Whether it is the background of the full-screen player.
+    #[serde(default)]
+    pub player: bool,
+    /// Whether it is the background of the mini player.
+    #[serde(default)]
+    pub mini: bool,
+    /// Id of the preset last chosen, or `None` for the first in the pack. The
+    /// pack is the webview's, so an id it no longer has is its to replace.
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub cycle: VisualizerCycleId,
+    /// Seconds a preset is shown for, when cycling.
+    #[serde(default = "default_cycle_seconds")]
+    pub cycle_seconds: u32,
+    /// Seconds one preset takes to turn into the next.
+    #[serde(default = "default_blend_seconds")]
+    pub blend_seconds: u32,
+    /// Whether a new track also brings a new preset, when cycling.
+    #[serde(default = "default_true")]
+    pub change_on_track: bool,
+    /// How strongly the picture answers the music, in percent.
+    #[serde(default = "default_sensitivity_pct")]
+    pub sensitivity_pct: u32,
+    /// How far the picture is darkened under the controls, in percent.
+    #[serde(default = "default_dim_pct")]
+    pub dim_pct: u32,
+    #[serde(default, deserialize_with = "lenient")]
+    pub quality: VisualizerQualityId,
+    /// Most frames drawn per second: 30 or 60.
+    #[serde(default = "default_visualizer_fps")]
+    pub fps: u32,
+    /// Whether the player leaves its artwork out while the visualiser is
+    /// behind it.
+    #[serde(default)]
+    pub hide_art: bool,
+}
+
+fn default_cycle_seconds() -> u32 {
+    30
+}
+
+fn default_blend_seconds() -> u32 {
+    3
+}
+
+fn default_sensitivity_pct() -> u32 {
+    100
+}
+
+fn default_dim_pct() -> u32 {
+    35
+}
+
+fn default_visualizer_fps() -> u32 {
+    60
+}
+
+impl Default for VisualizerSettings {
+    fn default() -> Self {
+        Self {
+            player: false,
+            mini: false,
+            preset: None,
+            cycle: VisualizerCycleId::default(),
+            cycle_seconds: default_cycle_seconds(),
+            blend_seconds: default_blend_seconds(),
+            change_on_track: true,
+            sensitivity_pct: default_sensitivity_pct(),
+            dim_pct: default_dim_pct(),
+            quality: VisualizerQualityId::default(),
+            fps: default_visualizer_fps(),
+            hide_art: false,
+        }
+    }
+}
+
+impl VisualizerSettings {
+    /// Bring every number into the range the settings screen offers, and drop
+    /// a preset id that could not be one: they are short slugs.
+    pub fn sanitized(mut self) -> Self {
+        self.preset = self.preset.filter(|id| {
+            (1..=64).contains(&id.len())
+                && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+        self.cycle_seconds = self.cycle_seconds.clamp(10, 300);
+        self.blend_seconds = self.blend_seconds.min(10);
+        self.sensitivity_pct = self.sensitivity_pct.clamp(25, 300);
+        self.dim_pct = self.dim_pct.min(80);
+        self.fps = if self.fps <= 30 { 30 } else { 60 };
+        self
+    }
+}
+
+/// What is behind the library pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundModeId {
+    /// The plain surface.
+    Off,
+    /// Two colours, drawn by the webview. The default: it needs no connection.
+    #[default]
+    Gradient,
+    /// A photo from Wikimedia Commons. The only mode that sends anything.
+    Wallpaper,
+}
+
+/// Which two colours the gradient has. The colours are the webview's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundGradientId {
+    /// Whatever the accent is.
+    #[default]
+    Accent,
+    Ocean,
+    Sunset,
+    Forest,
+    Violet,
+    /// [`BackgroundSettings::color_a`] and [`BackgroundSettings::color_b`].
+    Custom,
+}
+
+/// When the wallpaper changes by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WallpaperChangeId {
+    Launch,
+    Hour,
+    #[default]
+    Day,
+    /// Only when asked.
+    Manual,
+}
+
+/// The background of the library pages.
+///
+/// Its own section rather than part of `ui`, whose setter applies a window
+/// effect: these are dragged on a slider, and a drag must not ask Windows for a
+/// backdrop. Whole numbers, for the reason [`VisualizerSettings`] has them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundSettings {
+    #[serde(default, deserialize_with = "lenient")]
+    pub mode: BackgroundModeId,
+    #[serde(default, deserialize_with = "lenient")]
+    pub gradient: BackgroundGradientId,
+    /// The custom gradient's colours as `#rrggbb`, or `None` for the accent's.
+    #[serde(default)]
+    pub color_a: Option<String>,
+    #[serde(default)]
+    pub color_b: Option<String>,
+    /// How much of its colours the gradient puts on the surface, in percent.
+    #[serde(default = "default_strength_pct")]
+    pub strength_pct: u32,
+    #[serde(default, deserialize_with = "lenient")]
+    pub change: WallpaperChangeId,
+    /// How far the wallpaper is faded into the surface, in percent. Never
+    /// little: track lists are read on top of it.
+    #[serde(default = "default_fade_pct")]
+    pub fade_pct: u32,
+    /// Blur of the wallpaper, in pixels.
+    #[serde(default = "default_blur_px")]
+    pub blur_px: u32,
+}
+
+fn default_strength_pct() -> u32 {
+    30
+}
+
+fn default_fade_pct() -> u32 {
+    75
+}
+
+fn default_blur_px() -> u32 {
+    4
+}
+
+impl Default for BackgroundSettings {
+    fn default() -> Self {
+        Self {
+            mode: BackgroundModeId::default(),
+            gradient: BackgroundGradientId::default(),
+            color_a: None,
+            color_b: None,
+            strength_pct: default_strength_pct(),
+            change: WallpaperChangeId::default(),
+            fade_pct: default_fade_pct(),
+            blur_px: default_blur_px(),
+        }
+    }
+}
+
+impl BackgroundSettings {
+    /// Bring the numbers into the ranges the settings screen offers and the
+    /// colours into the shape described by [`sanitized_hex`].
+    pub fn sanitized(mut self) -> Self {
+        self.color_a = sanitized_hex(self.color_a);
+        self.color_b = sanitized_hex(self.color_b);
+        self.strength_pct = self.strength_pct.clamp(10, 60);
+        self.fade_pct = self.fade_pct.clamp(50, 95);
+        self.blur_px = self.blur_px.min(40);
+        self
+    }
+}
+
+/// The banner over the Artists and Genres lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeroSettings {
+    #[serde(default = "default_true")]
+    pub show: bool,
+    /// Whether the featured name may be sent to Wikimedia to find a photo. On
+    /// from the start, and the page that has the switch says what is sent.
+    #[serde(default = "default_true")]
+    pub online: bool,
+}
+
+impl Default for HeroSettings {
+    fn default() -> Self {
+        Self { show: true, online: true }
+    }
+}
+
+impl HeroSettings {
+    /// A banner nobody sees needs no photo.
+    pub fn may_ask(self) -> bool {
+        self.show && self.online
+    }
+}
+
+/// Language of the interface. The names are the tags the webview hands to
+/// `Intl`, which is why Tagalog is `fil`: that is what the locale data calls it.
+///
+/// Rust needs to know because the tray menu is not the webview's to draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LanguageId {
+    #[default]
+    #[serde(rename = "en-US")]
+    EnUs,
+    #[serde(rename = "fil")]
+    Fil,
+}
+
+/// Longest nickname kept, in characters. It is one word in a greeting.
+const MAX_NICKNAME: usize = 32;
+
+/// Longest time zone name kept. The longest real one is about half of this.
+const MAX_TIME_ZONE: usize = 64;
+
+/// Who is listening and where: the language, the clock's region, the name in
+/// the greeting, and whether the first-run screens have been shown.
+///
+/// The two `_done` fields are false when absent, so a file from before this
+/// section existed shows the setup page once, to someone who already has
+/// settings. Nothing else in the file is touched by that.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GeneralSettings {
+    #[serde(default, deserialize_with = "lenient")]
+    pub language: LanguageId,
+    /// ISO 3166 country code, or `None` to follow the system.
+    #[serde(default, deserialize_with = "lenient")]
+    pub region: Option<String>,
+    /// IANA time zone name, or `None` to follow the system. Only its shape is
+    /// checked here. Whether the zone exists is the webview's to find out: it
+    /// has the zone data, and falls back to the system's for one it lacks.
+    #[serde(default, deserialize_with = "lenient")]
+    pub time_zone: Option<String>,
+    /// What the greeting calls the listener, or empty for no name.
+    #[serde(default, deserialize_with = "lenient")]
+    pub nickname: String,
+    /// The setup page was finished or skipped.
+    #[serde(default)]
+    pub setup_done: bool,
+    /// The navigation hints were finished or skipped.
+    #[serde(default)]
+    pub hints_done: bool,
+}
+
+impl GeneralSettings {
+    /// Drop a region or zone that could not be one, and cut the nickname to a
+    /// single short line.
+    pub fn sanitized(mut self) -> Self {
+        self.region =
+            self.region.filter(|r| r.len() == 2 && r.bytes().all(|b| b.is_ascii_uppercase()));
+        self.time_zone = self.time_zone.filter(|zone| {
+            (1..=MAX_TIME_ZONE).contains(&zone.len())
+                && zone.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b))
+        });
+        let line: String = self.nickname.chars().filter(|c| !c.is_control()).collect();
+        let cut: String = line.trim().chars().take(MAX_NICKNAME).collect();
+        self.nickname = cut.trim_end().to_string();
+        self
+    }
 }
 
 /// Playback modes, as the queue holds them (phase 6).
@@ -661,6 +1078,8 @@ pub struct Settings {
     #[serde(default = "default_version")]
     pub version: u32,
     #[serde(default)]
+    pub general: GeneralSettings,
+    #[serde(default)]
     pub ui: UiSettings,
     #[serde(default)]
     pub library: LibrarySettings,
@@ -673,6 +1092,12 @@ pub struct Settings {
     #[serde(default)]
     pub streaming: StreamingSettings,
     #[serde(default)]
+    pub visualizer: VisualizerSettings,
+    #[serde(default)]
+    pub background: BackgroundSettings,
+    #[serde(default)]
+    pub heroes: HeroSettings,
+    #[serde(default)]
     pub dsp: DspSettings,
     #[serde(default)]
     pub playback: PlaybackSettings,
@@ -682,12 +1107,16 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: CURRENT_VERSION,
+            general: GeneralSettings::default(),
             ui: UiSettings::default(),
             library: LibrarySettings::default(),
             audio: AudioSettings::default(),
             window: WindowSettings::default(),
             lyrics: LyricsSettings::default(),
             streaming: StreamingSettings::default(),
+            visualizer: VisualizerSettings::default(),
+            background: BackgroundSettings::default(),
+            heroes: HeroSettings::default(),
             dsp: DspSettings::default(),
             playback: PlaybackSettings::default(),
         }
@@ -766,8 +1195,12 @@ pub fn load_from(path: &Path) -> Settings {
         return Settings::default();
     }
 
+    settings.general = settings.general.sanitized();
     settings.audio = settings.audio.sanitized();
     settings.ui = settings.ui.sanitized();
+    settings.visualizer = settings.visualizer.sanitized();
+    settings.background = settings.background.sanitized();
+    settings.streaming = settings.streaming.sanitized();
     // A hand-edited gain of 400 dB, or a NaN, reaches a filter coefficient
     // and the output is silence that no amount of restarting fixes.
     settings.dsp = settings.dsp.sanitized();
@@ -852,14 +1285,24 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         let written = Settings {
             version: CURRENT_VERSION,
+            general: GeneralSettings {
+                language: LanguageId::Fil,
+                region: Some("PH".to_string()),
+                time_zone: Some("Asia/Manila".to_string()),
+                nickname: "Kim".to_string(),
+                setup_done: true,
+                hints_done: true,
+            },
             ui: UiSettings {
                 skin: SkinId::Deck,
                 theme: ThemeId::Light,
                 density: DensityId::Compact,
+                settings_view: LayoutId::List,
                 motion: MotionId::Reduced,
                 gradient: GradientId::Vivid,
                 transparency: TransparencyId::Subtle,
                 art_backdrop: ArtBackdropId::Plain,
+                player_art: PlayerArtId::Cd,
                 art_cover_bg: true,
                 art_hide_carousel: true,
                 seek_style: SeekStyleId::Pulse,
@@ -898,10 +1341,40 @@ mod tests {
                 font_size: LyricsFontSizeId::Large,
             },
             streaming: StreamingSettings {
+                show_discover: false,
                 show_radio: true,
                 show_podcasts: false,
                 show_servers: true,
+                prefer: PreferId::Smaller,
+                cache_limit_mb: 512,
+                download_folder: r"D:\Saved".to_string(),
+                save_format: SaveFormatId::Alac,
             },
+            visualizer: VisualizerSettings {
+                player: true,
+                mini: true,
+                preset: Some("a-preset-2".to_string()),
+                cycle: VisualizerCycleId::Order,
+                cycle_seconds: 45,
+                blend_seconds: 0,
+                change_on_track: false,
+                sensitivity_pct: 150,
+                dim_pct: 0,
+                quality: VisualizerQualityId::High,
+                fps: 30,
+                hide_art: true,
+            },
+            background: BackgroundSettings {
+                mode: BackgroundModeId::Wallpaper,
+                gradient: BackgroundGradientId::Custom,
+                color_a: Some("#112233".to_string()),
+                color_b: Some("#445566".to_string()),
+                strength_pct: 45,
+                change: WallpaperChangeId::Hour,
+                fade_pct: 80,
+                blur_px: 0,
+            },
+            heroes: HeroSettings { show: true, online: false },
             // Every kind of field the section has: a switch, a gain, the
             // band array, a bipolar knob, a ratio and a duration.
             dsp: DspSettings {
@@ -972,6 +1445,7 @@ mod tests {
         assert_eq!(loaded.ui.skin, SkinId::Deck);
         assert_eq!(loaded.ui.theme, ThemeId::Light);
         assert_eq!(loaded.ui.density, DensityId::default());
+        assert_eq!(loaded.ui.settings_view, LayoutId::Grid);
         assert_eq!(loaded.ui.motion, MotionId::default());
     }
 
@@ -998,6 +1472,42 @@ mod tests {
     }
 
     #[test]
+    fn the_player_art_names_are_the_ones_the_frontend_sends() {
+        // `PlayerArtId` in src/lib/ipc.ts spells these out by hand.
+        for (art, name) in [(PlayerArtId::Cover, "cover"), (PlayerArtId::Cd, "cd")] {
+            let json = serde_json::to_string(&art).expect("serialising");
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<PlayerArtId>(&json).expect("parsing"), art);
+        }
+    }
+
+    #[test]
+    fn an_unknown_player_art_falls_back_without_losing_its_neighbours() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let body = r#"{"version":1,"ui":{"skin":"mono","player_art":"cassette"}}"#;
+        let loaded = load_from(&write(dir.path(), body));
+        assert_eq!(loaded.ui.player_art, PlayerArtId::Cover);
+        assert_eq!(loaded.ui.skin, SkinId::Mono, "a sibling field should survive");
+    }
+
+    #[test]
+    fn every_seek_style_has_the_name_the_frontend_sends() {
+        // `SeekStyleId` in src/lib/ipc.ts spells these out by hand.
+        for (style, name) in [
+            (SeekStyleId::Plain, "default"),
+            (SeekStyleId::Line, "line"),
+            (SeekStyleId::Pulse, "pulse"),
+            (SeekStyleId::Wave, "wave"),
+            (SeekStyleId::Capsule, "capsule"),
+            (SeekStyleId::Segments, "segments"),
+        ] {
+            let json = serde_json::to_string(&style).expect("serialising");
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<SeekStyleId>(&json).expect("parsing"), style);
+        }
+    }
+
+    #[test]
     fn the_new_appearance_axes_default_when_absent() {
         // A settings file written before gradients, transparency and the art
         // backdrop existed must keep the skin and theme it does have.
@@ -1014,6 +1524,7 @@ mod tests {
             ArtBackdropId::Blend,
             "the player ships with the blurred bleed"
         );
+        assert_eq!(loaded.ui.player_art, PlayerArtId::Cover, "flat covers are what ships");
         assert!(!loaded.ui.art_cover_bg, "the edge-to-edge cover is opt-in");
         assert!(!loaded.ui.art_hide_carousel, "the carousel is what the player ships with");
         assert_eq!(loaded.ui.seek_style, SeekStyleId::Plain, "the plain seek bar is the default");
@@ -1316,20 +1827,119 @@ mod window_settings_tests {
 }
 
 #[cfg(test)]
+mod visualizer_settings_tests {
+    use super::*;
+
+    fn load(body: &str) -> Settings {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, body).expect("writing");
+        load_from(&path)
+    }
+
+    #[test]
+    fn an_absent_section_leaves_the_visualiser_off() {
+        let loaded = load(r#"{"version":1,"ui":{"skin":"mono"}}"#);
+        assert_eq!(loaded.visualizer, VisualizerSettings::default());
+        assert!(!loaded.visualizer.player && !loaded.visualizer.mini);
+        assert_eq!(loaded.ui.skin, SkinId::Mono, "a sibling section must survive");
+        // An empty section and an absent one must agree, or the hand-written
+        // `Default` has drifted from the field defaults.
+        assert_eq!(load(r#"{"version":1,"visualizer":{}}"#).visualizer, loaded.visualizer);
+    }
+
+    #[test]
+    fn numbers_out_of_range_are_brought_into_it() {
+        let v = load(
+            r#"{"version":1,"visualizer":{"player":true,"cycle_seconds":0,"blend_seconds":99,
+                "sensitivity_pct":9000,"dim_pct":100,"fps":144}}"#,
+        )
+        .visualizer;
+        assert_eq!((v.cycle_seconds, v.blend_seconds), (10, 10));
+        assert_eq!((v.sensitivity_pct, v.dim_pct, v.fps), (300, 80, 60));
+        assert!(v.player, "clamping must not drop the sibling fields");
+    }
+
+    #[test]
+    fn unknown_choices_fall_back_without_losing_their_neighbours() {
+        let v = load(
+            r#"{"version":1,"visualizer":{"mini":true,"cycle":"spin","quality":"ultra",
+                "preset":"../../etc"}}"#,
+        )
+        .visualizer;
+        assert_eq!(v.cycle, VisualizerCycleId::Random);
+        assert_eq!(v.quality, VisualizerQualityId::Medium);
+        assert_eq!(v.preset, None, "not the shape of a preset id");
+        assert!(v.mini);
+    }
+}
+
+#[cfg(test)]
+mod hero_settings_tests {
+    use super::*;
+
+    #[test]
+    fn banners_look_online_unless_told_not_to() {
+        let read = |body: &str| serde_json::from_str::<Settings>(body).expect("settings").heroes;
+        assert_eq!(read(r#"{"version":1}"#), HeroSettings::default());
+        assert!(read(r#"{"version":1,"heroes":{}}"#).may_ask());
+        assert!(!read(r#"{"version":1,"heroes":{"online":false}}"#).may_ask());
+        assert!(!read(r#"{"version":1,"heroes":{"show":false}}"#).may_ask());
+    }
+}
+
+#[cfg(test)]
+mod background_settings_tests {
+    use super::*;
+
+    fn load(body: &str) -> Settings {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, body).expect("writing");
+        load_from(&path)
+    }
+
+    #[test]
+    fn an_absent_section_is_a_gradient_and_asks_nobody_for_a_photo() {
+        let loaded = load(r#"{"version":1,"ui":{"skin":"mono"}}"#);
+        assert_eq!(loaded.background, BackgroundSettings::default());
+        assert_eq!(loaded.background.mode, BackgroundModeId::Gradient);
+        assert_eq!(loaded.ui.skin, SkinId::Mono, "a sibling section must survive");
+        assert_eq!(load(r#"{"version":1,"background":{}}"#).background, loaded.background);
+    }
+
+    #[test]
+    fn values_that_make_no_sense_cost_only_themselves() {
+        let b = load(
+            r##"{"version":1,"background":{"mode":"wallpaper","gradient":"plaid","change":"often",
+                "color_a":"url(x)","color_b":"#ABCDEF","strength_pct":0,"fade_pct":0,
+                "blur_px":900}}"##,
+        )
+        .background;
+        assert_eq!(b.mode, BackgroundModeId::Wallpaper);
+        assert_eq!(b.gradient, BackgroundGradientId::Accent);
+        assert_eq!(b.change, WallpaperChangeId::Day);
+        assert_eq!((b.color_a, b.color_b.as_deref()), (None, Some("#abcdef")));
+        assert_eq!((b.strength_pct, b.fade_pct, b.blur_px), (10, 50, 40));
+    }
+}
+
+#[cfg(test)]
 mod streaming_settings_tests {
     use super::*;
 
     #[test]
-    fn an_absent_streaming_section_hides_every_streaming_page() {
-        // Streaming is phase 7 and unbuilt, so a file written before this
-        // section existed must load with the placeholders hidden — and a
-        // sibling section must survive the decode.
+    fn an_absent_streaming_section_shows_only_what_is_built() {
+        // A file written before this section existed must load with the
+        // placeholders hidden and Discover shown — and a sibling section must
+        // survive the decode.
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(FILE_NAME);
         fs::write(&path, r#"{"version":1,"ui":{"skin":"mono"}}"#).expect("writing");
 
         let loaded = load_from(&path);
         assert_eq!(loaded.streaming, StreamingSettings::default());
+        assert!(loaded.streaming.show_discover);
         assert!(!loaded.streaming.show_radio);
         assert!(!loaded.streaming.show_podcasts);
         assert!(!loaded.streaming.show_servers);
@@ -1350,6 +1960,23 @@ mod streaming_settings_tests {
         assert!(loaded.streaming.show_radio);
         assert!(!loaded.streaming.show_podcasts);
         assert!(loaded.streaming.show_servers);
+        // Written before these fields were: each takes its own default, and
+        // the choices that were there are kept.
+        assert!(loaded.streaming.show_discover);
+        assert_eq!(loaded.streaming.prefer, PreferId::Original);
+        assert_eq!(loaded.streaming.save_format, SaveFormatId::Original);
+        assert_eq!(loaded.streaming.cache_limit_mb, 2048);
+    }
+
+    #[test]
+    fn a_cache_limit_out_of_range_is_clamped_on_load() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        for (written, kept) in [(0, 256), (4_000_000, 65_536), (1024, 1024)] {
+            let json = format!(r#"{{"version":1,"streaming":{{"cache_limit_mb":{written}}}}}"#);
+            fs::write(&path, json).expect("writing");
+            assert_eq!(load_from(&path).streaming.cache_limit_mb, kept);
+        }
     }
 
     #[test]
@@ -1373,5 +2000,69 @@ mod streaming_settings_tests {
 
         fs::write(&path, r#"{"version":1,"playback":{"repeat":"forever"}}"#).expect("writing");
         assert_eq!(load_from(&path).playback.repeat, crate::queue::RepeatMode::Off);
+    }
+}
+
+#[cfg(test)]
+mod general_settings_tests {
+    use super::*;
+
+    fn load(body: &str) -> Settings {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, body).expect("writing");
+        load_from(&path)
+    }
+
+    #[test]
+    fn a_file_from_before_the_section_shows_setup_and_keeps_everything_else() {
+        let loaded = load(r#"{"version":1,"ui":{"skin":"mono"}}"#);
+        assert_eq!(loaded.general, GeneralSettings::default());
+        assert_eq!(loaded.general.language, LanguageId::EnUs);
+        assert!(!loaded.general.setup_done && !loaded.general.hints_done);
+        assert_eq!(loaded.ui.skin, SkinId::Mono, "a sibling section must survive");
+    }
+
+    #[test]
+    fn the_languages_keep_the_names_the_frontend_sends() {
+        // `LanguageId` in src/lib/ipc.ts spells these out by hand.
+        for (language, name) in [(LanguageId::EnUs, "en-US"), (LanguageId::Fil, "fil")] {
+            let json = serde_json::to_string(&language).expect("serialising");
+            assert_eq!(json, format!("\"{name}\""));
+        }
+    }
+
+    #[test]
+    fn values_that_make_no_sense_cost_only_themselves() {
+        let general = load(
+            r#"{"version":1,"general":{"language":"tlh","region":"Philippines",
+                "time_zone":"../../etc","nickname":7,"setup_done":true}}"#,
+        )
+        .general;
+        assert_eq!(general.language, LanguageId::EnUs);
+        assert_eq!(general.region, None);
+        assert_eq!(general.time_zone, None);
+        assert_eq!(general.nickname, "");
+        assert!(general.setup_done, "a valid sibling must survive");
+    }
+
+    #[test]
+    fn real_zone_names_are_kept() {
+        for zone in ["Asia/Manila", "America/Argentina/Buenos_Aires", "Etc/GMT+8", "UTC"] {
+            let general =
+                GeneralSettings { time_zone: Some(zone.to_string()), ..Default::default() };
+            assert_eq!(general.sanitized().time_zone.as_deref(), Some(zone));
+        }
+    }
+
+    #[test]
+    fn a_nickname_is_one_short_line() {
+        let clean = |raw: &str| {
+            GeneralSettings { nickname: raw.to_string(), ..Default::default() }.sanitized().nickname
+        };
+        assert_eq!(clean("  Kim \n"), "Kim");
+        assert_eq!(clean("Ni\u{0}ña"), "Niña");
+        // Counted in characters, so a name is never cut inside a letter.
+        assert_eq!(clean(&"ñ".repeat(50)), "ñ".repeat(32));
     }
 }

@@ -13,6 +13,7 @@
    *  creates a playlist with this track as its first entry, because a user
    *  with no playlists yet still needs somewhere to put the song. */
 
+  import { t } from './i18n/index.svelte';
   import { tick } from 'svelte';
   import Icon from './icons/Icon.svelte';
   import { ipc, IpcUnavailableError, type PlaylistSummary, type QueueItem } from './ipc';
@@ -56,7 +57,7 @@
       })
       .catch((e) => {
         if (!live || e instanceof IpcUnavailableError) return;
-        error = `could not load playlists: ${e instanceof Error ? e.message : String(e)}`;
+        error = t('playlist.loadFailedWhy', { reason: e instanceof Error ? e.message : String(e) });
       })
       .finally(() => {
         if (live) loaded = true;
@@ -151,12 +152,12 @@
     busy = true;
     try {
       await ipc.playlistAdd(list.id, [item]);
-      const message = `Added “${item.title}” to “${list.name}”`;
+      const message = t('playlist.added', { track: item.title, playlist: list.name });
       toast.success(message);
       onAdded(message);
       onClose();
     } catch (e) {
-      report('could not add to the playlist', e);
+      report(t('playlist.addFailed'), e);
     } finally {
       busy = false;
     }
@@ -168,12 +169,12 @@
     busy = true;
     try {
       await ipc.playlistCreate(name, [item]);
-      const message = `Created “${name}” with “${item.title}”`;
+      const message = t('playlist.createdWith', { playlist: name, track: item.title });
       toast.success(message);
       onAdded(message);
       onClose();
     } catch (e) {
-      report('could not create the playlist', e);
+      report(t('playlist.createFailed'), e);
     } finally {
       busy = false;
     }
@@ -226,17 +227,17 @@
   class:placed
   role="menu"
   tabindex="-1"
-  aria-label="Add to playlist"
+  aria-label={t('playlist.add')}
   style:left="{left}px"
   style:top="{top}px"
   onkeydown={onPanelKeyDown}
 >
-  <p class="heading">Add “{item.title}” to</p>
+  <p class="heading">{t('playlist.addTrackTo', { track: item.title })}</p>
 
   {#if !loaded}
-    <p class="hint">Loading playlists…</p>
+    <p class="hint">{t('playlist.loading')}</p>
   {:else if playlists.length === 0}
-    <p class="hint">No playlists yet.</p>
+    <p class="hint">{t('playlist.none')}</p>
   {:else}
     {#each playlists as list (list.id)}
       <button
@@ -244,7 +245,7 @@
         role="menuitem"
         disabled={busy}
         onclick={() => addTo(list)}
-        title={`Add to “${list.name}”`}
+        title={t('playlist.addTo', { playlist: list.name })}
       >
         <Icon name="playlist" size={15} />
         <span class="label truncate">{list.name}</span>
@@ -272,8 +273,8 @@
           bind:value={newName}
           class="name"
           type="text"
-          placeholder="Playlist name"
-          aria-label="New playlist name"
+          placeholder={t('playlist.name')}
+          aria-label={t('playlist.newName')}
           spellcheck="false"
           disabled={busy}
           onkeydown={(e) => {
@@ -286,13 +287,13 @@
           }}
         />
         <button class="create" type="submit" disabled={busy || newName.trim() === ''}>
-          Create
+          {t('common.create')}
         </button>
       </form>
     {:else}
       <button class="item" role="menuitem" disabled={busy} onclick={beginCreating}>
         <Icon name="plus" size={15} />
-        <span class="label">New playlist…</span>
+        <span class="label">{t('playlist.new')}</span>
       </button>
     {/if}
   {/if}

@@ -5,10 +5,14 @@
 
 pub mod audio;
 mod commands;
+mod commons;
+mod heroes;
 pub mod library;
 pub mod os;
 pub mod queue;
 pub mod settings;
+pub mod stream;
+mod wallpaper;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,10 +20,15 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use audio::engine::{Engine, EngineCommand, EngineSnapshot, PlayState};
 use library::Library;
+use stream::download::Downloads;
+use stream::opener::Streams;
 
 /// Counts heap traffic so the real-time path can be asserted allocation-free.
 /// Test builds only — it adds a thread-local read per allocation.
@@ -29,6 +38,9 @@ static ALLOC_AUDIT: audio::alloc_audit::AuditAllocator = audio::alloc_audit::Aud
 
 /// Event carrying engine state to the webview.
 pub const PLAYER_STATE_EVENT: &str = "player:state";
+
+/// Event carrying what is being saved, sent only while that changes.
+pub const DOWNLOADS_STATE_EVENT: &str = "downloads:state";
 
 /// Event telling the mini window which size it is now.
 ///
@@ -46,14 +58,24 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
 /// enough to recover from a seek without hopping the UI thread every frame.
 const MEDIA_TIMELINE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Everything that is logged goes through here.
+///
+/// The HTTP client is left out whatever the filter says. At `debug` it writes
+/// the address of every request, a Jamendo address has the listener's own ID in
+/// it, and logs get attached to bug reports.
+pub(crate) fn logging<W>(filter: EnvFilter, to: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    let quiet = filter_fn(|about| !about.target().starts_with("ureq"));
+    let layer = tracing_subscriber::fmt::layer().with_target(false).with_writer(to);
+    tracing_subscriber::registry().with(filter).with(quiet).with(layer)
+}
+
 /// Build and run the Tauri application.
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_env("AUVYRIX_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    let filter = EnvFilter::try_from_env("AUVYRIX_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    logging(filter, std::io::stdout).init();
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting Auvyrix");
 
@@ -100,6 +122,31 @@ pub fn run() {
             // is opened. The queue's contents are session state and start
             // empty. Read before the move, like `dsp` above.
             let playback = loaded.playback;
+            // Streaming sends nothing by existing: a source is asked when its
+            // page is searched or one of its tracks is played.
+            let cache_dir = app.path().app_cache_dir().unwrap_or_else(|_| std::env::temp_dir());
+            // Like the sources below, it sends nothing by existing.
+            let commons = Arc::new(commons::Commons::new());
+            let wallpapers =
+                wallpaper::Wallpapers::new(cache_dir.join("wallpaper"), Arc::clone(&commons));
+            let heroes = heroes::Heroes::new(cache_dir.join("heroes"), commons);
+            // The library comes first because a stream that has been saved plays
+            // from its file, and only the library knows which those are.
+            let library = Arc::new(open_library(app.handle()));
+            let jamendo = os::credentials::read(os::credentials::JAMENDO).unwrap_or_default();
+            let streams = Arc::new(Streams::new(
+                Default::default(),
+                stream::jamendo::Jamendo::new(jamendo),
+                Arc::new(stream::transfer::Cache::new(
+                    cache_dir.join("streams"),
+                    loaded.streaming.cache_limit_bytes(),
+                    Default::default(),
+                )),
+                stream::covers::Covers::new(cache_dir.join("stream-covers.tsv")),
+                Arc::clone(&library),
+            ));
+            streams.set_prefer(loaded.streaming.prefer);
+            app.manage(Arc::clone(&streams));
             app.manage(Mutex::new(loaded));
 
             // The status is managed state rather than a local, so the settings
@@ -116,7 +163,7 @@ pub fn run() {
 
             // The engine opens no device until the first load, so this is safe
             // on a machine with no audio endpoint at all.
-            let engine = Engine::spawn_with_output(output);
+            let engine = Engine::spawn_with_output(output, Arc::clone(&streams) as _);
             if let Err(e) = engine.send(EngineCommand::SetDsp(dsp)) {
                 tracing::warn!(error = %e, "could not apply the stored DSP settings");
             }
@@ -139,9 +186,8 @@ pub fn run() {
             let cwd = std::env::current_dir().unwrap_or_default();
             os::open::open_from_args(app.handle(), std::env::args_os().skip(1), &cwd);
 
-            // The library is opened after the settings, because the folders it
-            // watches and the paths the webview may read both come from them.
-            let library = Arc::new(open_library(app.handle()));
+            // The folders the library watches and the paths the webview may read
+            // both come from the settings.
             let roots: Vec<PathBuf> = app
                 .state::<Mutex<settings::Settings>>()
                 .lock()
@@ -151,10 +197,14 @@ pub fn run() {
                 .map(PathBuf::from)
                 .collect();
 
-            // The webview may read thumbnails and the user's own music, and
-            // nothing else. The scope starts empty in `tauri.conf.json` and is
+            // The webview may read thumbnails, the wallpaper, the banners' photos and
+            // the user's own music, and nothing else. The scope starts empty in `tauri.conf.json` and is
             // widened here, from configured paths only — never `**`.
             grant_asset_access(app.handle(), &[library.cache_dir().to_path_buf()]);
+            grant_asset_access(app.handle(), &[wallpapers.dir().to_path_buf()]);
+            app.manage(wallpapers);
+            grant_asset_access(app.handle(), &[heroes.dir().to_path_buf()]);
+            app.manage(heroes);
             grant_asset_access(app.handle(), &roots);
 
             // Watch, but do not scan on startup: a rescan at every launch
@@ -163,6 +213,20 @@ pub fn run() {
             // the next explicit rescan.
             library.watch_roots(roots);
             app.manage(library);
+
+            // What was being saved when the app closed carries on by itself,
+            // unless it was paused. After the watch, which is what notices the
+            // files.
+            let handle = app.handle().clone();
+            let downloads =
+                Arc::new(Downloads::new(streams, move || commands::download_folder(&handle)));
+            app.manage(Arc::clone(&downloads));
+            let handle = app.handle().clone();
+            downloads.start(move |state| {
+                if let Err(e) = handle.emit(DOWNLOADS_STATE_EVENT, state) {
+                    tracing::debug!(error = %e, "could not publish the downloads");
+                }
+            });
 
             // Lyrics fetched online while their file was playing, waiting
             // for that file to unload before the tag write (see
@@ -221,6 +285,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::get_settings,
+            commands::set_general_settings,
             commands::set_ui_settings,
             commands::window_effect_status,
             commands::set_audio_settings,
@@ -228,6 +293,34 @@ pub fn run() {
             commands::set_window_settings,
             commands::set_lyrics_settings,
             commands::set_streaming_settings,
+            commands::stream_search,
+            commands::stream_album,
+            commands::stream_conversions,
+            commands::stream_artwork,
+            commands::stream_shelf,
+            commands::stream_thumbnail,
+            commands::stream_open_page,
+            commands::jamendo_set_id,
+            commands::jamendo_status,
+            commands::jamendo_open_portal,
+            commands::download_start,
+            commands::download_list,
+            commands::download_state,
+            commands::download_pause,
+            commands::download_resume,
+            commands::download_remove,
+            commands::download_clear_done,
+            commands::download_folder_path,
+            commands::download_open_folder,
+            commands::set_visualizer_settings,
+            commands::visualizer_waveform,
+            commands::set_background_settings,
+            commands::wallpaper,
+            commands::wallpaper_open_page,
+            commands::set_hero_settings,
+            commands::library_features,
+            commands::hero_photo,
+            commands::hero_open_page,
             commands::set_dsp_settings,
             commands::lyrics_scan,
             commands::lyrics_fetch_and_embed,
@@ -295,6 +388,7 @@ pub fn run() {
             commands::library_albums,
             commands::library_artists,
             commands::library_genres,
+            commands::library_years,
             commands::library_tracks,
             commands::library_random_tracks,
             commands::library_album_tracks,
@@ -344,6 +438,14 @@ pub fn run() {
             // writes again, which may be never. Exit is the one moment nothing
             // more is coming.
             tauri::RunEvent::Exit => {
+                if let Some(downloads) = app.try_state::<Arc<Downloads>>() {
+                    downloads.stop();
+                }
+                // What has arrived of a file is only of use next time with a note
+                // of which part it is.
+                if let Some(streams) = app.try_state::<Arc<Streams>>() {
+                    streams.cache.close_all();
+                }
                 if let Some(library) = app.try_state::<Arc<Library>>() {
                     library.checkpoint();
                 }
@@ -526,7 +628,10 @@ fn spawn_state_pump(app: tauri::AppHandle) {
 /// - **Ended**: playing one tick, stopped with nothing loaded the next. The
 ///   queue decides what follows — which needs the `stop_requested` flag,
 ///   because the user pressing Stop produces the identical pair of
-///   snapshots. The flag lives on the queue and is set by `player_stop`.
+///   snapshots. The flag lives on the queue and is set by `player_stop`. A
+///   stream that failed also stops, and is told apart by the reason it
+///   carries: the queue stays on it, or one lost connection would walk the
+///   whole list and fail every track in turn.
 /// - **Changed**: the shown track is a different file than last tick. The
 ///   engine advanced by itself at a gapless/crossfade boundary, so the
 ///   queue re-points at it and arms the hint behind it — this re-arming is
@@ -538,9 +643,7 @@ fn spawn_state_pump(app: tauri::AppHandle) {
 fn queue_transition(app: &AppHandle, prev: &EngineSnapshot, curr: &EngineSnapshot) {
     use queue::Advance;
 
-    let ended = prev.state == audio::engine::PlayState::Playing
-        && curr.state == audio::engine::PlayState::Stopped
-        && prev.track.is_some();
+    let ended = track_ended(prev, curr);
     let prev_path = prev.track.as_ref().map(|t| t.path.as_str());
     let curr_path = curr.track.as_ref().map(|t| t.path.as_str());
     let changed = curr_path.is_some() && curr_path != prev_path;
@@ -583,6 +686,15 @@ fn queue_transition(app: &AppHandle, prev: &EngineSnapshot, curr: &EngineSnapsho
     }
     // Changed and looped both end here: (re-)arm whatever follows now.
     arm_hint(&engine, &queue);
+}
+
+/// Whether the engine went from playing a track to having finished it.
+fn track_ended(prev: &EngineSnapshot, curr: &EngineSnapshot) -> bool {
+    let failed = curr.stream.as_ref().is_some_and(|stream| stream.failure.is_some());
+    prev.state == PlayState::Playing
+        && curr.state == PlayState::Stopped
+        && prev.track.is_some()
+        && !failed
 }
 
 /// Tell the engine which file follows the current one, from the queue's

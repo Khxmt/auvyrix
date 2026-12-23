@@ -247,7 +247,7 @@
     gap: 9px;
     width: 100%;
     padding: 0 10px 0 7px;
-    height: 32px;
+    height: max(32px, var(--hit-min));
     border-radius: var(--r-sm);
     background: transparent;
     color: var(--text-muted);

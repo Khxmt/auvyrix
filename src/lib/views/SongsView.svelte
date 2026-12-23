@@ -8,18 +8,25 @@
    *  before all of it has crossed the bridge, and the virtual list's spacer
    *  grows with it rather than lying about a length it does not have yet.
    *
-   *  Sorting and filtering belong to SQLite, which has an index per order and
- *  one per filtered column. Nothing here sorts, filters or groups; picking a
- *  sort or a filter re-asks. Narrowing fifty thousand rows in the page would
- *  mean paging all fifty thousand across the bridge to show three hundred. */
+   *  Sorting and filtering belong to SQLite. Nothing here sorts, filters or groups;
+   *  picking a sort or a filter re-asks. Narrowing fifty thousand rows in the
+   *  page would mean paging all fifty thousand across the bridge to show three
+   *  hundred. */
 
+  import { t, tn } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import TrackList from '../TrackList.svelte';
   import FastScroller from '../FastScroller.svelte';
   import LibraryShell from './LibraryShell.svelte';
   import Select from '../settings/Select.svelte';
   import DuplicatesPanel from './DuplicatesPanel.svelte';
-  import { library, type SongQuality, type SongSort } from '../stores/library.svelte';
+  import {
+    library,
+    type SongAdded,
+    type SongQuality,
+    type SongSort,
+    type SongYear
+  } from '../stores/library.svelte';
   import { letterAtIndex, letterStops } from '../letters';
 
   let list = $state<TrackList | undefined>();
@@ -41,28 +48,37 @@
     }
   }
 
-  const sorts: { value: SongSort; label: string }[] = [
-    { value: 'title', label: 'Title' },
-    { value: 'artist', label: 'Artist' },
-    { value: 'album', label: 'Album' },
-    { value: 'added', label: 'Added' },
-    { value: 'duration', label: 'Length' }
-  ];
+  const sorts: { value: SongSort; label: string }[] = $derived([
+    { value: 'title', label: t('field.title') },
+    { value: 'artist', label: t('field.artist') },
+    { value: 'album', label: t('field.album') },
+    { value: 'added', label: t('field.added') },
+    { value: 'duration', label: t('field.length') }
+  ]);
 
   /** The format bands, named the way a listener would describe them rather
    *  than by the field they are decided from. */
-  const qualities: { value: SongQuality; label: string }[] = [
-    { value: 'any', label: 'All formats' },
-    { value: 'lossless', label: 'Lossless' },
-    { value: 'hires', label: 'Hi-res' },
-    { value: 'lossy', label: 'Lossy' }
-  ];
+  const qualities: { value: SongQuality; label: string }[] = $derived([
+    { value: 'any', label: t('songs.allFormats') },
+    { value: 'lossless', label: t('songs.lossless') },
+    { value: 'hires', label: t('songs.hires') },
+    { value: 'lossy', label: t('songs.lossy') }
+  ]);
+
+  const ages: { value: SongAdded; label: string }[] = $derived([
+    { value: 'any', label: t('songs.anyAge') },
+    { value: 'day', label: t('songs.addedDay') },
+    { value: 'week', label: t('songs.addedWeek') },
+    { value: 'month', label: t('songs.addedMonth') },
+    { value: 'quarter', label: t('songs.addedQuarter') }
+  ]);
 
   // The genre filter offers what the library actually holds, which is the genre
   // browse's own list — so the two can never disagree about which genres exist.
   $effect(() => {
     void library.ensureSongs();
     void library.ensureGenres();
+    void library.ensureYears();
   });
 
   /** Genres that exist, plus whatever is currently chosen.
@@ -72,11 +88,29 @@
    *  leave the control claiming no filter while the list was still narrowed, so
    *  the chosen genre is offered whether or not the library still has it. */
   const genreOptions = $derived.by(() => {
-    const options = [{ value: '', label: 'All genres' }];
+    const options = [{ value: '', label: t('songs.allGenres') }];
     for (const genre of library.genres) options.push({ value: genre.name, label: genre.name });
     const chosen = library.songGenre;
     if (chosen !== '' && !options.some((option) => option.value === chosen)) {
-      options.push({ value: chosen, label: `${chosen} (not in the library)` });
+      options.push({ value: chosen, label: t('songs.genreGone', { genre: chosen }) });
+    }
+    return options;
+  });
+
+  /** Years that exist, plus the chosen one, for the reason `genreOptions` has. */
+  const yearOptions = $derived.by(() => {
+    const options: { value: SongYear; label: string }[] = [
+      { value: 'any', label: t('songs.allYears') }
+    ];
+    for (const year of library.years) {
+      if (year === null) options.push({ value: 'none', label: t('songs.noYear') });
+      else options.push({ value: `${year}`, label: String(year) });
+    }
+    const chosen = library.songYear;
+    if (!options.some((option) => option.value === chosen)) {
+      const label =
+        chosen === 'none' ? t('songs.noYear') : t('songs.genreGone', { genre: chosen });
+      options.push({ value: chosen, label });
     }
     return options;
   });
@@ -101,60 +135,72 @@
   });
   const activeLetter = $derived(letterAtIndex(stops, firstVisible));
 
-  const direction = $derived(library.songsDesc ? 'Descending' : 'Ascending');
+  const direction = $derived(library.songsDesc ? t('songs.descending') : t('songs.ascending'));
 </script>
 
 <LibraryShell
-  title="Songs"
+  title={t('nav.songs')}
   list="songs"
   count={library.songs.length}
-  noun="songs"
-  emptyNote={library.songsFiltered ? 'No songs match these filters.' : null}
+  noun="count.songs"
+  emptyNote={library.songsFiltered ? t('songs.noMatch') : null}
 >
   {#snippet controls()}
     {#if library.songsTruncated}
       <!-- A list that stopped early must say so; otherwise its last row reads
            as the last track in the library. -->
-      <p class="capped">First {library.songs.length} only</p>
+      <p class="capped">{t('songs.firstOnly', { count: library.songs.length })}</p>
     {/if}
 
-    <!-- Compact pickers rather than a segmented control per axis: three
+    <!-- Compact pickers rather than a segmented control per axis: five
          segmented rows do not fit beside a search box, and a native select
          brings the platform's keyboard handling and type-ahead with it. -->
     <Select
       value={library.songGenre}
       options={genreOptions}
       onChange={(genre) => library.setSongGenre(genre)}
-      label="Filter songs by genre"
+      label={t('songs.filterGenre')}
+    />
+    <Select
+      value={library.songYear}
+      options={yearOptions}
+      onChange={(year) => library.setSongYear(year)}
+      label={t('songs.filterYear')}
+    />
+    <Select
+      value={library.songAdded}
+      options={ages}
+      onChange={(age) => library.setSongAdded(age)}
+      label={t('songs.filterAdded')}
     />
     <Select
       value={library.songQuality}
       options={qualities}
       onChange={(quality) => library.setSongQuality(quality)}
-      label="Filter songs by format"
+      label={t('songs.filterFormat')}
     />
 
     {#if library.songsFiltered}
-      <button class="reset" onclick={() => library.clearSongFilters()}>Clear filters</button>
+      <button class="reset" onclick={() => library.clearSongFilters()}>{t('songs.clearFilters')}</button>
     {/if}
 
     <Select
       value={library.songSort}
       options={sorts}
       onChange={(sort) => library.setSongSort(sort)}
-      label="Sort songs by"
+      label={t('songs.sortBy')}
     />
     <button
       class="dir"
       onclick={() => library.toggleSongDirection()}
       title={direction}
-      aria-label="Sort direction: {direction}"
+      aria-label={t('songs.sortDirection', { direction })}
     >
       <span class="glyph" class:down={library.songsDesc}>
         <Icon name="chevronDown" size={15} />
       </span>
     </button>
-    <!-- Icon and a count, not a sentence: the toolbar already carries three
+    <!-- Icon and a count, not a sentence: the toolbar already carries five
          pickers and a direction toggle, and the button's job is to open a
          review that explains itself. -->
     <button
@@ -162,11 +208,11 @@
       onclick={review}
       disabled={library.duplicatesLoading}
       title={library.duplicatesLoading
-        ? 'Scanning the library for duplicates…'
+        ? t('songs.dupScanning')
         : library.duplicates.length > 0
-          ? `Review ${library.duplicates.length} duplicate group${library.duplicates.length === 1 ? '' : 's'}`
-          : 'Find duplicate songs across the library'}
-      aria-label={library.duplicatesLoading ? 'Finding duplicates' : 'Find duplicate songs'}
+          ? tn('songs.dupReview', library.duplicates.length)
+          : t('songs.dupFindAll')}
+      aria-label={library.duplicatesLoading ? t('songs.dupFinding') : t('songs.dupFind')}
     >
       <Icon name="copies" size={15} />
       {#if library.duplicates.length > 0}
@@ -181,10 +227,10 @@
         bind:this={list}
         bind:firstVisible
         tracks={library.songs}
-        source="Songs"
+        source={t('nav.songs')}
         showArtwork
         showArtist
-        label="Songs"
+        label={t('nav.songs')}
       />
 
       {#if stops.length > 0}

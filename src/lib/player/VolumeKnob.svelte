@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { t } from '../i18n/index.svelte';
+
   /** The volume control, as a knob.
    *
    *  A gauge around a key: the ring reads as a level at a glance, and the
@@ -33,7 +35,7 @@
     value,
     onInput,
     size = 40,
-    label = 'Volume',
+    label = t('player.volume'),
     step = 0.02,
     disabled = false
   }: Props = $props();
@@ -58,6 +60,8 @@
 
   let el: HTMLDivElement;
   let dragging = $state(false);
+  /** The pointer that started the drag. A second finger is not part of it. */
+  let pointer = -1;
   let draft = $state(0);
   let startY = 0;
   let startValue = 0;
@@ -85,8 +89,9 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (disabled || e.button !== 0) return;
+    if (disabled || dragging || e.button !== 0) return;
     el.setPointerCapture(e.pointerId);
+    pointer = e.pointerId;
     dragging = true;
     draft = clamp(value);
     startValue = draft;
@@ -95,14 +100,14 @@
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     // Up is louder, which is the one direction everybody already expects.
     draft = clamp(startValue + (startY - e.clientY) / THROW);
     send(draft);
   }
 
   function onPointerUp(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     el.releasePointerCapture(e.pointerId);
     dragging = false;
   }

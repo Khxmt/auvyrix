@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { t } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
   import Menu, { type MenuItem } from './Menu.svelte';
   import PulseMark from './PulseMark.svelte';
   import { ipc, IpcUnavailableError, type MiniModeId } from './ipc';
+  import { clock } from './stores/clock.svelte';
   import { settings } from './stores/settings.svelte';
   import { inTauri } from './tauri';
 
@@ -24,12 +26,12 @@
    *  The dimensions are in the labels because the whole choice is how much
    *  screen the player takes, and "small square" alone does not say. They match
    *  `os::window::mini_size`, which is where the sizes actually live. */
-  const miniItems: MenuItem<MiniModeId>[] = [
-    { value: 'square-sm', label: 'Small square · 220 × 220' },
-    { value: 'square-md', label: 'Medium square · 320 × 320' },
-    { value: 'footer', label: 'Footer strip · 420 × 96' },
-    { value: 'footer-sm', label: 'Small footer · 280 × 72' }
-  ];
+  const miniItems: MenuItem<MiniModeId>[] = $derived([
+    { value: 'square-sm', label: t('mini.size.squareSm') },
+    { value: 'square-md', label: t('mini.size.squareMd') },
+    { value: 'footer', label: t('mini.size.footer') },
+    { value: 'footer-sm', label: t('mini.size.footerSm') }
+  ]);
 
   /** Close is **not** handled here beyond asking for it.
    *
@@ -96,30 +98,33 @@
     {#if version}<span class="version">{version}</span>{/if}
   </div>
 
+  <time title="{clock.weekday}, {clock.day} · {clock.place}">{clock.time}</time>
+
   <div class="controls">
     <button
       bind:this={miniButton}
       class="ctl"
+      data-hint="mini"
       onclick={() => (miniOpen = !miniOpen)}
-      title="Mini player"
-      aria-label="Mini player"
+      title={t('mini.title')}
+      aria-label={t('mini.title')}
       aria-haspopup="menu"
       aria-expanded={miniOpen}
     >
       <Icon name="winMini" size={16} weight={1.3} />
     </button>
-    <button class="ctl" onclick={() => win('minimize')} title="Minimize" aria-label="Minimize">
+    <button class="ctl" onclick={() => win('minimize')} title={t('window.minimize')} aria-label={t('window.minimize')}>
       <Icon name="winMinimize" size={16} weight={1.3} />
     </button>
     <button
       class="ctl"
       onclick={() => win('toggleMaximize')}
-      title={maximized ? 'Restore' : 'Maximize'}
-      aria-label={maximized ? 'Restore' : 'Maximize'}
+      title={maximized ? t('window.restore') : t('window.maximize')}
+      aria-label={maximized ? t('window.restore') : t('window.maximize')}
     >
       <Icon name={maximized ? 'winRestore' : 'winMaximize'} size={16} weight={1.3} />
     </button>
-    <button class="ctl danger" onclick={() => win('close')} title="Close" aria-label="Close">
+    <button class="ctl danger" onclick={() => win('close')} title={t('common.close')} aria-label={t('common.close')}>
       <Icon name="winClose" size={16} weight={1.3} />
     </button>
   </div>
@@ -135,7 +140,7 @@
     value={settings.miniMode}
     onChoose={chooseMini}
     onClose={() => (miniOpen = false)}
-    label="Mini player size"
+    label={t('mini.size.label')}
   />
 {/if}
 
@@ -166,6 +171,16 @@
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     color: var(--text-faint);
+  }
+
+  time {
+    margin-inline-start: auto;
+    padding-inline: 12px;
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    color: var(--text-muted);
   }
 
   .controls {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
   import Slider from './Slider.svelte';
   import Artwork from './Artwork.svelte';
@@ -17,24 +18,24 @@
   import { displayTitle } from './display-title';
 
   const hasTrack = $derived(player.hasTrack);
-  /** Seeking needs a known length; a stream with no duration cannot be scrubbed. */
-  const seekable = $derived(hasTrack && player.duration > 0);
+  const seekable = $derived(hasTrack && player.seekable);
 
   /** Everything the cycling badge says, in one hover — for the reader who
    *  wants the whole answer now rather than over the next ten seconds. */
   const badgeTitle = $derived.by(() => {
     const source = [player.codecBitrateLabel, player.sourceFormatLabel].filter(Boolean).join(', ');
-    const rate = player.deviceRateLabel ? ` at ${player.deviceRateLabel}` : '';
+    const device = player.deviceName;
+    const rate = player.deviceRateLabel;
     const chain = player.bitPerfect
-      ? 'Bit-perfect: exclusive output at the source format with the DSP chain bypassed, as reported by the engine'
+      ? t('badge.bitPerfect')
       : player.resampling
-        ? `Mixed to ${player.deviceRate} Hz by the Windows mixer — shared mode is never bit-perfect`
+        ? t('badge.mixed', { rate: player.deviceRate })
         : player.exclusive
-          ? `Exclusive output at ${player.deviceRate} Hz / ${player.deviceBits}-bit — not bit-perfect (the format or the DSP chain differs from the source)`
+          ? t('badge.exclusive', { rate: player.deviceRate, bits: player.deviceBits })
           : null;
     return [
-      source ? `Source: ${source}` : null,
-      player.deviceName ? `Output: ${player.deviceName}${rate}` : null,
+      source ? t('badge.source', { source }) : null,
+      device ? (rate ? t('badge.outputAt', { device, rate }) : t('badge.output', { device })) : null,
       chain
     ]
       .filter(Boolean)
@@ -49,7 +50,7 @@
 
   function toggleMute() {
     player.toggleMute();
-    toast.info(player.muted ? 'Muted' : `Volume ${Math.round(player.volume * 100)}%`);
+    toast.info(player.muted ? t('player.muted') : t('player.volumeAt', { volume: Math.round(player.volume * 100) }));
   }
 
   /** The engine knows a path, not a picture, so the cover comes from the list
@@ -115,7 +116,7 @@
   });
 </script>
 
-<footer class="bar">
+<footer class="bar" data-hint="playing">
   {#if backdrop}
     <div class="backdrop" aria-hidden="true">
       <img src={backdrop} alt="" />
@@ -137,18 +138,25 @@
       </div>
     </div>
     <div class="meta">
-      <span class="title truncate">{hasTrack ? mainTitle : 'Nothing playing'}</span>
-      <span class="sub truncate">
-        {#if player.track}
+      <span class="title truncate">{hasTrack ? mainTitle : t('player.nothingPlaying')}</span>
+      <span
+        class="sub truncate"
+        class:failed={player.failure !== null}
+        role={player.failure ? 'alert' : undefined}
+        title={player.failure ? t('player.failedRetry', { failure: player.failure }) : undefined}
+      >
+        {#if player.streamNote}
+          {player.streamNote}
+        {:else if player.track}
           <!-- The engine's own tags first; then the library's, for a file it
                loaded before the scanner had read it; then the list it came
                from, which is all a never-scanned file has. -->
           {player.track.artist ||
             library.nowPlaying?.artist ||
             playlist.source ||
-            'Unknown artist'}
+            t('common.unknownArtist')}
         {:else}
-          Open a folder to get started
+          {t('player.openFolder')}
         {/if}
       </span>
     </div>
@@ -164,14 +172,14 @@
            transport rather than one button right of centre. -->
       <span class="mode"><TransportModes show="shuffle" size={16} /></span>
       <TransportButton
-        label="Previous track"
+        label={t('player.previous')}
         disabled={!hasTrack}
         onclick={() => playlist.previous()}
       >
         <Icon name="prev" size={19} />
       </TransportButton>
       <TransportButton
-        label={player.isPlaying ? 'Pause' : 'Play'}
+        label={player.isPlaying ? t('common.pause') : player.failure ? t('common.tryAgain') : t('common.play')}
         tone="primary"
         size="lg"
         disabled={!hasTrack}
@@ -180,7 +188,7 @@
         <Icon name={player.isPlaying ? 'pause' : 'play'} size={20} />
       </TransportButton>
       <TransportButton
-        label="Next track"
+        label={t('player.next')}
         disabled={!playlist.hasNext}
         onclick={() => playlist.next()}
       >
@@ -196,7 +204,7 @@
         onInput={(r) => player.scrubTo(r)}
         onCommit={(r) => player.seekTo(r)}
         disabled={!seekable}
-        label="Seek"
+        label={t('player.seek')}
         size="sm"
         variant={settings.seekStyle}
         animated={player.isPlaying}
@@ -230,7 +238,7 @@
       </span>
     {/if}
     <TransportButton
-      label={player.muted ? 'Unmute' : 'Mute'}
+      label={player.muted ? t('player.unmute') : t('player.mute')}
       size="sm"
       onclick={toggleMute}
     >
@@ -297,6 +305,10 @@
       color-mix(in oklab, var(--bg-surface) 72%, transparent),
       color-mix(in oklab, var(--bg-surface) 52%, transparent)
     );
+  }
+
+  .sub.failed {
+    color: var(--danger);
   }
 
   /* --- identity --- */

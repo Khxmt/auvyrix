@@ -313,9 +313,9 @@ fn playback_status(state: PlayState) -> windows::Media::MediaPlaybackStatus {
         PlayState::Playing => Status::Playing,
         PlayState::Paused => Status::Paused,
         PlayState::Stopped => Status::Stopped,
-        // The overlay has no fourth state; until decoding makes sound, claim
-        // nothing is playing rather than show a track as playing.
-        PlayState::Buffering => Status::Stopped,
+        // Not playing yet, or a stream waiting for the network. Neither
+        // playing nor stopped is true, and there is a word for that.
+        PlayState::Buffering => Status::Changing,
     }
 }
 
@@ -353,6 +353,7 @@ mod tests {
             device_name: Some("Headphones".into()),
             replay_gain_db: None,
             peak: [0.0; 2],
+            stream: None,
             track,
         }
     }

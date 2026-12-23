@@ -691,7 +691,7 @@ pub(crate) fn percent_encode(value: &str) -> String {
 /// Lowercase, drop punctuation, collapse whitespace: the shape titles and
 /// artists compare in, so `Beyoncé`… stays itself (letters are kept,
 /// accents included) while `Song (feat. X)` and `Song feat X` meet.
-fn normalise(value: &str) -> String {
+pub(crate) fn normalise(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut spaced = false;
     for ch in value.chars() {

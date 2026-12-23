@@ -56,3 +56,15 @@
   --art-size-bar: 44px;
   --art-tile-min: 146px;
 }
+
+/* Under a finger. After compact on purpose: the two tie on specificity, and
+   compact rows are too small to touch whatever was chosen for the mouse. */
+[data-skin="aurora"][data-input="touch"] {
+  --ctl-size: 44px;
+  --ctl-size-sm: 40px;
+  --ctl-size-primary: 48px;
+  --row-h: 48px;
+  --slider-thumb: 18px;
+  --titlebar-h: 40px;
+  --nowplaying-h: 92px;
+}

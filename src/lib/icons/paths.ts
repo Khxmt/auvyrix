@@ -83,6 +83,26 @@ export const icons = {
   pulse: {
     d: ['M1.6 12H6.2L8 8.2 10 14 11.9 3.9 13.8 19.8 15.6 9.6 17.1 15.1 18.8 8.4 20.3 12H22.4']
   },
+  /** Language and region: a globe with one meridian and two parallels. */
+  globe: {
+    d: [
+      'M12 3.4c2.5 2.4 3.8 5.3 3.8 8.6s-1.3 6.2-3.8 8.6c-2.5-2.4-3.8-5.3-3.8-8.6S9.5 5.8 12 3.4Z',
+      'M4.2 9h15.6',
+      'M4.2 15h15.6'
+    ],
+    circles: [{ cx: 12, cy: 12, r: 8.6 }]
+  },
+  /** Keyboard shortcuts: a board, four keys and a space bar. */
+  keyboard: {
+    d: [
+      'M4.5 6.5h15a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 16V8a1.5 1.5 0 0 1 1.5-1.5Z',
+      'M6.8 10.4h.4',
+      'M10.2 10.4h.4',
+      'M13.6 10.4h.4',
+      'M17 10.4h.4',
+      'M8.5 14h7'
+    ]
+  },
   /** Look and Feel: a palette with its thumb hole and four wells. */
   palette: {
     d: [
@@ -129,7 +149,19 @@ export const icons = {
   artist: {
     d: ['M12 3.8a3 3 0 0 1 3 3v4.4a3 3 0 1 1-6 0V6.8a3 3 0 0 1 3-3Z', 'M6 11a6 6 0 0 0 12 0', 'M12 17.2V20.5', 'M8.8 20.5h6.4']
   },
-  genre: { d: ['M4 5.5h7.6l8 8-6.1 6.1-8-8Z'], circles: [{ cx: 8.4, cy: 9.9, r: 1.5 }] },
+  // A guitar, laid on the diagonal so the neck gets the length it needs. The
+  // sound hole is filled: as a ring it touches the waist at 19px and the body
+  // closes up.
+  genre: {
+    d: [
+      'M3.5 20.5C5.41 22.41 7.81 22.83 9.58 21.07C11 19.65 9.79 18.17 10.92 17.04C11.7 16.26 12.41 16.54 13.12 15.83C14.18 14.77 13.47 13.08 12.2 11.8C10.92 10.53 9.23 9.82 8.17 10.88C7.46 11.59 7.74 12.3 6.96 13.08C5.83 14.21 4.35 13 2.93 14.42C1.17 16.19 1.59 18.59 3.5 20.5Z',
+      'M12.2 11.8 19.9 4.1',
+      'M15.87 5.44 18.56 8.13',
+      'M18 3.32 20.68 6',
+      'M4.84 17.04 6.96 19.16'
+    ],
+    circles: [{ cx: 9.16, cy: 14.84, r: 1.3, fill: true }]
+  },
   playlist: { d: ['M4 7h11', 'M4 12h11', 'M4 17h6'], circles: [{ cx: 17.8, cy: 16.4, r: 2.6 }] },
   queue: { d: ['M4 7h16', 'M4 12h16', 'M4 17h10', 'M17.5 14.5v5', 'M15 17h5'] },
   track: { d: ['M9 18V5.6l9-1.8v12.4'], circles: [{ cx: 6.6, cy: 18, r: 2.6 }, { cx: 15.6, cy: 16.2, r: 2.6 }] },
@@ -141,6 +173,11 @@ export const icons = {
   },
 
   // --- streaming ---
+  // A compass: a dial and its needle, turned off north.
+  discover: {
+    d: ['M15.6 8.4 13.6 13.6 8.4 15.6 10.4 10.4Z'],
+    circles: [{ cx: 12, cy: 12, r: 8.4 }]
+  },
   radio: {
     d: ['M6.3 8.6a7 7 0 0 0 0 9.6', 'M17.7 8.6a7 7 0 0 1 0 9.6', 'M9 11.2a3.3 3.3 0 0 0 0 4.4', 'M15 11.2a3.3 3.3 0 0 1 0 4.4', 'M16.5 3.4 9.5 7'],
     circles: [{ cx: 12, cy: 13.4, r: 1.6, fill: true }]
@@ -162,6 +199,8 @@ export const icons = {
   },
 
   // --- actions ---
+  // An arrow coming down into an open tray.
+  download: { d: ['M12 4.2v10.4', 'M7.6 10.4 12 14.8 16.4 10.4', 'M4.6 15.8v2.6a1.4 1.4 0 0 0 1.4 1.4h12a1.4 1.4 0 0 0 1.4-1.4v-2.6'] },
   heart: { d: ['M12 19.6 4.9 12.7a4.3 4.3 0 0 1 6.1-6.1l1 1 1-1a4.3 4.3 0 1 1 6.1 6.1Z'] },
   warning: { d: ['M12 4.2 21 19.2H3Z', 'M12 9.6v4.8', 'M12 17h.01'] },
   info: {
@@ -174,6 +213,12 @@ export const icons = {
   plus: { d: ['M12 5v14', 'M5 12h14'] },
   close: { d: ['M6 6 18 18', 'M18 6 6 18'] },
   check: { d: ['M4.5 12.5 9.5 17.5 19.5 7'] },
+
+  // A porthole with one cycle of a wave across it: a picture made from sound.
+  visualizer: {
+    d: ['M6.4 12c1.5-5 3.7-5 5.6 0s4.1 5 5.6 0'],
+    circles: [{ cx: 12, cy: 12, r: 9 }]
+  },
 
   // --- view modes ---
   list: { d: ['M4 6.5h16', 'M4 12h16', 'M4 17.5h16'] },

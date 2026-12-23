@@ -15,11 +15,13 @@
    *  one per row (`library_tracks_by_paths`). A file the scanner has never
    *  seen simply leaves those two cells empty, which is the honest answer. */
 
+  import { t } from '../i18n/index.svelte';
   import VirtualList from '../VirtualList.svelte';
   import { ipc, IpcUnavailableError } from '../ipc';
   import { playlist, type PlaylistItem } from '../stores/playlist.svelte';
   import { formatTime } from '../stores/player.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { input } from '../stores/input.svelte';
   import { displayTitle } from '../display-title';
   import { tokenPx } from '../tokens';
 
@@ -84,9 +86,10 @@
   const baseRow = $derived.by(() => {
     void settings.skin;
     void settings.density;
+    void input.mode;
     return tokenPx('--row-h', 36);
   });
-  const rowHeight = $derived(Math.max(22, baseRow - 6));
+  const rowHeight = $derived(Math.max(input.mode === 'touch' ? 40 : 22, baseRow - 6));
 
   let list = $state<VirtualList<PlaylistItem> | undefined>();
 
@@ -141,31 +144,31 @@
       item.duration > 0 ? formatTime(item.duration) : ''
     ];
     const title = displayTitle(item.title, extra?.trackNo ?? null);
-    return `Play ${title} — ${parts.filter(Boolean).join(', ')}`;
+    return t('queue.playRow', { title, details: parts.filter(Boolean).join(', ') });
   }
 </script>
 
-<div class="queue" aria-label="Play queue">
+<div class="queue" aria-label={t('queue.list')}>
   <!-- The column labels. A row of headings over a virtual list, not a
        `<table>`: the rows are keyed, windowed and absolutely positioned by
        the list, and a table would have to give that up to keep its own
        layout. The rows carry the same grid, so the columns line up. -->
   <div class="head grid" aria-hidden="true">
-    <span>Title</span>
-    <span>Artist</span>
-    <span class="album">Album</span>
-    <span class="year">Year</span>
-    <span class="time">Time</span>
+    <span>{t('field.title')}</span>
+    <span>{t('field.artist')}</span>
+    <span class="album">{t('field.album')}</span>
+    <span class="year">{t('field.year')}</span>
+    <span class="time">{t('field.time')}</span>
   </div>
 
   {#if playlist.items.length === 0}
-    <p class="empty">Nothing is queued.</p>
+    <p class="empty">{t('queue.nothingQueued')}</p>
   {:else}
     <VirtualList
       bind:this={list}
       items={playlist.items}
       {rowHeight}
-      label="Play queue"
+      label={t('queue.list')}
       key={(item: PlaylistItem, index: number) => `${item.path}#${index}`}
     >
       {#snippet row(item: PlaylistItem, index: number)}

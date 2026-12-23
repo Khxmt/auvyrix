@@ -19,17 +19,23 @@
 //! other stage bypassed.
 
 use std::fs::File;
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use symphonia::core::audio::GenericAudioBufferRef;
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::audio::well_known::CODEC_ID_ALAC;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Time, TimeBase};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::{MetadataOptions, RawValue};
+use symphonia::core::units::{Time, TimeBase, Timestamp};
+
+use crate::stream::progressive::{Feed, ProgressiveSource};
+use crate::stream::{RemoteAsset, TrackLabels};
 
 /// What the source file actually is, as reported by the container.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +113,10 @@ pub enum DecodeError {
     Unsupported(String),
     #[error("decode failed: {0}")]
     Backend(String),
+    /// A stream had not arrived as far as the decoder read. The track is not
+    /// over; the decoder has lost its place and has to be sought back to it.
+    #[error("the stream has not arrived yet")]
+    Starved,
 }
 
 impl From<SymphoniaError> for DecodeError {
@@ -120,7 +130,8 @@ impl From<SymphoniaError> for DecodeError {
 
 /// A decoded source, positioned at some point in the stream.
 pub struct Decoder {
-    reader: Box<dyn FormatReader>,
+    /// `None` only after [`Decoder::reopen`] has failed.
+    reader: Option<Box<dyn FormatReader>>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
     time_base: Option<TimeBase>,
@@ -135,9 +146,25 @@ pub struct Decoder {
     /// before the engine negotiates a device format — and so a gapless
     /// transition starts from an already-decoded packet.
     primed: Option<PrimedBlock>,
+    /// The frames that are music, as the first and how many, when the file
+    /// also has silence that its encoder added. The rest is not handed out.
+    music: Option<(u64, u64)>,
+    /// The demuxer has reported the end of the file.
+    found_end: bool,
     /// Frames handed to the caller so far, used for position reporting when
     /// the container gives no usable timestamp.
     frames_emitted: u64,
+    /// How much of a stream has arrived. `None` for a file.
+    feed: Option<Arc<Feed>>,
+    /// What a stream calls itself. `None` for a file, whose title comes from
+    /// its name and then from the library.
+    labels: Option<TrackLabels>,
+}
+
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decoder").field("spec", &self.spec).finish_non_exhaustive()
+    }
 }
 
 impl Decoder {
@@ -146,29 +173,77 @@ impl Decoder {
         let display = path.display().to_string();
         let file = File::open(path)
             .map_err(|source| DecodeError::Open { path: display.clone(), source })?;
+        Self::probe(Box::new(file), path.extension().and_then(|e| e.to_str()), &display)
+    }
 
-        let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    /// Open a stream. Reads wait for the network, so this belongs on a worker
+    /// thread; `feed` says when the engine may take over.
+    pub fn open_stream(
+        source: ProgressiveSource,
+        feed: Arc<Feed>,
+        asset: &RemoteAsset,
+        display: &str,
+    ) -> Result<Self, DecodeError> {
+        let mut decoder = Self::probe(Box::new(source), Some(&asset.extension), display)?;
+        // Priming hides its errors for `next_block` to find again. A stream
+        // that failed while priming cannot be read on from where it stopped.
+        if feed.take_starved() {
+            return Err(DecodeError::Starved);
+        }
+        if decoder.spec.duration <= 0.0 {
+            decoder.spec.duration = asset.duration;
+        }
+        decoder.feed = Some(feed);
+        decoder.labels = Some(asset.labels.clone());
+        Ok(decoder)
+    }
 
+    fn probe(
+        source: Box<dyn MediaSource>,
+        extension: Option<&str>,
+        display: &str,
+    ) -> Result<Self, DecodeError> {
+        let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
+        Self::from_reader(Self::demux(mss, extension)?, display)
+    }
+
+    fn demux(
+        mss: MediaSourceStream<'static>,
+        extension: Option<&str>,
+    ) -> Result<Box<dyn FormatReader>, DecodeError> {
         // The extension is only a hint; the probe still sniffs the content, so
         // a mislabelled file is detected rather than trusted.
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(ext) = extension {
             hint.with_extension(ext);
         }
 
-        let reader = symphonia::default::get_probe().probe(
+        Ok(symphonia::default::get_probe().probe(
             &hint,
             mss,
             // `FormatOptions` is #[non_exhaustive]; take the defaults rather than
             // pinning fields this code does not care about.
             FormatOptions::default(),
             MetadataOptions::default(),
-        )?;
-
-        Self::from_reader(reader, &display)
+        )?)
     }
 
-    fn from_reader(reader: Box<dyn FormatReader>, display: &str) -> Result<Self, DecodeError> {
+    /// Read the container from its beginning again.
+    ///
+    /// The demuxer for MP4 cannot go back from the end: it seeks, and then fails
+    /// to read every packet. The others can.
+    fn reopen(&mut self) -> Result<(), DecodeError> {
+        let is_mp4 =
+            |reader: &mut Box<dyn FormatReader>| reader.format_info().short_name == "isomp4";
+        let Some(reader) = self.reader.take_if(is_mp4) else { return Ok(()) };
+        let mut mss = reader.into_inner();
+        mss.seek(SeekFrom::Start(0)).map_err(|e| DecodeError::Backend(e.to_string()))?;
+        self.reader = Some(Self::demux(mss, Some("m4a"))?);
+        Ok(())
+    }
+
+    fn from_reader(mut reader: Box<dyn FormatReader>, display: &str) -> Result<Self, DecodeError> {
+        let marked = marked_music(reader.as_mut());
         let track = reader
             .default_track(TrackType::Audio)
             .ok_or_else(|| DecodeError::NoAudioTrack(display.to_string()))?;
@@ -199,11 +274,23 @@ impl Decoder {
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())?;
 
+        // MP3s are cut by the demuxer. It leaves AAC alone. A tag that does not
+        // add up to what the file has is about another version of it.
+        let total = |m: &Marked| m.before.checked_add(m.frames)?.checked_add(m.after);
+        let music = marked
+            .filter(|_| decoder.codec_info().short_name == "aac")
+            .filter(|m| total(m).is_some() && total(m) == track.num_frames)
+            .map(|m| (m.before, m.frames));
+        let duration = match (music, params.sample_rate) {
+            (Some((_, frames)), Some(rate)) if rate > 0 => frames as f64 / f64::from(rate),
+            _ => duration,
+        };
+
         let spec = SourceSpec {
             sample_rate: params.sample_rate.unwrap_or(0),
             channels: params.channels.as_ref().map_or(0, |c| c.count() as u16),
             // Lossy codecs leave this unset; 0 is the UI's "not applicable".
-            bit_depth: params.bits_per_sample.unwrap_or(0),
+            bit_depth: params.bits_per_sample.or_else(|| alac_depth(&params)).unwrap_or(0),
             codec: decoder.codec_info().short_name.to_string(),
             duration,
             // Provisional: `prime_first_block` below replaces this with the
@@ -215,7 +302,7 @@ impl Decoder {
         };
 
         let mut decoder = Self {
-            reader,
+            reader: Some(reader),
             decoder,
             track_id,
             time_base,
@@ -223,7 +310,11 @@ impl Decoder {
             scratch_f32: Vec::new(),
             scratch_i32: Vec::new(),
             primed: None,
+            music,
+            found_end: false,
             frames_emitted: 0,
+            feed: None,
+            labels: None,
         };
         decoder.prime_first_block();
         Ok(decoder)
@@ -236,6 +327,33 @@ impl Decoder {
     /// Frames emitted since the last seek or open.
     pub fn frames_emitted(&self) -> u64 {
         self.frames_emitted
+    }
+
+    /// How much of the stream has arrived, or `None` for a file.
+    pub fn feed(&self) -> Option<&Arc<Feed>> {
+        self.feed.as_ref()
+    }
+
+    pub fn labels(&self) -> Option<&TrackLabels> {
+        self.labels.as_ref()
+    }
+
+    /// Say what a file is called, when it is played under a name that is not
+    /// its path.
+    pub fn set_labels(&mut self, labels: TrackLabels) {
+        self.labels = Some(labels);
+    }
+
+    /// Hand out only `frames` after the first `before`, from the start.
+    pub fn play_only(&mut self, before: u64, frames: u64) -> Result<(), DecodeError> {
+        self.music = Some((before, frames));
+        self.seek(0.0).map(drop)
+    }
+
+    /// Whether the next block can be decoded without waiting for a network.
+    /// Always, for a file.
+    pub fn is_ready(&self) -> bool {
+        self.primed.is_some() || self.feed.as_ref().is_none_or(|feed| feed.ready())
     }
 
     /// Decode the first block ahead of time, so `spec.integer_native` is
@@ -284,7 +402,14 @@ impl Decoder {
             }));
         }
 
-        Ok(match self.decode_one()? {
+        let decoded = self.decode_one();
+        // Asked before the result is looked at: a demuxer may report a read
+        // that found nothing as an error, as the end of the file, or not at
+        // all, and none of the three is true.
+        if self.feed.as_ref().is_some_and(|feed| feed.take_starved()) {
+            return Err(DecodeError::Starved);
+        }
+        Ok(match decoded? {
             Some(BlockKind::Integer) => {
                 let channels = u64::from(self.spec.channels.max(1));
                 self.frames_emitted =
@@ -305,9 +430,13 @@ impl Decoder {
     /// Decode one packet into the matching scratch buffer.
     fn decode_one(&mut self) -> Result<Option<BlockKind>, DecodeError> {
         loop {
-            let packet = match self.reader.next_packet() {
+            let Some(reader) = &mut self.reader else { return Err(lost_reader()) };
+            let packet = match reader.next_packet() {
                 Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    self.found_end = true;
+                    return Ok(None);
+                }
                 // Readers signal end of stream as an unexpected EOF.
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
@@ -345,6 +474,21 @@ impl Decoder {
                             BlockKind::Integer
                         }
                     };
+                    if let Some(music) = self.music {
+                        let at = self.frame_of(packet.pts);
+                        let channels = usize::from(self.spec.channels.max(1));
+                        match kind {
+                            BlockKind::Integer => cut(&mut self.scratch_i32, at, music, channels),
+                            BlockKind::Float => cut(&mut self.scratch_f32, at, music, channels),
+                        }
+                        let empty = match kind {
+                            BlockKind::Integer => self.scratch_i32.is_empty(),
+                            BlockKind::Float => self.scratch_f32.is_empty(),
+                        };
+                        if empty {
+                            continue;
+                        }
+                    }
                     return Ok(Some(kind));
                 }
                 Err(SymphoniaError::DecodeError(reason)) => {
@@ -360,17 +504,38 @@ impl Decoder {
         }
     }
 
+    /// The frame a time in the container stands for.
+    fn frame_of(&self, at: Timestamp) -> u64 {
+        let seconds = self.time_base.and_then(|tb| tb.calc_time(at)).map(|t| t.as_secs_f64());
+        (seconds.unwrap_or(0.0) * f64::from(self.spec.sample_rate)).round().max(0.0) as u64
+    }
+
     /// Seek to `seconds`, returning the position actually reached.
     ///
     /// Accurate mode, because a seek bar that lands somewhere other than where
-    /// it was dropped feels broken even when the error is small.
+    /// it was dropped feels broken even when the error is small. A stream that
+    /// is still arriving is the exception: an accurate seek in an MP3 reads
+    /// every frame before the target, which would fetch all of them first. For
+    /// FLAC the two modes are the same.
     pub fn seek(&mut self, seconds: f64) -> Result<f64, DecodeError> {
-        let time = Time::try_from_secs_f64(seconds.max(0.0))
+        // Where the music starts, in the container's time.
+        let start = self
+            .music
+            .map_or(0.0, |(before, _)| before as f64 / f64::from(self.spec.sample_rate.max(1)));
+        let time = Time::try_from_secs_f64(seconds.max(0.0) + start)
             .ok_or_else(|| DecodeError::Backend(format!("seek target out of range: {seconds}")))?;
 
-        let seeked = self
-            .reader
-            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })?;
+        let arriving = self.feed.as_ref().is_some_and(|feed| !feed.is_complete());
+        let mode = if arriving { SeekMode::Coarse } else { SeekMode::Accurate };
+        if std::mem::take(&mut self.found_end) {
+            self.reopen()?;
+        }
+        let Some(reader) = &mut self.reader else { return Err(lost_reader()) };
+        let seeked = reader.seek(mode, SeekTo::Time { time, track_id: Some(self.track_id) });
+        if self.feed.as_ref().is_some_and(|feed| feed.take_starved()) {
+            return Err(DecodeError::Starved);
+        }
+        let seeked = seeked?;
 
         // The decoder holds state from before the jump; keeping it produces a
         // burst of noise at the new position. A primed block is from before
@@ -381,11 +546,52 @@ impl Decoder {
         let reached = self
             .time_base
             .and_then(|tb| tb.calc_time(seeked.actual_ts))
-            .map_or(seconds, |t| t.as_secs_f64());
+            .map_or(seconds, |t| (t.as_secs_f64() - start).max(0.0));
 
         self.frames_emitted = (reached * self.spec.sample_rate as f64).max(0.0) as u64;
         Ok(reached)
     }
+}
+
+fn lost_reader() -> DecodeError {
+    DecodeError::Backend("the file could not be read again".into())
+}
+
+/// The depth of an ALAC track, from the block its decoder is set up with. The
+/// demuxer for MP4 passes the block on without reading this out of it, and a
+/// track without a depth would not take the integer path.
+fn alac_depth(params: &AudioCodecParameters) -> Option<u32> {
+    let config = params.extra_data.as_ref().filter(|_| params.codec == CODEC_ID_ALAC)?;
+    config.get(5).map(|depth| u32::from(*depth)).filter(|depth| matches!(depth, 16 | 20 | 24 | 32))
+}
+
+/// Which frames of a file are music, as its encoder wrote it down.
+struct Marked {
+    before: u64,
+    after: u64,
+    frames: u64,
+}
+
+/// The `iTunSMPB` tag: hexadecimal numbers, the second to the fourth of which
+/// are the silence before, the silence after and the frames between. Encoders
+/// for AAC have no other place that they all use.
+fn marked_music(reader: &mut dyn FormatReader) -> Option<Marked> {
+    let mut metadata = reader.metadata();
+    let tags = &metadata.skip_to_latest()?.media.tags;
+    let tag = tags.iter().find(|tag| tag.raw.key.ends_with(":iTunSMPB"))?;
+    let RawValue::String(text) = &tag.raw.value else { return None };
+    let mut numbers =
+        text.split_whitespace().skip(1).map(|word| u64::from_str_radix(word, 16).ok());
+    let (before, after, frames) = (numbers.next()??, numbers.next()??, numbers.next()??);
+    (frames > 0).then_some(Marked { before, after, frames })
+}
+
+/// Keep of a block that starts at frame `at` only what lies in `music`.
+fn cut<T>(block: &mut Vec<T>, at: u64, (first, frames): (u64, u64), channels: usize) {
+    let len = (block.len() / channels) as u64;
+    let inside = |frame: u64| frame.saturating_sub(at).min(len) as usize * channels;
+    block.truncate(inside(first.saturating_add(frames)));
+    block.drain(..inside(first).min(block.len()));
 }
 
 /// Deterministic full-range sample pattern for test fixtures.
@@ -416,7 +622,8 @@ pub(crate) fn write_pattern_wav(path: &Path, rate: u32, channels: u16, bits: u32
     let bytes_per_sample = (bits / 8) as usize;
     let data_len = frames as usize * channels as usize * bytes_per_sample;
 
-    let mut f = File::create(path).expect("creating the fixture");
+    // Buffered: this is one write per sample.
+    let mut f = std::io::BufWriter::new(File::create(path).expect("creating the fixture"));
     f.write_all(b"RIFF").unwrap();
     f.write_all(&((36 + data_len) as u32).to_le_bytes()).unwrap();
     f.write_all(b"WAVEfmt ").unwrap();
@@ -434,6 +641,7 @@ pub(crate) fn write_pattern_wav(path: &Path, rate: u32, channels: u16, bits: u32
         let v = pattern_value(i, bits);
         f.write_all(&v.to_le_bytes()[..bytes_per_sample]).unwrap();
     }
+    f.flush().expect("writing the fixture");
 }
 
 /// Write an IEEE-float WAV whose samples are [`pattern_value`]s scaled to

@@ -15,10 +15,13 @@
 //! PNG that unpacks to 19 GB is a 60 KB file on disk — the size check alone
 //! would let it through, which is why the decoder limits are not optional.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use image::imageops::FilterType;
 use image::{ImageReader, Limits};
+use parking_lot::Mutex;
 
 use super::tags::MAX_ART_BYTES;
 
@@ -83,6 +86,12 @@ pub fn art_key(bytes: &[u8]) -> String {
     hash ^= bytes.len() as u64;
     hash = hash.wrapping_mul(PRIME);
     format!("{hash:016x}")
+}
+
+/// Width and height, read from the header without decoding the picture.
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    reader.into_dimensions().ok()
 }
 
 /// Look for a picture next to a track, when the file embeds none.
@@ -175,6 +184,20 @@ pub fn cache_thumbnail(cache_dir: &Path, bytes: &[u8]) -> Option<String> {
     thumb_target.is_file().then_some(key)
 }
 
+fn shown() -> &'static Mutex<HashSet<String>> {
+    static SHOWN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SHOWN.get_or_init(Default::default)
+}
+
+/// [`cache_thumbnail`] for something only streamed, which is kept until the app
+/// closes. No table names the covers of the Discover page, and a scan runs after
+/// every album that is saved: its sweep would delete them from under the page.
+pub fn cache_stream_thumbnail(cache_dir: &Path, bytes: &[u8]) -> Option<String> {
+    // Before the file is there, so that no sweep finds it unclaimed.
+    shown().lock().insert(art_key(bytes));
+    cache_thumbnail(cache_dir, bytes)
+}
+
 /// Write `bytes` beside `target` and rename over it: a file half-written
 /// when the app is killed must not be served as a valid cache entry on next
 /// launch. Returns false when the write or rename failed; a rename that
@@ -233,6 +256,27 @@ fn encode_rendition(image: &image::DynamicImage, edge: u32, quality: u8) -> Opti
     Some(out)
 }
 
+/// A picture to put inside a saved file: as it is when it is of ordinary size,
+/// smaller when it is not, since every track of an album carries a copy. `None`
+/// for what is not a picture.
+pub fn to_embed(bytes: &[u8]) -> Option<Vec<u8>> {
+    const EDGE: u32 = 1200;
+    const MAX_BYTES: usize = 1024 * 1024;
+    let image = decode_picture(bytes)?;
+    if bytes.len() <= MAX_BYTES && image.width().max(image.height()) <= EDGE {
+        return Some(bytes.to_vec());
+    }
+    encode_rendition(&image, EDGE.min(image.width().max(image.height())), 90)
+}
+
+/// A photo to put behind a window, written out again as a JPEG no larger than a
+/// full-HD screen is wide. `None` for what is not a picture.
+pub fn to_background(bytes: &[u8]) -> Option<Vec<u8>> {
+    const EDGE: u32 = 1920;
+    let image = decode_picture(bytes)?;
+    encode_rendition(&image, EDGE.min(image.width().max(image.height())), 85)
+}
+
 /// Absolute path of a cached thumbnail, for the UI to load through the asset
 /// protocol. `None` for a key that is not a plain hex key — the key reaches
 /// this function from the webview, and `..\\..\\` must never become a path.
@@ -286,10 +330,23 @@ fn is_thumbnail_name(name: &str) -> bool {
 /// one file is not an error: it stays, the next sweep tries again, and a scan
 /// must not fail over housekeeping.
 pub fn sweep_orphans(cache_dir: &Path, conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
-    let mut live = std::collections::HashSet::new();
+    let mut live = HashSet::new();
     {
         let mut stmt =
             conn.prepare("SELECT DISTINCT artwork_id FROM tracks WHERE artwork_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for key in rows.flatten() {
+            live.insert(key);
+        }
+        // A stream has no row in `tracks`, so its cover is only named by the
+        // playlist, the history or the list of downloads it is in.
+        let mut stmt = conn.prepare(
+            "SELECT artwork_id FROM playlist_tracks
+             WHERE artwork_id IS NOT NULL AND path LIKE 'stream:%'
+             UNION SELECT artwork_id FROM recent_tracks
+             WHERE artwork_id IS NOT NULL AND path LIKE 'stream:%'
+             UNION SELECT artwork_id FROM downloads WHERE artwork_id IS NOT NULL",
+        )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         for key in rows.flatten() {
             live.insert(key);
@@ -299,6 +356,8 @@ pub fn sweep_orphans(cache_dir: &Path, conn: &rusqlite::Connection) -> rusqlite:
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return Ok(0);
     };
+
+    live.extend(shown().lock().iter().cloned());
 
     let mut removed = 0usize;
     for entry in entries.flatten() {
@@ -476,6 +535,48 @@ mod tests {
         assert!(!is_thumbnail_name(&format!("{key}_{LARGE_EDGE}.jpg.tmp")));
         assert!(!is_thumbnail_name(&format!("{key}_{LARGE_EDGE}.png")));
         assert!(!is_thumbnail_name("0123456789abcdeg.jpg"));
+    }
+
+    #[test]
+    fn the_sweep_spares_covers_only_a_stream_uses() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let conn = crate::library::db::open_in_memory().expect("a database");
+        let keys = ["00000000000000aa", "00000000000000bb", "00000000000000cc"];
+        for key in keys {
+            std::fs::write(dir.path().join(format!("{key}.jpg")), b"x").expect("a cover");
+        }
+        // One in the history of a stream, one of a file the library has since
+        // forgotten, one of nothing at all.
+        for (path, key) in [("stream:archive/a/b.mp3", keys[0]), ("C:\\gone.mp3", keys[1])] {
+            conn.execute(
+                "INSERT INTO recent_tracks (path, title, subtitle, artwork_id, duration, played_at)
+                 VALUES (?1, '', '', ?2, 0, 0)",
+                [path, key],
+            )
+            .expect("a row");
+        }
+        sweep_orphans(dir.path(), &conn).expect("sweeping");
+        let left = keys.map(|key| dir.path().join(format!("{key}.jpg")).exists());
+        assert_eq!(left, [true, false, false]);
+    }
+
+    #[test]
+    fn the_sweep_spares_covers_shown_since_the_app_started() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let conn = crate::library::db::open_in_memory().expect("a database");
+        let shown = cache_stream_thumbnail(dir.path(), &png(31, 17)).expect("a cover");
+        let other = cache_thumbnail(dir.path(), &png(17, 31)).expect("a cover");
+        sweep_orphans(dir.path(), &conn).expect("sweeping");
+        assert!(thumbnail_path(dir.path(), &shown).is_some());
+        assert!(thumbnail_path(dir.path(), &other).is_none());
+    }
+
+    #[test]
+    fn a_background_is_cut_to_screen_width_and_never_enlarged() {
+        let size = |bytes: &[u8]| dimensions(&to_background(bytes).expect("a picture"));
+        assert_eq!(size(&png(3000, 2000)), Some((1920, 1280)));
+        assert_eq!(size(&png(600, 400)), Some((600, 400)));
+        assert!(to_background(b"<html>not a picture</html>").is_none());
     }
 
     #[test]

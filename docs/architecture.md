@@ -43,6 +43,12 @@ Three tiers. The rule that drives the design: **the output callback must never b
                                                          └────────────────┘
 ```
 
+Streaming adds a rule one tier up: **the engine thread must not wait for the network**, because it
+is the thread that answers Pause and Stop. A transfer has a thread of its own, and a worker opens and
+seeks remote files and hands the engine a decoder that is ready. A read on the engine thread that
+finds nothing fails at once. See
+[streaming.md](streaming.md#the-engine-thread-must-not-wait-for-the-network).
+
 Commands travel on a `crossbeam-channel`. State travels back as atomics — an `AtomicU64` frame
 position and an atomic state enum — which a 60 Hz task samples and emits as **one** coalesced
 Tauri event. Per-frame IPC would saturate the bridge and jank the UI.
@@ -157,12 +163,13 @@ thumbnail for browse screens and a 720px rendition (`<key>_720.jpg`) for the pla
 renders up to 420 CSS px and read as blur upscaled from 320px. The sized path falls back to the
 thumbnail when no large file exists yet — existing libraries gain theirs on the rescan that
 `TAG_REV = 2` forces, since the scanner only touches art for files it re-reads — and the
-orphan sweep recognises and reclaims both files by key.
+orphan sweep recognises and reclaims both files by key. Covers shown on Discover belong to no table, so
+the sweep spares every one handed out since the app started.
 
 **What the webview may read.** `assetProtocol.scope` is empty in `tauri.conf.json`. `lib.rs`
-widens it at startup to the artwork cache and the configured music folders, and
-`library_add_folder` widens it to a folder the user just typed. Nothing else grants access, and
-it is never `**`. A thumbnail key arriving from the webview is validated as a bare 16-character
+widens it at startup to the artwork cache, the wallpaper and banner photo caches and the configured
+music folders, and `library_add_folder` widens it to a folder the user just typed. Nothing else
+grants access, and it is never `**`. A thumbnail key arriving from the webview is validated as a bare 16-character
 hex key before it is joined to a path.
 
 ## Module map
@@ -176,6 +183,7 @@ src-tauri/src/
                  under dsp/ is still ahead
     ring.rs      lock-free SPSC sample buffer
     meter.rs     output peaks, held until the audio they measure is heard
+    scope.rs     the waveform being heard, for the visualiser
     alloc_audit.rs  panicking allocator the callback is audited under
     output/      AudioSink trait + backends (above)
     dsp/         mod.rs    the chain, its settings, and what a bypass is
@@ -189,7 +197,6 @@ src-tauri/src/
                  replaygain.rs per-track gain from the file's tags, applied by
                  the engine ahead of the chain (crossfade sides each carry
                  their own into the mix)
-    spectrum.rs  FFT taps for the visualiser                         (planned)
   library/
     mod.rs       list_folder (unindexed browse) + the Library handle
     db.rs        SQLite schema, migrations, queries, FTS5 search
@@ -197,8 +204,19 @@ src-tauri/src/
     tags.rs      lofty wrapper; bounded, never guesses
     artwork.rs   embedded + folder art, content-hashed thumbnail cache
     watcher.rs   filesystem watch, debounced into a rescan
-  stream/        radio, podcast, subsonic, dlna — one StreamSource    (phase 7)
-                 trait
+  stream/        see streaming.md; the other sources are planned
+    mod.rs       stream keys, what a source is, and what it resolves a key to
+    http.rs      bounded requests, and the pauses a source asks for
+    transfer.rs  ranged HTTP into a cache file, with a map of what is there
+    progressive.rs  the reader the decoder is given, and how far ahead it is
+    opener.rs    opens a stream on a worker, for the engine
+    archive.rs   Internet Archive search, home page lists, albums and files
+    jamendo.rs   Jamendo, with the listener's own ID; to play and not to save
+    covers.rs    which cached thumbnail belongs to which item
+    download.rs  saving: the list, and the threads that work through it
+    naming.rs    what a saved file is called, from names nobody vouched for
+    saved.rs     which file each stream was saved as
+    convert/     lossless files into ALAC, AAC or MP3, and the check on each
   queue.rs       explicit play queue (shuffle as play order), m3u/pls
   os/
     effects.rs   Mica / Acrylic / blur, and what Windows actually granted
@@ -207,8 +225,12 @@ src-tauri/src/
     tray.rs      notification-area icon and its menu
     media.rs     SMTC now-playing overlay and the media keys routed through it
     open.rs      audio file paths from the command line (associations, Open with)
+    credentials.rs  secrets in Windows Credential Manager
     recycle.rs   IFileOperation deletes — Recycle Bin by default, main thread
   settings.rs    persisted user settings; atomic write, defaults on a bad file
+  commons.rs     photos from Wikimedia Commons: asking, checking, crediting, saving
+  wallpaper.rs   the photo behind the library pages
+  heroes.rs      the photo of a featured artist or genre
   commands/      Tauri IPC surface (thin handlers only)
 ```
 
@@ -292,6 +314,14 @@ surface is the cover art, which has nothing to show through a Mica backing.
   `src-tauri/src/os/effects.rs` asks Windows for Mica or Acrylic behind it. The request can be
   refused, so the screen reports what was granted — never what was asked for.
 - Settings are owned by Rust, not the webview. See [settings.md](settings.md).
+- **No words in the markup.** Text comes from `t('some.key')`, or `tn` when it depends on a number,
+  out of the one JSON file per language in `src/lib/i18n/`. The keys are typed from `en-US.json`, so
+  a key missing from another language fails `npm run check`. A table built when a module loads holds
+  keys and not text, or it would keep the language the app started in. Errors that come from Rust or
+  Windows are shown as they arrive, in English.
+- **One clock**, `stores/clock.svelte.ts`: the title bar, the greeting and "On this day" read the
+  same minute in the same zone. Country names, zones and 12 or 24 hours come from the webview's
+  `Intl`, so there is no table of them to go out of date.
 - A window is dragged by `data-tauri-drag-region="deep"`, never the bare attribute. Bare, Tauri
   drags only when the element carrying it is itself what was clicked — and both drag surfaces
   here, the title bar and the whole mini player, are covered by children, so bare is a window
@@ -302,23 +332,138 @@ surface is the cover art, which has nothing to show through a Mica backing.
   event either way. `data-native-menu` opts a subtree back into the platform's menu.
   `ContextMenu.svelte` is what takes its place: an action list placed at the pointer, as
   against `Menu.svelte` (a radio choice anchored to a button).
+- **Hotkeys are one table**, `src/lib/hotkeys.ts`, and the shortcuts dialog is drawn from it. Add a
+  key there, not as another `keydown` on the window. A plain key is handled as it bubbles, so the
+  focused control has first use of it. A Ctrl combination is handled in the capture phase, because
+  the sliders take any arrow without looking at Ctrl. Nothing plain fires while a text field has
+  the focus, and only the transport's Ctrl keys reach past a dialog — the full-screen player is one
+  too, and opts out with `data-hotkeys`.
+- **Space is the button's only if the button was reached by key.** The focus stays behind on
+  whatever was last clicked, and Space after a click on Next would skip another track. In a list it
+  is always play/pause, and Enter does the pressing.
+- Arrow keys in a list come from `src/lib/list-keys.ts`, which `VirtualList` and `VirtualGrid`
+  already carry. A list drawn by hand gets them by attaching `listKeys` and putting `data-index` on
+  its rows. A new search box needs `data-search` for Ctrl+F to find it.
 - **A click in a library list selects; it does not play.** Browsing means moving through a
   list, and a list that starts a song on every click makes the pointer dangerous — one stray
   click on the way to the scrollbar cuts off what was playing. Playing is deliberate:
   double-click, Enter, or Play from the right-click menu, which also carries add-to-playlist
   and the song's tags. Selection is local to the list and marked differently from the playing
   row; the two are usually different rows.
+- **A finger's tap does play**, and pauses the row that is playing. It scrolls by dragging, so
+  there is no stray click to guard against. Its menu is a long press, or the ⋮ each row shows in
+  touch mode. A handler that opens something on `contextmenu` calls `input.menuOpened(event)`, or
+  the finger lifting also presses what is under it.
+- **Whether it is a finger is one store**, `src/lib/stores/input.svelte.ts`. It follows the last
+  pointer used, not what the machine has, and writes `data-input` on `<html>`. Sizes change
+  350 ms after the press, never under it.
+- **Never hide a control with `opacity` alone.** A tap hovers what it lands on before it clicks,
+  so a key drawn on hover is uncovered and pressed by the same tap. Pair the opacity with
+  `pointer-events: none`, and put the hover rule behind `:root:not([data-touched])`.
+- **A window drag region is `app-region: drag` where there is touch** (`styles/touch.css`).
+  Tauri's own starts on `mousedown`, which a finger only sends once it has lifted. The cost is
+  that a right click there gets the system menu, so it is not on for everybody.
 - Only `transform` and `opacity` are animated; everything else drops frames in WebView2.
 - Transient confirmations and failures go through `stores/toast.svelte.ts` and the one
   `ToastHost`, portalled above popups. Its colours, radii, elevation and durations are the
   ordinary theme and skin tokens, so it needs no per-skin stylesheet.
 - Long lists are virtualized. A 50k-track library must scroll at 60 fps.
 
+### The first run
+
+```
+index.html #boot  →  SetupPage  →  the shell  →  NavHints
+   every start         once                       once
+```
+
+- **The loading screen is markup in `index.html`**, so it is painted before the bundle has run.
+  `src/lib/boot.ts` takes it away once settings have loaded, and not before 1.2 s: a logo that only
+  flickers looks like a fault.
+- **Its styles are a linked file, `styles/boot.css`, and must stay one.** Tauri gives an inline
+  `<style>` a nonce and adds that to `style-src`. A nonce there makes the browser ignore
+  `'unsafe-inline'`, and every `style=` attribute in the app would stop working, in release builds
+  only.
+- **The setup page stands in for the rail, the views and the bar**, not over them. The title bar
+  stays, so the window can still be moved and closed.
+- **A hint points at an element with `data-hint`.** One whose element is not on screen is skipped,
+  so moving a control cannot leave a hint pointing at nothing.
+- The mini window has none of this. It is a popup and opens over a running app.
+
+### The visualiser
+
+```
+engine thread:  DSP → [scope] → volume → encode → ring → device
+                         │ 1024 samples a side, as they are heard
+webview:        frame → visualizer_waveform → Butterchurn → canvas
+```
+
+MilkDrop presets, drawn by [Butterchurn](https://github.com/jberg/butterchurn) in WebGL 2. It is
+background to the full-screen player, where the shell mounts it for the reason it mounts the
+cover there, and to the mini player.
+
+- **The tap is on the engine thread and only reads.** The output callback does not know it is
+  there, and the null test is run once more with the waveform being asked for throughout. It sits
+  before the volume, so turning the music down does not flatten the picture.
+- **It runs only while it is asked.** The first request allocates about six seconds of history and
+  a second without one frees it. There is nothing to switch off, and so nothing left running by a
+  window that closed without saying so.
+- **The CSP did not move.** A MilkDrop preset is equations, and Butterchurn would compile them with
+  `new Function`, which `script-src 'self'` forbids. `tools/milkdrop-presets.mjs` makes them into
+  functions at build time instead. That turns somebody's preset into shipped code, so each equation
+  is parsed, and one that names anything beyond its own variables, `Math` and Butterchurn's helpers
+  fails the build. It is also why a `.milk` file cannot be loaded from disk.
+- **Neither window pays for it switched off.** The library and each preset are separate chunks,
+  loaded on first use.
+- **It stops when it cannot be seen.** Tauri hides a window without telling the page, so
+  `Visualizer.svelte` asks once a second whether its window is visible. While paused the last frame
+  stands.
+- `stores/visualizer.svelte.ts` says whether it is *really* on: not under reduced motion, not
+  without WebGL 2, not after the driver has taken the context. Whatever gives way to it — the
+  cover, the player's own background — asks that and not the setting.
+
+### The library background
+
+A gradient or a photo behind the library pages, drawn by `LibraryBackground.svelte` inside `<main>`.
+The rail, the title bar and the now-playing bar keep their own backing, so the transparency setting
+still has something to clear.
+
+- **Photos come from two Wikimedia Commons categories that reviewers fill by hand**, concerts and
+  musical instruments. A keyword search returns buildings and paintings for "music".
+- **Nothing is sent unless the wallpaper is chosen.** The `wallpaper` command checks the setting
+  itself. One request lists the photos and is not repeated until all of them have been shown.
+- **The webview never loads the remote picture.** `commons.rs` accepts Wikimedia addresses only,
+  bounds the download, decodes it under the artwork limits and writes its own JPEG to the cache.
+- **The credit is shown in Settings**, with a link to the photo's page. Most licences require it, so a
+  photo with no named author is skipped.
+- Without a connection the last photo stays, and with none yet the gradient stands in.
+
+### The Artists and Genres banners
+
+`LibraryHero.svelte`, above the first row of each list. Rust picks five names at random, those with
+three tracks or more first, and leaves out what a tagger writes when it has nothing to write
+("Unknown genre", "Various Artists"). `stores/heroes.svelte.ts` keeps them until the app closes.
+
+- **The covers are always there.** A photo replaces them once it has loaded, so no connection, no
+  match and a switched-off setting all look the same.
+- **An artist's photo is the one Wikidata names.** The entry must be called exactly what the tag says
+  and carry a MusicBrainz artist ID. Two artists of the same name can still be mistaken for each other.
+- **A genre's photo is of a concert.** `heroes.rs` has a table from the words of a tag to a category on
+  Commons. It shows the kind of concert, not somebody in the library. A tag that fits none is settled
+  without a request.
+- **They slide past by themselves**, seven seconds each. They wait while the pointer or the keyboard is
+  in the banner, while it is out of sight, and once paused; under reduced motion only the dots move it.
+- **Only the one on screen and the next are looked up**, one name at a time, so that a slide arrives
+  with its photo. The `hero_photo` command refuses a name that is not in the library. Wikimedia answers a handful of quick questions with a pause;
+  `commons.rs` is shared with the wallpaper so that a pause holds for both.
+- **Answers are kept for thirty days**, "there is none" included. That nobody answered is not kept.
+
 ### Virtualization
 
 `VirtualList` and `VirtualGrid` share one shape: a window of rows plus overscan in the DOM, a
 spacer carrying the full height so the scrollbar is honest about the list's length, and the
 window positioned with `transform` rather than `top` so scrolling stays on the compositor.
+`VirtualList` can take a `lead` of any height that scrolls away above the first row; it is measured,
+and every conversion between a row and an offset adds it.
 
 Both need fixed geometry, which is why the grid computes its own tile size rather than using
 CSS `auto-fill`: knowing which rows are visible means knowing the row height in script, and

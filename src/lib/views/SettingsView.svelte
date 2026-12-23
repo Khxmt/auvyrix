@@ -10,21 +10,31 @@
    *  itself — as DSP does with ReplayGain — rather than being hidden (which
    *  would leave no sign it is coming) or enabled (which would be a lie). */
 
+  import { LANGUAGES, language, t, tn } from '../i18n/index.svelte';
   import PulseMark from '../PulseMark.svelte';
+  import ViewToggle from '../ViewToggle.svelte';
   import SettingsNavRow from '../settings/SettingsNavRow.svelte';
+  import GeneralPage from './settings/GeneralPage.svelte';
   import LookAndFeelPage from './settings/LookAndFeelPage.svelte';
   import LyricsPage from './settings/LyricsPage.svelte';
   import AudioPage from './settings/AudioPage.svelte';
   import LibraryPage from './settings/LibraryPage.svelte';
   import StreamingPage from './settings/StreamingPage.svelte';
   import DspPage from './settings/DspPage.svelte';
+  import VisualizerPage from './settings/VisualizerPage.svelte';
   import { scanStatusText } from '../ScanStatus.svelte';
+  import { regionName } from '../region';
+  import { clock } from '../stores/clock.svelte';
   import { settings } from '../stores/settings.svelte';
-  import { dsp } from '../stores/dsp.svelte';
+  import { dsp, presetLabel } from '../stores/dsp.svelte';
   import { player } from '../stores/player.svelte';
   import { library } from '../stores/library.svelte';
   import { ui } from '../stores/ui.svelte';
+  import { visualizer } from '../stores/visualizer.svelte';
+  import { presetOr } from '../visualizer/presets';
   import { ipc, IpcUnavailableError, type AppInfo } from '../ipc';
+
+  const card = $derived(settings.settingsView === 'grid');
 
   let info = $state<AppInfo | null>(null);
 
@@ -48,35 +58,56 @@
     mono: 'Mono'
   };
 
-  const THEME_NAMES: Record<string, string> = {
-    dark: 'Dark',
-    light: 'Light',
-    system: 'System'
-  };
+  const THEME_NAMES: Record<string, string> = $derived({
+    dark: t('theme.dark'),
+    light: t('theme.light'),
+    system: t('theme.system')
+  });
+
+  const generalSummary = $derived(
+    [
+      LANGUAGES.find((option) => option.id === language())?.name,
+      regionName(clock.region, language()),
+      settings.nickname
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  );
 
   const lookSummary = $derived.by(() => {
     const parts = [
       SKIN_NAMES[settings.skin] ?? settings.skin,
       THEME_NAMES[settings.theme] ?? settings.theme
     ];
-    if (settings.accent !== null) parts.push('custom accent');
-    if (settings.iconColors) parts.push('coloured icons');
-    if (settings.density === 'compact') parts.push('compact');
-    if (settings.transparency !== 'off') parts.push('transparent');
+    if (settings.accent !== null) parts.push(t('settings.sum.accent'));
+    if (settings.iconColors) parts.push(t('settings.sum.icons'));
+    if (settings.density === 'compact') parts.push(t('settings.sum.compact'));
+    if (settings.transparency !== 'off') parts.push(t('settings.sum.transparent'));
     return parts.join(' · ');
+  });
+
+  /** Where it is actually showing, so a machine that cannot draw it does not
+   *  read as though it were. */
+  const visualizerSummary = $derived.by(() => {
+    const { player: inPlayer, mini, preset, cycle } = settings.visualizer;
+    if (!inPlayer && !mini) return t('common.off');
+    if (settings.reducedMotion) return t('settings.sum.offMotion');
+    if (!visualizer.allowed) return t('settings.sum.noStart');
+    const where = inPlayer && mini ? t('settings.sum.playerMini') : inPlayer ? t('settings.sum.player') : t('settings.sum.mini');
+    return `${where} · ${cycle === 'off' ? presetOr(preset).title : t('settings.sum.changing')}`;
   });
 
   const lyricsSummary = $derived.by(() => {
     const sources = settings.lyricsScanEmbedded && settings.lyricsScanSidecar
-      ? 'Embedded + .lrc'
+      ? t('settings.sum.embeddedLrc')
       : settings.lyricsScanEmbedded
-        ? 'Embedded only'
+        ? t('settings.sum.embeddedOnly')
         : settings.lyricsScanSidecar
           ? '.lrc only'
-          : 'Scanning off';
-    const following = settings.lyricsHighlight ? 'follows the line' : 'no following';
-    const opening = settings.lyricsShowByDefault ? 'opens with player' : 'on request';
-    const search = settings.lyricsAutoSearch ? 'LRCLIB auto-search' : 'local only';
+          : t('settings.sum.scanOff');
+    const following = settings.lyricsHighlight ? t('settings.sum.follows') : t('settings.sum.noFollow');
+    const opening = settings.lyricsShowByDefault ? t('settings.sum.opensPlayer') : t('settings.sum.onRequest');
+    const search = settings.lyricsAutoSearch ? t('settings.sum.autoSearch') : t('settings.sum.localOnly');
     return `${sources} · ${following} · ${opening} · ${search}`;
   });
 
@@ -86,7 +117,7 @@
   const audioSummary = $derived.by(() => {
     const rate = player.deviceRate;
     if (rate === 0) {
-      return settings.exclusive ? 'Exclusive requested · nothing open' : 'Nothing open';
+      return settings.exclusive ? t('settings.sum.exclusiveNone') : t('settings.sum.nothingOpen');
     }
     const khz = rate % 1000 === 0 ? rate / 1000 : (rate / 1000).toFixed(1);
     const mode = player.exclusive ? 'exclusive' : 'shared';
@@ -96,39 +127,37 @@
   /** What the chain is set to, not what it is doing — the player's badge is
    *  the honest account of the consequences. */
   const dspSummary = $derived.by(() => {
-    if (!dsp.enabled) return 'Chain switched out';
+    if (!dsp.enabled) return t('settings.sum.chainOut');
     const parts: string[] = [];
-    if (dsp.eqEnabled) parts.push(dsp.preset ? `EQ · ${dsp.preset}` : 'EQ · custom');
-    if (dsp.toneEnabled && (dsp.bassDb !== 0 || dsp.trebleDb !== 0)) parts.push('tone');
-    if (dsp.limiter) parts.push('limiter');
-    if (dsp.balance !== 0) parts.push('balance');
-    if (dsp.stereoExpand !== 0) parts.push('width');
+    if (dsp.eqEnabled) parts.push(dsp.preset ? `EQ · ${presetLabel(dsp.preset)}` : t('settings.sum.eqCustom'));
+    if (dsp.toneEnabled && (dsp.bassDb !== 0 || dsp.trebleDb !== 0)) parts.push(t('settings.sum.tone'));
+    if (dsp.limiter) parts.push(t('settings.sum.limiter'));
+    if (dsp.balance !== 0) parts.push(t('settings.sum.balance'));
+    if (dsp.stereoExpand !== 0) parts.push(t('settings.sum.width'));
     if (dsp.tempo !== 1) parts.push(`${dsp.tempo.toFixed(2)}x`);
-    if (dsp.crossfadeMs > 0) parts.push(`crossfade ${(dsp.crossfadeMs / 1000).toFixed(0)}s`);
+    if (dsp.crossfadeMs > 0) parts.push(t('settings.sum.crossfade', { seconds: (dsp.crossfadeMs / 1000).toFixed(0) }));
     if (dsp.replayGainMode !== 'off') parts.push(`ReplayGain · ${dsp.replayGainMode}`);
-    return parts.length === 0 ? 'Nothing engaged' : parts.join(' · ');
+    return parts.length === 0 ? t('dsp.nothingEngaged') : parts.join(' · ');
   });
 
   const librarySummary = $derived.by(() => {
     const scanning = scanStatusText(library.scan);
     if (scanning) return scanning;
-    if (settings.folders.length === 0) return 'No music folders yet';
-    if (!library.stats || library.stats.tracks === 0) return 'Nothing indexed yet';
+    if (settings.folders.length === 0) return t('settings.sum.noFolders');
+    if (!library.stats || library.stats.tracks === 0) return t('settings.sum.notIndexed');
     const { tracks, albums } = library.stats;
-    const t = `${tracks} ${tracks === 1 ? 'track' : 'tracks'}`;
-    const a = `${albums} ${albums === 1 ? 'album' : 'albums'}`;
-    return `${t} · ${a}`;
+    return [tn('count.tracks', tracks), tn('count.albums', albums)].join(' · ');
   });
 
-  /** Which streaming placeholder pages the sidebar is showing. Streaming is
-   *  phase 7 and unbuilt, so the shipped answer is "all hidden". */
+  /** Which streaming pages the sidebar is showing. */
   const streamingSummary = $derived.by(() => {
     const visible = [
-      settings.streamingShowRadio ? 'Radio' : null,
-      settings.streamingShowPodcasts ? 'Podcasts' : null,
-      settings.streamingShowServers ? 'Servers' : null
+      settings.streamingShowDiscover ? t('nav.discover') : null,
+      settings.streamingShowRadio ? t('nav.radio') : null,
+      settings.streamingShowPodcasts ? t('nav.podcasts') : null,
+      settings.streamingShowServers ? t('nav.servers') : null
     ].filter((name) => name !== null);
-    return visible.length === 0 ? 'All hidden from sidebar' : visible.join(' · ');
+    return visible.length === 0 ? t('settings.sum.allHidden') : visible.join(' · ');
   });
 
   // The one scan watcher for this whole screen. It is here rather than on the
@@ -146,46 +175,82 @@
     <div class="pane">
       {#if ui.settingsPage === null}
         <header class="head">
-          <h1>Settings</h1>
-          <p>Audio output, library, and appearance.</p>
+          <div>
+            <h1>{t('nav.settings')}</h1>
+            <p>{t('settings.intro')}</p>
+          </div>
+          <ViewToggle
+            value={settings.settingsView}
+            label={t('settings.view')}
+            onChange={(view) => settings.setSettingsView(view)}
+          />
         </header>
 
-        <nav class="categories" aria-label="Settings categories">
+        <nav class="categories" class:grid={card} aria-label={t('settings.categories')}>
           <SettingsNavRow
-            title="Look and Feel"
+            {card}
+            title={t('general.title')}
+            icon="globe"
+            summary={generalSummary}
+            onOpen={() => ui.openSettingsPage('general')}
+          />
+          <SettingsNavRow
+            {card}
+            title={t('look.title')}
             icon="palette"
             summary={lookSummary}
             onOpen={() => ui.openSettingsPage('look')}
           />
           <SettingsNavRow
-            title="Lyrics"
+            {card}
+            title={t('viz.title')}
+            icon="visualizer"
+            summary={visualizerSummary}
+            onOpen={() => ui.openSettingsPage('visualizer')}
+          />
+          <SettingsNavRow
+            {card}
+            title={t('nav.lyrics')}
             icon="lyrics"
             summary={lyricsSummary}
             onOpen={() => ui.openSettingsPage('lyrics')}
           />
           <SettingsNavRow
-            title="Audio"
+            {card}
+            title={t('audio.title')}
             icon="speaker"
             summary={audioSummary}
             onOpen={() => ui.openSettingsPage('audio')}
           />
           <SettingsNavRow
-            title="Library"
+            {card}
+            title={t('nav.library')}
             icon="library"
             summary={librarySummary}
             onOpen={() => ui.openSettingsPage('library')}
           />
           <SettingsNavRow
-            title="Streaming"
+            {card}
+            title={t('nav.streaming')}
             icon="radio"
             summary={streamingSummary}
             onOpen={() => ui.openSettingsPage('streaming')}
           />
           <SettingsNavRow
+            {card}
             title="DSP"
             icon="equalizer"
             summary={dspSummary}
             onOpen={() => ui.openSettingsPage('dsp')}
+          />
+          <!-- The one row that is not a page: the list is a dialog, so that the
+               key for it works from any screen. -->
+          <SettingsNavRow
+            {card}
+            title={t('hotkeys.title')}
+            icon="keyboard"
+            summary={t('settings.sum.hotkeys')}
+            onOpen={() => (ui.hotkeysOpen = true)}
           />
         </nav>
 
@@ -195,10 +260,14 @@
                screen you reach it from. The name is in the line under it. -->
           <span class="mark"><PulseMark size={22} breathing={settings.pulseBreathing} /></span>
           <span>Auvyrix {info?.version ?? ''}</span>
-          <span>GPL-3.0-or-later · an independent clean-room implementation</span>
+          <span>{t('settings.about')}</span>
         </footer>
+      {:else if ui.settingsPage === 'general'}
+        <GeneralPage />
       {:else if ui.settingsPage === 'look'}
         <LookAndFeelPage />
+      {:else if ui.settingsPage === 'visualizer'}
+        <VisualizerPage />
       {:else if ui.settingsPage === 'lyrics'}
         <LyricsPage />
       {:else if ui.settingsPage === 'audio'}
@@ -240,6 +309,10 @@
   }
 
   .head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
     margin-bottom: 2px;
   }
 
@@ -256,6 +329,15 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  /* Three across at full width, which nine of them fill. */
+  .categories.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr));
+    /* Every row as tall as the tallest. */
+    grid-auto-rows: 1fr;
+    gap: 12px;
   }
 
   .about {

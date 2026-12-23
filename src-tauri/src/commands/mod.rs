@@ -10,17 +10,29 @@ use tauri::Manager;
 
 use crate::audio::engine::{Engine, EngineCommand, EngineSnapshot, OutputConfig, PlayState};
 use crate::audio::output::{self as output, DeviceInfo};
-use crate::library::db::{Album, LibraryStats, NamedGroup, Track};
+use crate::commons::Shown;
+use crate::heroes::Heroes;
+use crate::library::db::{Album, Feature, GroupKind, LibraryStats, NamedGroup, Track};
 use crate::library::lyrics::{self, LyricsFetchOutcome, LyricsResult};
 use crate::library::scanner::ScanProgress;
 use crate::library::{self, artwork, db, FolderListing, Library};
+use crate::os::credentials;
 use crate::os::effects::{self, WindowEffectStatus};
 use crate::os::{self, picker, tray};
 use crate::queue::{PlayQueue, QueueItem, QueueSnapshot, RepeatMode};
 use crate::settings::{
-    self, AudioSettings, DspSettings, LyricsSettings, MiniModeId, PlaybackSettings, Settings,
-    StreamingSettings, UiSettings, WindowSettings,
+    self, AudioSettings, BackgroundModeId, BackgroundSettings, DspSettings, GeneralSettings,
+    HeroSettings, LyricsSettings, MiniModeId, PlaybackSettings, Settings, StreamingSettings,
+    UiSettings, VisualizerSettings, WindowSettings,
 };
+use crate::stream;
+use crate::stream::archive::SaveAs;
+use crate::stream::convert::Convert;
+use crate::stream::download::{Added, Download, Downloads, DownloadsState};
+use crate::stream::jamendo::JamendoStatus;
+use crate::stream::opener::Streams;
+use crate::stream::{ShelfId, SourceId, StreamAlbum, StreamItem, StreamPage};
+use crate::wallpaper::Wallpapers;
 
 /// Rows one library *track* query may return. The UI pages; nothing needs 50k
 /// rows in one IPC payload, and serialising that many would jank the bridge.
@@ -225,6 +237,29 @@ pub fn set_window_settings(
     settings::save(&app, &snapshot).map_err(|e| e.to_string())
 }
 
+/// Replace the general settings, persist them, and put the tray menu in the
+/// language they name. The tray is the only text Rust draws.
+#[tauri::command]
+pub fn set_general_settings(
+    general: GeneralSettings,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<(), String> {
+    let general = general.sanitized();
+    let (relabel, snapshot) = {
+        let mut settings = state.lock();
+        let relabel = settings.general.language != general.language;
+        settings.general = general;
+        (relabel, settings.clone())
+    };
+    if relabel {
+        if let Some(engine) = app.try_state::<Engine>() {
+            tray::relabel(&app, &engine.snapshot());
+        }
+    }
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())
+}
+
 /// Replace the lyrics settings and persist them.
 ///
 /// Behaviour rather than appearance — which sources the scan may read — so it
@@ -244,24 +279,467 @@ pub fn set_lyrics_settings(
     settings::save(&app, &snapshot).map_err(|e| e.to_string())
 }
 
-/// Replace the streaming settings and persist them: which of the (phase 7,
-/// still placeholder) streaming pages the sidebar shows. Visibility only —
-/// showing a page puts its placeholder in the rail and streams nothing —
-/// so, like the lyrics setter, it goes through its own handler and touches
-/// no window effect.
-#[tauri::command]
+/// Replace the streaming settings, persist them, and apply the cache limit.
+/// The rest is read where it is used: the sidebar by the webview, and the
+/// preferred file when an album page is opened.
+#[tauri::command(async)]
 pub fn set_streaming_settings(
     streaming: StreamingSettings,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<Settings>>,
+    streams: tauri::State<'_, Arc<Streams>>,
+    downloads: tauri::State<'_, Arc<Downloads>>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    let streaming = streaming.sanitized();
+    streams.cache.set_limit(streaming.cache_limit_bytes());
+    streams.set_prefer(streaming.prefer);
+    let (moved, snapshot) = {
+        let mut settings = state.lock();
+        let moved = settings.streaming.download_folder != streaming.download_folder;
+        settings.streaming = streaming;
+        (moved, settings.clone())
+    };
+
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())?;
+    // Otherwise the folder joins the library with the first track saved in it.
+    if moved && downloads.state().unfinished > 0 {
+        prepare_download_folder(&app, &library, &state)?;
+    }
+    Ok(())
+}
+
+// --- streaming ------------------------------------------------------------
+//
+// Asking a source, which waits on the network: every handler here is async.
+// There is no command to play a stream. Its key goes in a queue item, and the
+// queue commands play it like anything else.
+
+/// Refuse to treat a stream as a file on disk, by name. Without this the
+/// listener would be told that a file is missing.
+fn refuse_stream(path: &str) -> Result<(), String> {
+    if stream::is_stream_key(path) {
+        return Err("This track is streamed. Its tags, cover and lyrics cannot be changed".into());
+    }
+    Ok(())
+}
+
+/// Search one source.
+#[tauri::command(async)]
+pub fn stream_search(
+    source: SourceId,
+    query: String,
+    cursor: Option<String>,
+    streams: tauri::State<'_, Arc<Streams>>,
+) -> Result<StreamPage, String> {
+    let mut page = streams.source(source).search(&query, cursor.as_deref())?;
+    mark_saved(&mut page.items, &streams.library);
+    Ok(page)
+}
+
+fn mark_saved(items: &mut [StreamItem], library: &Library) {
+    for item in items {
+        item.saved = stream::saved::has_album(library, &item.key);
+    }
+}
+
+/// One album or concert, with the file of each track that the settings prefer.
+#[tauri::command(async)]
+pub fn stream_album(
+    key: String,
+    streams: tauri::State<'_, Arc<Streams>>,
+    settings: tauri::State<'_, Mutex<Settings>>,
+) -> Result<StreamAlbum, String> {
+    let prefer = settings.lock().streaming.prefer;
+    Ok(streams.album(&key, prefer)?)
+}
+
+/// What this machine can convert a lossless file to while saving it.
+#[tauri::command(async)]
+pub fn stream_conversions() -> Vec<Convert> {
+    stream::convert::available().to_vec()
+}
+
+/// The cover of an album, as a key into the thumbnail cache, or `None` when it
+/// has no picture. Apart from [`stream_album`] so that the page does not wait
+/// for it. The picture passes the same size and dimension limits as one found
+/// in a file, and the webview is only ever given the key.
+///
+/// Tracks of the album that are already queued get it too.
+#[tauri::command(async)]
+pub fn stream_artwork(
+    key: String,
+    streams: tauri::State<'_, Arc<Streams>>,
+    library: tauri::State<'_, Arc<Library>>,
+    queue: tauri::State<'_, Mutex<PlayQueue>>,
+) -> Result<Option<String>, String> {
+    let picture = streams.source_of(&key)?.cover(&key)?;
+    let cover =
+        picture.and_then(|bytes| artwork::cache_stream_thumbnail(library.cache_dir(), &bytes));
+    if let (Some(cover), Some(item)) = (&cover, stream::album_key(&key)) {
+        queue.lock().set_stream_cover(item.0, item.1, cover);
+    }
+    Ok(cover)
+}
+
+/// One row of the Discover home page. `today` is the date where the listener
+/// is, `2026-12-22`.
+#[tauri::command]
+pub async fn stream_shelf(
+    source: SourceId,
+    shelf: ShelfId,
+    today: String,
+    streams: tauri::State<'_, Arc<Streams>>,
+) -> Result<Vec<StreamItem>, String> {
+    let streams = Arc::clone(&streams);
+    waiting(move || {
+        let mut items = streams.source(source).shelf(shelf, &today)?;
+        mark_saved(&mut items, &streams.library);
+        Ok(items)
+    })
+    .await
+}
+
+/// A small picture for a tile or a row, as a key into the thumbnail cache.
+///
+/// `key` is an album or an artist. When it has no picture of its own,
+/// `fallback` is tried, which for a concert is its artist. `None` when there is
+/// neither. The answer is kept on disk, so a picture is fetched once.
+#[tauri::command]
+pub async fn stream_thumbnail(
+    key: String,
+    fallback: Option<String>,
+    streams: tauri::State<'_, Arc<Streams>>,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Option<String>, String> {
+    let (streams, library) = (Arc::clone(&streams), Arc::clone(&library));
+    waiting(move || {
+        for key in std::iter::once(key).chain(fallback) {
+            if let Some(found) = thumbnail_of(&streams, library.cache_dir(), &key)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    })
+    .await
+}
+
+fn thumbnail_of(streams: &Streams, dir: &Path, key: &str) -> Result<Option<String>, String> {
+    match streams.covers.get(key) {
+        Some(None) => return Ok(None),
+        // The folder is a cache, and may have been emptied since.
+        Some(Some(id)) if artwork::thumbnail_path(dir, &id).is_some() => return Ok(Some(id)),
+        _ => {}
+    }
+    let picture = streams.source_of(key)?.picture(key)?;
+    let found = picture.and_then(|bytes| artwork::cache_stream_thumbnail(dir, &bytes));
+    match stream::album_key(key) {
+        Some((SourceId::Jamendo, _)) => streams.covers.put_for_now(key, found.clone()),
+        _ => streams.covers.put(key, found.clone()),
+    }
+    Ok(found)
+}
+
+/// Run something that waits on a server where waiting holds nothing else up.
+/// A page of pictures is several of these at once, and the threads that
+/// `command(async)` handlers run on are as few as the machine's cores.
+async fn waiting<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
+}
+
+/// Open the page of an album or a track at its source in the default browser.
+///
+/// Takes the key and builds the address here. A command that opened whatever
+/// address it was given would let a page start any program with a URL scheme.
+#[tauri::command]
+pub fn stream_open_page(key: String) -> Result<(), String> {
+    let url = stream::page_url(&key).ok_or("not from a source this version has")?;
+    crate::os::open::open_in_browser(&url)
+}
+
+/// Use another Jamendo client ID, or none. Tries it with one request first, and
+/// keeps it in Windows Credential Manager. There is no command that gives it
+/// back.
+#[tauri::command(async)]
+pub fn jamendo_set_id(
+    id: Option<String>,
+    streams: tauri::State<'_, Arc<Streams>>,
+) -> Result<(), String> {
+    streams.jamendo.set_id(id.as_deref(), |id| credentials::write(credentials::JAMENDO, id))
+}
+
+/// Whether there is a Jamendo client ID, and what is wrong with it.
+#[tauri::command]
+pub fn jamendo_status(streams: tauri::State<'_, Arc<Streams>>) -> JamendoStatus {
+    streams.jamendo.status()
+}
+
+/// Open the site where a Jamendo client ID is made. Takes no address, for the
+/// reason [`stream_open_page`] takes none.
+#[tauri::command]
+pub fn jamendo_open_portal() -> Result<(), String> {
+    crate::os::open::open_in_browser("https://devportal.jamendo.com/")
+}
+
+// --- downloads --------------------------------------------------------------
+//
+// Progress is not polled: `downloads:state` says what moves, and the list is
+// asked for again when that says it has changed.
+
+/// The folder saved tracks go to, as chosen or as given by default.
+pub(crate) fn download_folder(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let chosen = app.state::<Mutex<Settings>>().lock().streaming.download_folder.clone();
+    if !chosen.is_empty() {
+        return Some(PathBuf::from(chosen));
+    }
+    app.path().audio_dir().ok().map(|music| music.join("Auvyrix"))
+}
+
+fn make_download_folder(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let folder = download_folder(app).ok_or("Choose a folder for downloads in Settings first")?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| format!("Could not use '{}': {e}", folder.display()))?;
+    Ok(folder)
+}
+
+/// Make the download folder and put it in the library, if no folder there covers
+/// it. Without that, a saved track would not appear anywhere.
+fn prepare_download_folder(
+    app: &tauri::AppHandle,
+    library: &tauri::State<'_, Arc<Library>>,
+    state: &tauri::State<'_, Mutex<Settings>>,
+) -> Result<(), String> {
+    let folder = make_download_folder(app)?;
+    let configured = state.lock().library.folders.clone();
+    let (added, _) = plan_additions(&configured, std::slice::from_ref(&folder));
+    if !added.is_empty() {
+        commit_additions(&added, app, library, state)?;
+    }
+    Ok(())
+}
+
+/// Save an album, or some `tracks` of it: the source's own files, in `format`
+/// where a track has it, or its lossless files converted to `convert`.
+/// `artwork` is the cover the page shows, for the list to show too.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)] // Five are the request, the rest is state.
+pub fn download_start(
+    album: String,
+    tracks: Option<Vec<String>>,
+    format: Option<String>,
+    convert: Option<Convert>,
+    artwork: Option<String>,
+    app: tauri::AppHandle,
+    downloads: tauri::State<'_, Arc<Downloads>>,
+    library: tauri::State<'_, Arc<Library>>,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<Added, String> {
+    make_download_folder(&app)?;
+    let save_as = SaveAs { format: format.as_deref(), convert };
+    let added = downloads.add(&album, save_as, tracks.as_deref(), artwork)?;
+    // Second, because this may start a scan, and a scan ends by deleting covers
+    // that nothing names. By now the list names this one.
+    prepare_download_folder(&app, &library, &state)?;
+    Ok(added)
+}
+
+#[tauri::command(async)]
+pub fn download_list(downloads: tauri::State<'_, Arc<Downloads>>) -> Vec<Download> {
+    downloads.list()
+}
+
+/// The same as the last `downloads:state` event, for a window that has just
+/// opened.
+#[tauri::command(async)]
+pub fn download_state(downloads: tauri::State<'_, Arc<Downloads>>) -> DownloadsState {
+    downloads.state()
+}
+
+/// Pause some downloads, or all without `ids`.
+#[tauri::command(async)]
+pub fn download_pause(ids: Option<Vec<i64>>, downloads: tauri::State<'_, Arc<Downloads>>) {
+    downloads.pause(ids.as_deref());
+}
+
+/// Carry on with some that are paused or failed, or with all without `ids`.
+#[tauri::command(async)]
+pub fn download_resume(
+    ids: Option<Vec<i64>>,
+    app: tauri::AppHandle,
+    downloads: tauri::State<'_, Arc<Downloads>>,
+    library: tauri::State<'_, Arc<Library>>,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<(), String> {
+    prepare_download_folder(&app, &library, &state)?;
+    downloads.resume(ids.as_deref());
+    Ok(())
+}
+
+/// Stop some downloads and take them off the list. Finished files are kept.
+#[tauri::command(async)]
+pub fn download_remove(ids: Vec<i64>, downloads: tauri::State<'_, Arc<Downloads>>) {
+    downloads.remove(&ids);
+}
+
+/// Take everything that is finished off the list. The files are kept.
+#[tauri::command(async)]
+pub fn download_clear_done(downloads: tauri::State<'_, Arc<Downloads>>) {
+    downloads.clear_done();
+}
+
+/// Where saved tracks go, for the settings page to show.
+#[tauri::command]
+pub fn download_folder_path(app: tauri::AppHandle) -> Option<String> {
+    download_folder(&app).map(|folder| folder.display().to_string())
+}
+
+/// Show the download folder in Explorer.
+#[tauri::command(async)]
+pub fn download_open_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let folder = download_folder(&app).ok_or("There is no folder for downloads")?;
+    crate::os::open::open_folder(&folder)
+}
+
+/// Replace the visualiser settings and persist them. Drawing is the webview's
+/// business, so there is nothing to apply here.
+#[tauri::command]
+pub fn set_visualizer_settings(
+    visualizer: VisualizerSettings,
     app: tauri::AppHandle,
     state: tauri::State<'_, Mutex<Settings>>,
 ) -> Result<(), String> {
     let snapshot = {
         let mut settings = state.lock();
-        settings.streaming = streaming;
+        settings.visualizer = visualizer.sanitized();
         settings.clone()
     };
 
     settings::save(&app, &snapshot).map_err(|e| e.to_string())
+}
+
+/// Replace the settings of the library pages' background and persist them.
+/// Fetches nothing: the webview asks for a photo once it has one to show.
+#[tauri::command]
+pub fn set_background_settings(
+    background: BackgroundSettings,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<(), String> {
+    let snapshot = {
+        let mut settings = state.lock();
+        settings.background = background.sanitized();
+        settings.clone()
+    };
+
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())
+}
+
+/// The photo to show behind the library pages, fetching another when `next`
+/// asks for it or the old one has had its time.
+///
+/// Refused unless the wallpaper is what the listener chose. That is checked
+/// here and not only in the webview, because it is the promise that the other
+/// backgrounds contact nobody.
+#[tauri::command(async)]
+pub fn wallpaper(
+    next: bool,
+    state: tauri::State<'_, Mutex<Settings>>,
+    wallpapers: tauri::State<'_, Wallpapers>,
+) -> Result<Shown, String> {
+    let (mode, change) = {
+        let settings = state.lock();
+        (settings.background.mode, settings.background.change)
+    };
+    if mode != BackgroundModeId::Wallpaper {
+        return Err("The wallpaper is switched off".into());
+    }
+    wallpapers.get(change, next).map_err(|refusal| refusal.reason)
+}
+
+/// Open the page of the photo in use, with its full credit and licence. Takes
+/// no address, for the reason [`stream_open_page`] takes none.
+#[tauri::command(async)]
+pub fn wallpaper_open_page(wallpapers: tauri::State<'_, Wallpapers>) -> Result<(), String> {
+    let page = wallpapers.page().ok_or("There is no wallpaper")?;
+    crate::os::open::open_in_browser(&page)
+}
+
+/// Replace the settings of the banner over the Artists and Genres lists.
+#[tauri::command]
+pub fn set_hero_settings(
+    heroes: HeroSettings,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<Settings>>,
+) -> Result<(), String> {
+    let snapshot = {
+        let mut settings = state.lock();
+        settings.heroes = heroes;
+        settings.clone()
+    };
+
+    settings::save(&app, &snapshot).map_err(|e| e.to_string())
+}
+
+/// A few artists or genres at random to feature, with their covers.
+#[tauri::command(async)]
+pub fn library_features(
+    kind: GroupKind,
+    library: tauri::State<'_, Arc<Library>>,
+) -> Result<Vec<Feature>, String> {
+    library.query(|conn| db::features(conn, kind)).map_err(|e| e.to_string())
+}
+
+/// The photo for a featured artist or genre, or null when there is none.
+///
+/// Refused unless the listener allows it, and for a name the library does not
+/// hold: what leaves here is a name out of the tags and nothing else.
+#[tauri::command(async)]
+pub fn hero_photo(
+    kind: GroupKind,
+    name: String,
+    state: tauri::State<'_, Mutex<Settings>>,
+    library: tauri::State<'_, Arc<Library>>,
+    heroes: tauri::State<'_, Heroes>,
+) -> Result<Option<Shown>, String> {
+    let allowed = state.lock().heroes.may_ask();
+    let known =
+        library.query(|conn| db::has_group(conn, kind, &name)).map_err(|e| e.to_string())?;
+    may_send(allowed, known)?;
+    heroes.photo(kind, &name).map_err(|refusal| refusal.reason)
+}
+
+/// Whether a featured name may leave this machine.
+fn may_send(allowed: bool, known: bool) -> Result<(), String> {
+    match (allowed, known) {
+        (false, _) => Err("Photos from the internet are switched off".into()),
+        (true, false) => Err("That is not in the library".into()),
+        (true, true) => Ok(()),
+    }
+}
+
+/// Open the page of a banner's photo, with its full credit and licence. Takes
+/// no address, for the reason [`stream_open_page`] takes none.
+#[tauri::command(async)]
+pub fn hero_open_page(
+    kind: GroupKind,
+    name: String,
+    heroes: tauri::State<'_, Heroes>,
+) -> Result<(), String> {
+    let page = heroes.page(kind, &name).ok_or("There is no photo")?;
+    crate::os::open::open_in_browser(&page)
+}
+
+/// The waveform being heard: 1024 bytes of the left channel, then 1024 of the
+/// right, silence at 128. Empty while nothing is playing.
+///
+/// Raw bytes rather than JSON, and pulled by whichever window is drawing
+/// rather than pushed to both: it is called once a frame, and only for as long
+/// as there is a frame to draw. `async` to keep that off the main thread.
+#[tauri::command(async)]
+pub fn visualizer_waveform(engine: tauri::State<'_, Engine>) -> tauri::ipc::Response {
+    tauri::ipc::Response::new(engine.waveform().map(|w| w.to_vec()).unwrap_or_default())
 }
 
 /// Scan one audio file for lyrics: its embedded tag and/or a `.lrc` sidecar,
@@ -293,6 +771,16 @@ pub fn lyrics_fetch_and_embed(
     engine: tauri::State<'_, Engine>,
     pending: tauri::State<'_, lyrics::PendingEmbeds>,
 ) -> LyricsFetchOutcome {
+    if stream::is_stream_key(&path) {
+        // Matching reads the file's tags, and there is no file. Asking with
+        // what the key looks like would send LRCLIB nonsense.
+        return LyricsFetchOutcome {
+            status: "not_found".to_string(),
+            result: None,
+            saved: None,
+            retry_after_secs: None,
+        };
+    }
     let settings = state.lock().lyrics;
     if !settings.auto_search {
         return LyricsFetchOutcome {
@@ -413,6 +901,7 @@ fn embedded_or_sidecar(path: &Path) -> EmbeddedLyricsInfo {
 /// like `lyrics_scan`: file I/O, off the main thread.
 #[tauri::command(async)]
 pub fn library_embedded_lyrics(path: String) -> Result<EmbeddedLyricsInfo, String> {
+    refuse_stream(&path)?;
     let path = Path::new(&path);
     if !path.is_file() {
         return Err(format!("'{}' is not a file", path.display()));
@@ -435,6 +924,7 @@ pub fn library_update_embedded_lyrics(
     engine: tauri::State<'_, Engine>,
     pending: tauri::State<'_, lyrics::PendingEmbeds>,
 ) -> Result<EmbeddedLyricsOutcome, String> {
+    refuse_stream(&path)?;
     let file_path = PathBuf::from(&path);
     if !file_path.is_file() {
         return Err(format!("'{}' is not a file", file_path.display()));
@@ -1131,8 +1621,13 @@ pub(crate) fn record_played(app: &tauri::AppHandle, snapshot: &EngineSnapshot) {
     let Some(library) = app.try_state::<Arc<Library>>() else { return };
     let now = now_seconds();
     let duration = if snapshot.duration > 0.0 { snapshot.duration } else { track.duration };
+    // A stream has no library row; its cover is on the queue item it was
+    // played from.
+    let queued = app.try_state::<Mutex<PlayQueue>>().filter(|_| stream::is_stream_key(&track.path));
+    let queued = queued.and_then(|queue| queue.lock().artwork_of(&track.path));
     let result = library.write(|conn| {
-        let artwork_id = db::track_by_path(conn, &track.path)?.and_then(|t| t.artwork_id);
+        let artwork_id =
+            db::track_by_path(conn, &track.path)?.and_then(|t| t.artwork_id).or(queued);
         db::record_recent(
             conn,
             &db::RecentTrack {
@@ -1544,6 +2039,13 @@ pub fn library_genres(
     library.query(|conn| db::genres(conn, limit, offset)).map_err(|e| e.to_string())
 }
 
+/// The release years the library holds, newest first, and `null` last if some
+/// track has none. What the Songs screen's year filter offers.
+#[tauri::command]
+pub fn library_years(library: tauri::State<'_, Arc<Library>>) -> Result<Vec<Option<i64>>, String> {
+    library.query(db::years).map_err(|e| e.to_string())
+}
+
 /// Every track in the library, one page at a time.
 ///
 /// The Songs screen. This one really does page — it is not an aggregate, so an
@@ -1552,17 +2054,21 @@ pub fn library_genres(
 /// error rather than a silent fall back to the default, which would show a
 /// list that looks almost right.
 ///
-/// `genre` and `quality` narrow the list the same way: `quality` chooses
-/// between predicates written in [`db::TrackQuality`], and `genre` is bound as
-/// a parameter. An unknown quality band is refused for the same reason an
+/// `genre`, `quality`, `year` and `added` narrow the list the same way:
+/// `quality` and `added` choose between predicates written in
+/// [`db::TrackQuality`] and [`db::TrackAdded`], and the genre and the year are
+/// bound as parameters. An unknown name is refused for the same reason an
 /// unknown sort is — a filter that silently did nothing would be a screen
 /// claiming to be filtered.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // The arguments are the wire format.
 pub fn library_tracks(
     sort: String,
     desc: Option<bool>,
     genre: Option<String>,
     quality: Option<String>,
+    year: Option<String>,
+    added: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
     library: tauri::State<'_, Arc<Library>>,
@@ -1574,7 +2080,19 @@ pub fn library_tracks(
             db::TrackQuality::parse(name).ok_or_else(|| format!("unknown track quality: {name}"))?
         }
     };
-    let filter = db::TrackFilter { genre, quality };
+    let year = match year.as_deref() {
+        None => db::TrackYear::Any,
+        Some(name) => {
+            db::TrackYear::parse(name).ok_or_else(|| format!("unknown track year: {name}"))?
+        }
+    };
+    let added = match added.as_deref() {
+        None => db::TrackAdded::Any,
+        Some(name) => {
+            db::TrackAdded::parse(name).ok_or_else(|| format!("unknown track age: {name}"))?
+        }
+    };
+    let filter = db::TrackFilter { genre, quality, year, added };
     let (limit, offset) = page(limit, offset);
     library
         .query(|conn| db::tracks(conn, sort, desc.unwrap_or(false), &filter, limit, offset))
@@ -1814,6 +2332,7 @@ pub fn library_track_tags(
     path: String,
     library: tauri::State<'_, Arc<Library>>,
 ) -> Result<TrackTagInfo, String> {
+    refuse_stream(&path)?;
     let path = Path::new(&path);
     if !path.is_file() {
         return Err(format!("'{}' is not a file", path.display()));
@@ -1848,6 +2367,7 @@ pub fn library_update_tags(
     engine: tauri::State<'_, Engine>,
     pending: tauri::State<'_, library::tags::PendingTagWrites>,
 ) -> Result<TrackTagInfo, String> {
+    refuse_stream(&path)?;
     let file_path = PathBuf::from(&path);
     if !file_path.is_file() {
         return Err(format!("'{}' is not a file", file_path.display()));
@@ -2254,6 +2774,7 @@ pub fn library_auto_artwork(
     engine: tauri::State<'_, Engine>,
     pending: tauri::State<'_, library::tags::PendingTagWrites>,
 ) -> Result<AutoArtworkOutcome, String> {
+    refuse_stream(&path)?;
     let file_path = PathBuf::from(&path);
     if !file_path.is_file() {
         return Err(format!("'{}' is not a file", file_path.display()));
@@ -2583,6 +3104,14 @@ fn roots_of(settings: &Settings) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_sent_only_when_allowed_and_out_of_the_library() {
+        assert_eq!(may_send(true, true), Ok(()));
+        for (allowed, known) in [(false, true), (true, false), (false, false)] {
+            assert!(may_send(allowed, known).is_err());
+        }
+    }
 
     /// Adding a folder twice under two spellings used to scan it twice, and
     /// because `tracks.path` is `UNIQUE` under binary collation the second

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { t } from '../i18n/index.svelte';
+
   /** One indicator lamp: a small LED set into the surface beside its switch.
    *
    *  It reports a stage of the chain being in or out. It is never a control —
@@ -55,7 +57,7 @@
   style:--led={color}
   style:--led-size="{size}px"
   role={label ? 'img' : undefined}
-  aria-label={label ? `${label} ${on ? 'on' : 'off'}` : undefined}
+  aria-label={label ? t(on ? 'dsp.isOn' : 'dsp.isOff', { label }) : undefined}
   aria-hidden={label ? undefined : 'true'}
   {title}
 >

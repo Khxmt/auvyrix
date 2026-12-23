@@ -13,6 +13,9 @@
    stylesheet. The exact list a skin may touch is the token contract in
    docs/ui-skins.md.
 
+   `data-input` (mouse | touch) sits beside them and is not chosen: it is what
+   the window is being used with. See stores/input.svelte.ts.
+
    Keep the brand colours in sync with tools/gen_icons.py. */
 
 :root {
@@ -87,6 +90,10 @@
   --text: #f2f5fa;
   --text-muted: #8a93a6;
   --text-faint: #5a6273;
+  /* The same two over the library background (`LibraryBackground.svelte`).
+     Declared here because a token cannot be mixed from its own old value. */
+  --text-muted-backed: #bcc3d0;
+  --text-faint-backed: #9aa3b4;
 
   /* --- lines --- [theme] */
   --border: rgb(255 255 255 / 0.07);
@@ -112,6 +119,15 @@
   --meter-hot: #ffb020;
   --meter-clip: #ff2d3d;
   --meter-off: #0b0e14;
+
+  /* --- CD case --- [theme]
+     `player/CdCase.svelte`. The plastic is dark in both themes, because a
+     jewel case's tray is; what changes is how hard its edges catch the light.
+     The sheen is the light on the disc and the lid, so it is white in both. */
+  --case-plastic: #161a22;
+  --case-plastic-hi: #2b313d;
+  --case-edge: rgb(255 255 255 / 0.22);
+  --case-sheen: rgb(255 255 255 / 0.3);
 
   /* --- radii --- [skin] */
   --r-xs: 4px;
@@ -164,6 +180,11 @@
   --ctl-size-primary: 38px;
   --ctl-radius: var(--r-full);
   --press-scale: 0.92;
+
+  /* The least a control may measure, for the ones that carry a size of their
+     own: `max(26px, var(--hit-min))`. Nothing with a mouse; touch.css raises it
+     for a finger. */
+  --hit-min: 0px;
 
   /* Transport keys stand above their surface and sink into it when pressed.
      `--ctl-depth` is both the travel and the height of the key's edge; face,
@@ -259,6 +280,8 @@
   --text: #0f1420;
   --text-muted: #5b6475;
   --text-faint: #8d95a5;
+  --text-muted-backed: #353d4d;
+  --text-faint-backed: #4f5869;
 
   /* Darker and a touch stronger: the same hue that reads on the dark rail is
      a pastel on white. */
@@ -270,6 +293,11 @@
   --meter-hot: #e08600;
   --meter-clip: #e5091f;
   --meter-off: #d5dae3;
+
+  --case-plastic: #2a303c;
+  --case-plastic-hi: #4a5262;
+  --case-edge: rgb(255 255 255 / 0.4);
+  --case-sheen: rgb(255 255 255 / 0.38);
 
   /* Band colours, deeper step: the dark-theme hues are pastels on white. */
   --band-1: #e11d48;

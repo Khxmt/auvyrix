@@ -14,6 +14,7 @@
    *  with, and says so rather than quietly showing file names as if that were
    *  all these files had. */
 
+  import { t, tn } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import ScanStatus from '../ScanStatus.svelte';
   import TrackList from '../TrackList.svelte';
@@ -203,7 +204,7 @@
       void library.loadFolder(listing.path);
     } catch (e) {
       if (e instanceof IpcUnavailableError) {
-        error = 'Folder browsing needs the desktop app; it is unavailable in a browser.';
+        error = t('folder.needsApp');
       } else {
         error = String(e);
         console.error('list_folder failed', e);
@@ -222,10 +223,10 @@
     try {
       await settings.addFolder(loadedPath);
       await library.loadFolder(loadedPath);
-      toast.success(`Added “${folderName || loadedPath}” to the library — indexing now`);
+      toast.success(t('folder.added', { folder: folderName || loadedPath }));
     } catch (e) {
       if (!(e instanceof IpcUnavailableError)) {
-        const message = `could not add the folder to the library: ${e instanceof Error ? e.message : String(e)}`;
+        const message = t('folder.addFailed', { reason: e instanceof Error ? e.message : String(e) });
         toast.error(message);
         console.error('library_add_folder failed', e);
       }
@@ -300,29 +301,28 @@
 <div class="folder">
   <header class="head">
     <div class="title">
-      <h1>{folderName || 'Folders'}</h1>
+      <h1>{folderName || t('nav.folders')}</h1>
       <p>
         {#if loadedPath}
-          {visible.length} of {entries.length} playable
-          {entries.length === 1 ? 'file' : 'files'}
+          {tn('folder.playable', entries.length, { shown: visible.length })}
           {#if library.folderIndexed && enriched < entries.length}
-            · {enriched} tagged
+            {t('folder.tagged', { count: enriched })}
           {/if}
         {:else}
-          Point Auvyrix at a folder of music.
+          {t('folder.point')}
         {/if}
       </p>
     </div>
   </header>
 
   {#if loadedPath}
-    <nav class="crumbs" aria-label="Folder path">
+    <nav class="crumbs" aria-label={t('folder.path')}>
       <button
         class="up"
         onclick={() => parent && open(parent)}
         disabled={parent === null || loading}
-        aria-label="Go to the parent folder"
-        title="Parent folder"
+        aria-label={t('folder.goParent')}
+        title={t('folder.parent')}
       >
         <Icon name="chevronRight" size={15} />
       </button>
@@ -354,7 +354,7 @@
       placeholder="C:\Users\you\Music"
       spellcheck="false"
       autocomplete="off"
-      aria-label="Folder path"
+      aria-label={t('folder.path')}
     />
     <!-- One button, not two. Enter submits this form by itself — a form whose
          only field is a single text input does, with or without a submit
@@ -366,13 +366,13 @@
          was the one job Open was doing alone. -->
     {#if pickerAvailable}
       <button type="button" class="go" onclick={browse} disabled={picking || loading}>
-        {picking ? 'Choosing…' : loading ? 'Opening…' : 'Browse…'}
+        {picking ? t('folder.choosing') : loading ? t('folder.opening') : t('folder.browse')}
       </button>
     {:else}
       <!-- No shell dialog on this platform: the typed path is the only way in,
            so it keeps a button rather than relying on a key nothing names. -->
       <button type="submit" class="go" disabled={loading || path.trim() === ''}>
-        {loading ? 'Opening…' : 'Open'}
+        {loading ? t('folder.opening') : t('folder.open')}
       </button>
     {/if}
   </form>
@@ -382,7 +382,7 @@
          then the per-user locations, then the drives. Scrolls sideways rather
          than wrapping, so a machine with eight drives costs one row of height
          rather than three. -->
-    <nav class="places" aria-label="Places">
+    <nav class="places" aria-label={t('folder.places')}>
       {#each places as place (place.path)}
         <button
           class="place"
@@ -412,20 +412,19 @@
     <div class="offer">
       <Icon name="album" size={16} />
       <p>
-        This folder is not in your library, so its titles, artists and cover art are unread.
-        Adding it indexes the tags and artwork already inside these files.
+        {t('folder.notInLibrary')}
       </p>
       <button class="add" onclick={addToLibrary} disabled={adding}>
-        {adding ? 'Adding…' : 'Add to library'}
+        {adding ? t('folder.adding') : t('folder.addToLibrary')}
       </button>
     </div>
   {/if}
 
-  <ScanStatus detail="Rows fill in as it runs." />
+  <ScanStatus detail={t('folder.scanDetail')} />
 
   {#if truncated}
     <p class="note">
-      This folder holds more entries than the listing cap; only the first batch is shown.
+      {t('folder.capped')}
     </p>
   {/if}
 
@@ -435,14 +434,15 @@
         <Icon name="search" size={15} />
         <input
           type="text"
+          data-search
           bind:value={ui.query}
-          placeholder="Filter by title, artist or album"
+          placeholder={t('folder.filterHint')}
           spellcheck="false"
           autocomplete="off"
-          aria-label="Filter tracks"
+          aria-label={t('folder.filter')}
         />
         {#if ui.query !== ''}
-          <button class="clear" onclick={() => (ui.query = '')} aria-label="Clear the filter">
+          <button class="clear" onclick={() => (ui.query = '')} aria-label={t('folder.clearFilter')}>
             <Icon name="close" size={14} />
           </button>
         {/if}
@@ -452,15 +452,14 @@
            header does not, which is that there is more below the files. -->
       {#if dirs.length > 0}
         <p class="counts">
-          {dirs.length}
-          {dirs.length === 1 ? 'subfolder' : 'subfolders'}
+          {tn('folder.subfolders', dirs.length)}
         </p>
       {/if}
     </div>
   {/if}
 
   {#if dirs.length > 0}
-    <div class="dirs" aria-label="Subfolders">
+    <div class="dirs" aria-label={t('folder.subfolderList')}>
       {#each dirs as dir (dir.path)}
         <button class="dir" onclick={() => open(dir.path)} disabled={loading}>
           <Icon name="folder" size={15} />
@@ -474,25 +473,25 @@
     {#if visible.length > 0}
       <TrackList
         tracks={visible}
-        source={folderName || loadedPath || 'Folder'}
+        source={folderName || loadedPath || t('folder.source')}
         showArtwork
         showArtist
-        label="Folder tracks"
+        label={t('folder.tracks')}
       />
     {:else if entries.length === 0 && !loading && loadedPath !== null}
       <div class="empty">
         <Icon name="track" size={36} weight={1.4} />
-        <p>No playable files in this folder.</p>
+        <p>{t('folder.empty')}</p>
       </div>
     {:else if entries.length === 0 && !loading}
       <div class="empty">
         <Icon name="folder" size={36} weight={1.4} />
-        <p>No folder open yet. Paste a path above and press Enter.</p>
+        <p>{t('folder.none')}</p>
       </div>
     {:else if visible.length === 0}
       <div class="empty">
         <Icon name="search" size={36} weight={1.4} />
-        <p>Nothing matches “{ui.query}”.</p>
+        <p>{t('common.nothingMatches', { query: ui.query })}</p>
       </div>
     {/if}
   </div>

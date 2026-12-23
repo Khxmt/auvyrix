@@ -6,6 +6,7 @@
    *  would leave no sign that the setting is coming; showing it enabled would
    *  be a lie. */
 
+  import { t } from '../i18n/index.svelte';
   import type { Snippet } from 'svelte';
   import Icon from '../icons/Icon.svelte';
   import type { IconName } from '../icons/paths';
@@ -29,7 +30,7 @@
     <span class="mark"><Icon name={icon} size={17} /></span>
     <h2>{title}</h2>
     {#if planned}
-      <span class="chip">Phase {phase}</span>
+      <span class="chip">{t('settings.phase', { phase: phase ?? 0 })}</span>
     {/if}
   </header>
 

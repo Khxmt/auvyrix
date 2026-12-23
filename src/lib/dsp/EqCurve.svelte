@@ -19,6 +19,7 @@
    *  redrawn curve shows the summed result immediately.
    */
 
+  import { t } from '../i18n/index.svelte';
   import type { CurvePoint } from '../stores/dsp.svelte';
 
   interface Props {
@@ -87,6 +88,8 @@
   // --- dragging ----------------------------------------------------------
 
   let dragging = false;
+  /** The pointer that started the drag. A second finger is not part of it. */
+  let pointer = -1;
 
   function applyDrag(e: PointerEvent) {
     if (!onBandGain) return;
@@ -112,19 +115,20 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (!onBandGain || e.button !== 0) return;
+    if (!onBandGain || dragging || e.button !== 0) return;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     dragging = true;
+    pointer = e.pointerId;
     applyDrag(e);
     e.preventDefault();
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (dragging) applyDrag(e);
+    if (dragging && e.pointerId === pointer) applyDrag(e);
   }
 
   function onPointerUp(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     dragging = false;
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
@@ -140,7 +144,7 @@
   class:draggable={!!onBandGain}
   style:--h="{height}px"
   role="group"
-  aria-label="Equaliser response curve. Drag to set the nearest band's gain; the faders are the keyboard equivalent."
+  aria-label={t('dsp.curve')}
   onpointerdown={onPointerDown}
   onpointermove={onPointerMove}
   onpointerup={onPointerUp}

@@ -1,0 +1,93 @@
+{
+ "metadata": {
+  "identifier": "DOTT2012-08-16.MastrScheopMK41CMC6xtGraceV3SD744T192-24.AudFlac24-48",
+  "addeddate": "2012-09-26 01:09:11",
+  "date": "2012-08-16",
+  "title": "Dead On the Tracks Live at Mexicali Live on 2012-08-16",
+  "creator": "Dead On the Tracks",
+  "mediatype": "etree",
+  "collection": [
+   "DeadOnTheTracks",
+   "etree"
+  ],
+  "type": "sound",
+  "year": "2012",
+  "venue": "Mexicali Live",
+  "coverage": "Teaneck, NJ",
+  "source": "Recorded with a pair of Scheops MK41CMC6XTs. The mics goes  into a Grace Design V3 with the analog to digital converters  turned off. The V3 analog outputs go into a Sound Design 744T's  analog inputs. The Sound Design 744T then records at 24/192. Mics Are set up at the last table furthest from stage in the  middle, 35-40 feet from stage. Mics are XYed at about 40 degrees,  and aimed at the speakers, and about 10 feet high.",
+  "lineage": "This is a copy of the master.  Edited, tracked, fades, and sample rate conversion to 24-48 in  Soundforge 9. Then converted to 24-48 Flac in Media Center 17.",
+  "taper": "Dave",
+  "transferer": "Dave",
+  "runtime": "about 1:19:37",
+  "publicdate": "2012-09-26 04:15:10"
+ },
+ "files": [
+  {
+   "name": "DOTT2012-08-16.MastrScheopMK41CMC6xtGraceV3SD744T192-24.AudFlac24-48.ffp",
+   "source": "derivative",
+   "format": "Flac FingerPrint",
+   "original": [
+    "Dott8-16-2012mastrscheop.01JackStraw.flac",
+    "Dott8-16-2012mastrscheop.02TheLoveEachOther.flac",
+    "Dott8-16-2012mastrscheop.03HeyPockyWay.flac",
+    "Dott8-16-2012mastrscheop.04FoolishHeart.flac",
+    "Dott8-16-2012mastrscheop.05Cassidy.flac",
+    "Dott8-16-2012mastrscheop.06BlackPeter.flac",
+    "Dott8-16-2012mastrscheop.07BeatItOnDownTheLine.flac",
+    "Dott8-16-2012mastrscheop.08CumberlandBlues.flac",
+    "Dott8-16-2012mastrscheop.09TheWheel.flac",
+    "Dott8-16-2012mastrscheop.10LooseLucy.flac",
+    "Dott8-16-2012mastrscheop.11CaseyJones.flac",
+    "Dott8-16-2012mastrscheop.12SugarMagnolia.flac",
+    "Dott8-16-2012mastrscheop.13SunshineDaydream.flac"
+   ],
+   "size": "1013"
+  },
+  {
+   "name": "DOTT8-16-2012MastrScheop.flac24-48.ffp",
+   "source": "original",
+   "format": "Flac FingerPrint",
+   "size": "1058"
+  },
+  {
+   "name": "Dott8-16-2012mastrscheop.01JackStraw.flac",
+   "source": "original",
+   "format": "24bit Flac",
+   "size": "65252976",
+   "length": "336.4",
+   "title": "DOTT8-16-2012MastrScheop.01 Jack Straw",
+   "creator": "Dead On the Tracks",
+   "artist": "Dead On The Tracks",
+   "album": "2012-08-16 - Mexicali Live",
+   "track": "01"
+  },
+  {
+   "name": "Dott8-16-2012mastrscheop.01JackStraw.mp3",
+   "source": "derivative",
+   "format": "VBR MP3",
+   "original": "Dott8-16-2012mastrscheop.01JackStraw.flac",
+   "size": "7906304",
+   "length": "05:36",
+   "title": "DOTT8-16-2012MastrScheop.01 Jack Straw",
+   "creator": "Dead On the Tracks",
+   "album": "2012-08-16 - Mexicali Live",
+   "track": "01",
+   "bitrate": "188"
+  },
+  {
+   "name": "Dott8-16-2012mastrscheop.01JackStraw.ogg",
+   "source": "derivative",
+   "format": "Ogg Vorbis",
+   "original": "Dott8-16-2012mastrscheop.01JackStraw.flac",
+   "size": "3556736",
+   "length": "331.6"
+  },
+  {
+   "name": "Dott8-16-2012mastrscheop.01JackStraw.png",
+   "source": "derivative",
+   "format": "PNG",
+   "original": "Dott8-16-2012mastrscheop.01JackStraw.mp3",
+   "size": "11170"
+  }
+ ]
+}

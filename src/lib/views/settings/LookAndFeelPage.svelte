@@ -6,12 +6,15 @@
    *  them needs a second stylesheet per theme. `docs/ui-skins.md` has the
    *  contract; this screen is just its controls. */
 
+  import { t } from '../../i18n/index.svelte';
   import SettingsPage from '../../settings/SettingsPage.svelte';
   import SettingRow from '../../settings/SettingRow.svelte';
   import SegmentedControl from '../../settings/SegmentedControl.svelte';
   import SkinCard from '../../settings/SkinCard.svelte';
   import ColorField from '../../settings/ColorField.svelte';
   import PulseMark from '../../PulseMark.svelte';
+  import BackgroundRows from './BackgroundRows.svelte';
+  import HeroRows from './HeroRows.svelte';
   import { ACCENT_PRESETS, settings } from '../../stores/settings.svelte';
   import type {
     ArtBackdropId,
@@ -20,6 +23,7 @@
     GradientId,
     MiniModeId,
     MotionId,
+    PlayerArtId,
     QueuePlacementId,
     SeekStyleId,
     SkinId,
@@ -27,82 +31,90 @@
     TransparencyId
   } from '../../stores/settings.svelte';
 
-  const skins: { id: SkinId; name: string; blurb: string }[] = [
+  const skins: { id: SkinId; name: string; blurb: string }[] = $derived([
     {
       id: 'aurora',
       name: 'Aurora',
-      blurb: 'Soft edges, flat surfaces, quiet motion. The default.'
+      blurb: t('look.skin.aurora')
     },
     {
       id: 'deck',
       name: 'Deck',
-      blurb: 'Large artwork and chunky transport, with spring feedback on press.'
+      blurb: t('look.skin.deck')
     },
     {
       id: 'mono',
       name: 'Mono',
-      blurb: 'Square and dense, near-instant. Built for large libraries.'
+      blurb: t('look.skin.mono')
     }
-  ];
+  ]);
 
-  const themes: { value: ThemeId; label: string }[] = [
-    { value: 'dark', label: 'Dark' },
-    { value: 'light', label: 'Light' },
-    { value: 'system', label: 'System' }
-  ];
+  const themes: { value: ThemeId; label: string }[] = $derived([
+    { value: 'dark', label: t('theme.dark') },
+    { value: 'light', label: t('theme.light') },
+    { value: 'system', label: t('theme.system') }
+  ]);
 
-  const gradients: { value: GradientId; label: string }[] = [
-    { value: 'off', label: 'Off' },
-    { value: 'soft', label: 'Soft' },
-    { value: 'vivid', label: 'Vivid' }
-  ];
+  const gradients: { value: GradientId; label: string }[] = $derived([
+    { value: 'off', label: t('common.off') },
+    { value: 'soft', label: t('look.soft') },
+    { value: 'vivid', label: t('look.vivid') }
+  ]);
 
-  const densities: { value: DensityId; label: string }[] = [
-    { value: 'comfortable', label: 'Comfortable' },
-    { value: 'compact', label: 'Compact' }
-  ];
+  const densities: { value: DensityId; label: string }[] = $derived([
+    { value: 'comfortable', label: t('look.comfortable') },
+    { value: 'compact', label: t('look.compact') }
+  ]);
 
-  const motions: { value: MotionId; label: string }[] = [
-    { value: 'full', label: 'Full' },
-    { value: 'reduced', label: 'Reduced' }
-  ];
+  const motions: { value: MotionId; label: string }[] = $derived([
+    { value: 'full', label: t('look.full') },
+    { value: 'reduced', label: t('look.reduced') }
+  ]);
 
-  const transparencies: { value: TransparencyId; label: string }[] = [
-    { value: 'off', label: 'Off' },
-    { value: 'subtle', label: 'Subtle' },
-    { value: 'strong', label: 'Strong' }
-  ];
+  const transparencies: { value: TransparencyId; label: string }[] = $derived([
+    { value: 'off', label: t('common.off') },
+    { value: 'subtle', label: t('look.subtle') },
+    { value: 'strong', label: t('look.strong') }
+  ]);
 
-  const backdrops: { value: ArtBackdropId; label: string }[] = [
-    { value: 'default', label: 'Default' },
-    { value: 'blend', label: 'Blend' }
-  ];
+  const backdrops: { value: ArtBackdropId; label: string }[] = $derived([
+    { value: 'default', label: t('common.default') },
+    { value: 'blend', label: t('look.blend') }
+  ]);
 
-  const seekStyles: { value: SeekStyleId; label: string }[] = [
-    { value: 'default', label: 'Default' },
-    { value: 'line', label: 'Line' },
-    { value: 'pulse', label: 'Pulse' }
-  ];
+  const playerArts: { value: PlayerArtId; label: string }[] = $derived([
+    { value: 'cover', label: t('look.covers') },
+    { value: 'cd', label: t('look.cdCase') }
+  ]);
 
-  const queuePlacements: { value: QueuePlacementId; label: string }[] = [
-    { value: 'under', label: 'Under the artwork' },
-    { value: 'side', label: 'Beside the rail' }
-  ];
+  const seekStyles: { value: SeekStyleId; label: string }[] = $derived([
+    { value: 'default', label: t('common.default') },
+    { value: 'line', label: t('look.line') },
+    { value: 'pulse', label: t('look.pulse') },
+    { value: 'wave', label: t('look.wave') },
+    { value: 'capsule', label: t('look.capsule') },
+    { value: 'segments', label: t('look.segments') }
+  ]);
 
-  const closeActions: { value: CloseActionId; label: string }[] = [
-    { value: 'tray', label: 'Keep playing' },
-    { value: 'quit', label: 'Quit' }
-  ];
+  const queuePlacements: { value: QueuePlacementId; label: string }[] = $derived([
+    { value: 'under', label: t('look.under') },
+    { value: 'side', label: t('look.side') }
+  ]);
+
+  const closeActions: { value: CloseActionId; label: string }[] = $derived([
+    { value: 'tray', label: t('look.keepPlaying') },
+    { value: 'quit', label: t('look.quit') }
+  ]);
 
   /** The sizes, named as the title bar's menu names them. Reported here rather
    *  than offered: the size is chosen by opening one, which is also how you see
    *  what it looks like. */
-  const MINI_LABELS: Record<MiniModeId, string> = {
-    'square-sm': 'Small square · 220 × 220',
-    'square-md': 'Medium square · 320 × 320',
-    footer: 'Footer strip · 420 × 96',
-    'footer-sm': 'Small footer · 280 × 72'
-  };
+  const MINI_LABELS: Record<MiniModeId, string> = $derived({
+    'square-sm': t('look.mini.squareSm'),
+    'square-md': t('look.mini.squareMd'),
+    footer: t('look.mini.footer'),
+    'footer-sm': t('look.mini.footerSm')
+  });
 
   const miniModeLabel = $derived(MINI_LABELS[settings.miniMode]);
 
@@ -126,31 +138,31 @@
    *  refused outright. Reporting the request instead would be the appearance
    *  equivalent of a bit-perfect badge the engine never set. */
   const effectStatus = $derived.by(() => {
-    if (settings.transparency === 'off') return 'Opaque window';
+    if (settings.transparency === 'off') return t('look.effect.opaque');
     const applied = settings.effect?.applied ?? null;
     // Null before the first answer has landed, which is a different thing from
     // a refusal and must not be reported as one.
-    if (settings.effect === null) return 'Asking Windows…';
-    if (applied === null) return 'Not available on this version of Windows';
+    if (settings.effect === null) return t('look.effect.asking');
+    if (applied === null) return t('look.effect.none');
     const names: Record<string, string> = {
-      mica: 'Mica — the desktop wallpaper, tinted',
-      acrylic: 'Acrylic — what is behind the window, blurred',
-      blur: 'Blur — the legacy effect, all this build supports'
+      mica: t('look.effect.mica'),
+      acrylic: t('look.effect.acrylic'),
+      blur: t('look.effect.blur')
     };
     return names[applied] ?? applied;
   });
 </script>
 
 <SettingsPage
-  title="Look and Feel"
-  blurb="Theme sets the colours. Skin sets the shape and the motion. They are independent, so every combination works."
+  title={t('look.title')}
+  blurb={t('look.blurb')}
 >
   <SettingRow
-    label="Skin"
-    description="Control shape, size, elevation, and animation. Each card previews itself."
+    label={t('look.skin')}
+    description={t('look.skinNote')}
     stacked
   >
-    <div class="skins" role="radiogroup" aria-label="Interface skin" bind:this={skinGroup}>
+    <div class="skins" role="radiogroup" aria-label={t('look.skinGroup')} bind:this={skinGroup}>
       {#each skins as skin (skin.id)}
         <SkinCard
           id={skin.id}
@@ -165,9 +177,9 @@
     </div>
   </SettingRow>
 
-  <SettingRow label="Theme" description="System follows the Windows light and dark setting.">
+  <SettingRow label={t('look.theme')} description={t('look.themeNote')}>
     <SegmentedControl
-      label="Theme"
+      label={t('look.theme')}
       value={settings.theme}
       options={themes}
       onChange={(v) => settings.setTheme(v)}
@@ -175,11 +187,11 @@
   </SettingRow>
 
   <SettingRow
-    label="Accent"
-    description="Highlights, the focus ring, selection and the play button. A colour you pick is kept across both themes; the theme default follows the theme."
+    label={t('look.accent')}
+    description={t('look.accentNote')}
   >
     <ColorField
-      label="Accent colour"
+      label={t('look.accentColour')}
       value={settings.accent}
       presets={ACCENT_PRESETS}
       onChange={(accent) => settings.setAccent(accent)}
@@ -187,23 +199,23 @@
   </SettingRow>
 
   <SettingRow
-    label="Icon colours"
-    description="Give every icon in the nav rail and on this screen a colour of its own instead of the one the text around it has. The colour is picked from the icon's name, so each one keeps the same colour between runs — the rail does not reshuffle itself every time you open it. Off leaves the whole interface monochrome but for the accent."
+    label={t('look.icons')}
+    description={t('look.iconsNote')}
   >
     <SegmentedControl
-      label="Icon colours"
+      label={t('look.icons')}
       value={settings.iconColors ? 'on' : 'off'}
       options={[
-        { value: 'off', label: 'Off' },
-        { value: 'on', label: 'On' }
+        { value: 'off', label: t('common.off') },
+        { value: 'on', label: t('common.on') }
       ]}
       onChange={(v) => settings.setIconColors(v === 'on')}
     />
   </SettingRow>
 
   <SettingRow
-    label="Logo breathing"
-    description="Light the pulse mark — in the title bar, on the player, on the mini player and at the foot of this screen — like an RGB LED: it fades up and down through six colours instead of sitting in the accent. Off leaves it still, in the accent you picked. Reduced motion stops it whichever way this is set."
+    label={t('look.breathing')}
+    description={t('look.breathingNote')}
   >
     <!-- The mark itself beside the switch, lit from the same `pulseBreathing`
          the title bar reads: this is the one control on the screen whose effect
@@ -213,11 +225,11 @@
     <div class="preview">
       <PulseMark size={22} breathing={settings.pulseBreathing} />
       <SegmentedControl
-        label="Logo breathing"
+        label={t('look.breathing')}
         value={settings.pulseBreathOff ? 'off' : 'on'}
         options={[
-          { value: 'off', label: 'Off' },
-          { value: 'on', label: 'On' }
+          { value: 'off', label: t('common.off') },
+          { value: 'on', label: t('common.on') }
         ]}
         onChange={(v) => settings.setPulseBreathing(v === 'on')}
       />
@@ -225,20 +237,24 @@
   </SettingRow>
 
   <SettingRow
-    label="UI gradients"
-    description="How far the accent ramps across fills and surfaces. Off makes every accent fill flat."
+    label={t('look.gradients')}
+    description={t('look.gradientsNote')}
   >
     <SegmentedControl
-      label="UI gradients"
+      label={t('look.gradients')}
       value={settings.gradient}
       options={gradients}
       onChange={(v) => settings.setGradient(v)}
     />
   </SettingRow>
 
-  <SettingRow label="Density" description="Tightens rows and controls without changing the skin.">
+  <BackgroundRows />
+
+  <HeroRows />
+
+  <SettingRow label={t('look.density')} description={t('look.densityNote')}>
     <SegmentedControl
-      label="Density"
+      label={t('look.density')}
       value={settings.density}
       options={densities}
       onChange={(v) => settings.setDensity(v)}
@@ -246,11 +262,11 @@
   </SettingRow>
 
   <SettingRow
-    label="Motion"
-    description="Reduced removes transitions. Your system setting already forces this on; choosing Reduced here forces it on regardless."
+    label={t('look.motion')}
+    description={t('look.motionNote')}
   >
     <SegmentedControl
-      label="Motion"
+      label={t('look.motion')}
       value={settings.motion}
       options={motions}
       onChange={(v) => settings.setMotion(v)}
@@ -258,27 +274,27 @@
   </SettingRow>
 
   <SettingRow
-    label="App transparency"
-    description="Let the desktop show through the title bar and the nav rail. The content area stays opaque so track lists stay readable."
+    label={t('look.transparency')}
+    description={t('look.transparencyNote')}
   >
     <SegmentedControl
-      label="App transparency"
+      label={t('look.transparency')}
       value={settings.transparency}
       options={transparencies}
       onChange={(v) => settings.setTransparency(v)}
     />
   </SettingRow>
 
-  <SettingRow label="Window effect" description="What Windows granted, as it reports it.">
+  <SettingRow label={t('look.effect')} description={t('look.effectNote')}>
     <span class="readout">{effectStatus}</span>
   </SettingRow>
 
   <SettingRow
-    label="Album art"
-    description="How the full-screen player is backed. Default keeps the cover on the app surface; Blend bleeds a blurred copy into the background, picking up the gradient above. Blend is how the player ships."
+    label={t('look.art')}
+    description={t('look.artNote')}
   >
     <SegmentedControl
-      label="Album art background"
+      label={t('look.artGroup')}
       value={settings.artBackdrop}
       options={backdrops}
       onChange={(v) => settings.setArtBackdrop(v)}
@@ -286,41 +302,53 @@
   </SettingRow>
 
   <SettingRow
-    label="Cover background"
-    description="Put the playing cover behind the whole window: edge-to-edge and unblurred behind the artwork, fading across the title into a wash of its own colours under the controls, and running on under the title bar and the nav rail. The now-playing bar takes the same colours. Needs Album art set to Blend — that choice is whether the cover reaches the background at all, this one is how far it goes."
+    label={t('look.playerArt')}
+    description={t('look.playerArtNote')}
   >
     <SegmentedControl
-      label="Cover background"
+      label={t('look.playerArt')}
+      value={settings.playerArt}
+      options={playerArts}
+      onChange={(v) => settings.setPlayerArt(v)}
+    />
+  </SettingRow>
+
+  <SettingRow
+    label={t('look.cover')}
+    description={t('look.coverNote')}
+  >
+    <SegmentedControl
+      label={t('look.cover')}
       value={settings.artCoverBg ? 'on' : 'off'}
       options={[
-        { value: 'off', label: 'Off' },
-        { value: 'on', label: 'On' }
+        { value: 'off', label: t('common.off') },
+        { value: 'on', label: t('common.on') }
       ]}
       onChange={(v) => settings.setArtCoverBg(v === 'on')}
     />
   </SettingRow>
 
   <SettingRow
-    label="Artwork carousel"
-    description="The row of covers in the player. Hiding it leaves the cover in the background as the artwork on the screen — the art still changes track when you drag across it. Needs Cover background on; without it there would be no artwork left."
+    label={t('look.carousel')}
+    description={t('look.carouselNote')}
   >
     <SegmentedControl
-      label="Artwork carousel"
+      label={t('look.carousel')}
       value={settings.artHideCarousel ? 'hide' : 'show'}
       options={[
-        { value: 'show', label: 'Show' },
-        { value: 'hide', label: 'Hide' }
+        { value: 'show', label: t('common.show') },
+        { value: 'hide', label: t('common.hide') }
       ]}
       onChange={(v) => settings.setArtHideCarousel(v === 'hide')}
     />
   </SettingRow>
 
   <SettingRow
-    label="Seek bar"
-    description="Default is a rail with a round handle. Line swaps the handle for a thin marker across the rail. Pulse draws the part already played as an ECG trace that scrolls while the track runs. All three hide the handle until you point at them or take hold."
+    label={t('look.seek')}
+    description={t('look.seekNote')}
   >
     <SegmentedControl
-      label="Seek bar"
+      label={t('look.seek')}
       value={settings.seekStyle}
       options={seekStyles}
       onChange={(v) => settings.setSeekStyle(v)}
@@ -328,26 +356,26 @@
   </SettingRow>
 
   <SettingRow
-    label="Queue pane"
-    description="Give the player a collapsible list of what is queued: title, artist, album, year and length, as text in columns, under the artwork. Off takes the key out of the player's header too — this is whether the deck has a list in it at all, not whether the list is open. Q opens and closes it while the player is up."
+    label={t('look.queue')}
+    description={t('look.queueNote')}
   >
     <SegmentedControl
-      label="Queue pane"
+      label={t('look.queue')}
       value={settings.playerQueuePane ? 'on' : 'off'}
       options={[
-        { value: 'off', label: 'Off' },
-        { value: 'on', label: 'On' }
+        { value: 'off', label: t('common.off') },
+        { value: 'on', label: t('common.on') }
       ]}
       onChange={(v) => settings.setPlayerQueuePane(v === 'on')}
     />
   </SettingRow>
 
   <SettingRow
-    label="Queue pane position"
-    description="Where that pane sits. Under the artwork is a wide band across the deck, with every column. Beside the rail stands it on end down the left edge of the player, flush against the nav rail, and the artwork and controls move over to make room — the pane then drops the columns it has no width for, year first. Needs the Queue pane on. A window too narrow to hold both lays the pane back under the artwork until there is room."
+    label={t('look.queuePlace')}
+    description={t('look.queuePlaceNote')}
   >
     <SegmentedControl
-      label="Queue pane position"
+      label={t('look.queuePlace')}
       value={settings.queuePanePlacement}
       options={queuePlacements}
       onChange={(v) => settings.setQueuePanePlacement(v)}
@@ -355,27 +383,27 @@
   </SettingRow>
 
   <SettingRow
-    label="Spinning disc"
-    description="Draw the now-playing bar's cover as a disc that turns slowly while the track plays, and stops where it was when you pause. The player's own artwork is unaffected."
+    label={t('look.disc')}
+    description={t('look.discNote')}
   >
     <SegmentedControl
-      label="Spinning disc"
+      label={t('look.disc')}
       value={settings.footerArtDisc ? 'on' : 'off'}
       options={[
-        { value: 'off', label: 'Off' },
-        { value: 'on', label: 'On' }
+        { value: 'off', label: t('common.off') },
+        { value: 'on', label: t('common.on') }
       ]}
       onChange={(v) => settings.setFooterArtDisc(v === 'on')}
     />
   </SettingRow>
 
   <SettingRow
-    label="Closing the window"
-    description="What the X does. Keep playing hides every window and leaves Auvyrix in the notification area with the music still running; the tray icon is the way back, and its menu has Quit. Ctrl+Q quits either way. This covers Alt+F4 and a close from the taskbar too, not only the button."
+    label={t('look.closing')}
+    description={t('look.closingNote')}
   >
     {#if settings.trayAvailable}
       <SegmentedControl
-        label="Closing the window"
+        label={t('look.closing')}
         value={settings.closeAction}
         options={closeActions}
         onChange={(v) => settings.setCloseAction(v)}
@@ -386,13 +414,13 @@
            close button quits whatever the stored setting says — and the Rust
            side enforces that, not this screen. The same rule as the window
            effect above: say what was granted. -->
-      <span class="readout">No tray icon — closing quits</span>
+      <span class="readout">{t('look.noTray')}</span>
     {/if}
   </SettingRow>
 
   <SettingRow
-    label="Mini player"
-    description="The size the title bar's mini-player button opens, and the one its menu shows ticked. Chosen from that menu or from the tray; it is remembered, along with where you leave the window on screen."
+    label={t('settings.sum.mini')}
+    description={t('look.miniNote')}
   >
     <span class="readout">{miniModeLabel}</span>
   </SettingRow>

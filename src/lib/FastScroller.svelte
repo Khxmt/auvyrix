@@ -9,6 +9,7 @@
    *  Only letters that have rows are offered — see `letters.ts`. A strip that
    *  lets you press `Q` on a library with no Q is a strip that lies. */
 
+  import { t } from './i18n/index.svelte';
   import type { LetterStop } from './letters';
 
   interface Props {
@@ -23,6 +24,8 @@
 
   let strip = $state<HTMLDivElement | undefined>();
   let dragging = $state(false);
+  /** The pointer that started the drag. A second finger is not part of it. */
+  let pointer = -1;
   /** The letter the pointer is over mid-drag, which leads the list by a frame
    *  and is what the enlarged label shows. */
   let hovered = $state<string | null>(null);
@@ -47,20 +50,21 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (e.button !== 0 || stops.length === 0) return;
+    if (dragging || e.button !== 0 || stops.length === 0) return;
     strip?.setPointerCapture(e.pointerId);
+    pointer = e.pointerId;
     dragging = true;
     pick(e.clientY);
     e.preventDefault();
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     pick(e.clientY);
   }
 
   function onPointerUp(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     strip?.releasePointerCapture(e.pointerId);
     dragging = false;
     hovered = null;
@@ -110,7 +114,7 @@
     onkeydown={onKeyDown}
     role="slider"
     aria-orientation="vertical"
-    aria-label="Jump to letter"
+    aria-label={t('list.jumpToLetter')}
     aria-valuemin={0}
     aria-valuemax={stops.length - 1}
     aria-valuenow={activeIndex}
@@ -133,7 +137,7 @@
     justify-content: center;
     align-items: center;
     gap: 1px;
-    width: 22px;
+    width: max(22px, min(32px, var(--hit-min)));
     padding-block: 6px;
     border-radius: var(--r-full);
     /* The strip is a pointer target over its whole height, so a drag anywhere

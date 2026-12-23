@@ -1,0 +1,10 @@
+{
+ "headers": {
+  "status": "failed",
+  "code": 3,
+  "error_message": "Jamendo Api Type Error: Parameter 'id' accept only Integer >= 0 values. 'string' was given (abc)",
+  "warnings": "",
+  "results_count": 0
+ },
+ "results": []
+}

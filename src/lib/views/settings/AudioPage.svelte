@@ -4,6 +4,7 @@
    *  The output status is reported by the engine, never derived here. Exclusive
    *  mode alone is not bit-perfect — see the blurb and `docs/architecture.md`. */
 
+  import { t } from '../../i18n/index.svelte';
   import SettingsPage from '../../settings/SettingsPage.svelte';
   import SettingRow from '../../settings/SettingRow.svelte';
   import SegmentedControl from '../../settings/SegmentedControl.svelte';
@@ -37,13 +38,13 @@
   );
 
   const deviceOptions = $derived([
-    { value: DEFAULT_DEVICE, label: 'System default' },
+    { value: DEFAULT_DEVICE, label: t('audio.systemDefault') },
     ...devices.map((d) => ({
       value: d.id,
-      label: d.is_default ? `${d.name} (default)` : d.name
+      label: d.is_default ? t('audio.isDefault', { name: d.name }) : d.name
     })),
     ...(missingDevice !== null
-      ? [{ value: missingDevice, label: `${missingDevice} (not connected)` }]
+      ? [{ value: missingDevice, label: t('audio.missing', { name: missingDevice }) }]
       : [])
   ]);
 
@@ -66,26 +67,26 @@
    *  is the one the engine reports back. */
   const outputStatus = $derived.by(() => {
     const rate = player.deviceRate;
-    if (rate === 0) return 'Nothing open';
+    if (rate === 0) return t('settings.sum.nothingOpen');
     const khz = rate % 1000 === 0 ? rate / 1000 : (rate / 1000).toFixed(1);
     const bits = player.deviceBits > 0 ? `${player.deviceBits}-bit ` : '';
     const mode = player.exclusive ? 'exclusive' : 'shared';
-    return `${khz} kHz · ${bits}${mode} · ${player.bitPerfect ? 'bit-perfect' : 'not bit-perfect'}`;
+    return `${khz} kHz · ${bits}${mode} · ${player.bitPerfect ? 'bit-perfect' : t('audio.notBitPerfect')}`;
   });
 </script>
 
 <SettingsPage
-  title="Audio"
-  blurb="Output device and the bit-perfect path. Exclusive mode alone is not bit-perfect: it also needs the DSP chain fully bypassed and the device accepting the source's exact rate and depth."
+  title={t('audio.title')}
+  blurb={t('audio.blurb')}
 >
   <SettingRow
-    label="Output device"
+    label={t('audio.device')}
     description={advertisedRates
-      ? `WASAPI endpoint used for playback. Advertises ${advertisedRates} kHz.`
-      : 'WASAPI endpoint used for playback.'}
+      ? t('audio.deviceRates', { rates: advertisedRates })
+      : t('audio.deviceNote')}
   >
     <Select
-      label="Output device"
+      label={t('audio.device')}
       value={settings.deviceId ?? DEFAULT_DEVICE}
       options={deviceOptions}
       onChange={(id) => settings.setDevice(id === DEFAULT_DEVICE ? null : id)}
@@ -93,33 +94,33 @@
   </SettingRow>
 
   <SettingRow
-    label="Exclusive mode"
-    description="Take the device, bypassing the Windows mixer. Other applications lose audio while a track plays."
+    label={t('audio.exclusive')}
+    description={t('audio.exclusiveNote')}
   >
     <SegmentedControl
-      label="Exclusive mode"
+      label={t('audio.exclusive')}
       value={settings.exclusive ? 'on' : 'off'}
       options={[
-        { value: 'off', label: 'Off' },
-        { value: 'on', label: 'On' }
+        { value: 'off', label: t('common.off') },
+        { value: 'on', label: t('common.on') }
       ]}
       onChange={(v) => settings.setExclusive(v === 'on')}
     />
   </SettingRow>
 
   <SettingRow
-    label="Buffer size"
-    description="Exclusive-mode device period. Shorter is tighter; too short for the device underruns. Shared mode ignores it — there the mixer sets the period."
+    label={t('audio.buffer')}
+    description={t('audio.bufferNote')}
   >
     <SegmentedControl
-      label="Buffer size"
+      label={t('audio.buffer')}
       value={String(settings.bufferMs)}
       options={bufferOptions}
       onChange={(ms) => settings.setBufferMs(Number(ms))}
     />
   </SettingRow>
 
-  <SettingRow label="Output status" description="What the engine opened, as it reports it.">
+  <SettingRow label={t('audio.status')} description={t('audio.statusNote')}>
     <span class="readout" class:bitperfect={player.bitPerfect}>{outputStatus}</span>
   </SettingRow>
 </SettingsPage>

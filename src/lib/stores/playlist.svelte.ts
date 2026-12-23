@@ -20,6 +20,7 @@
  *  still renders the list that was clicked — presentation only, the same
  *  rule the rest of the frontend follows. */
 
+import { t } from '../i18n/index.svelte';
 import { ipc, IpcUnavailableError, type LibraryTrack, type QueueItem, type QueueSnapshot } from '../ipc';
 import type { RepeatMode } from './player.svelte';
 
@@ -31,6 +32,15 @@ const LIBRARY_SHUFFLE_ROWS = 2000;
 /** One playable row. The queue's own item type, re-exported under the name
  *  the views already use. */
 export type PlaylistItem = QueueItem;
+
+/** What a repeat mode is called, on its button and in its toast. */
+export function repeatLabel(mode: RepeatMode): string {
+  return mode === 'one'
+    ? t('repeat.song')
+    : mode === 'all'
+      ? t('repeat.category')
+      : t('repeat.off');
+}
 
 /** A scanned track as a playable row. */
 export function itemOfTrack(track: LibraryTrack): PlaylistItem {
@@ -44,9 +54,14 @@ export function itemOfTrack(track: LibraryTrack): PlaylistItem {
 }
 
 /** Run a queue command and mirror its answer. Real failures are logged; the
- *  one that means "no Tauri here" is swallowed, like everywhere else. */
-function run(what: string, promise: Promise<QueueSnapshot>, store: PlaylistState) {
-  promise
+ *  one that means "no Tauri here" is swallowed, like everywhere else. Settles
+ *  once the mirror is up to date, and never rejects. */
+function run(
+  what: string,
+  promise: Promise<QueueSnapshot>,
+  store: PlaylistState
+): Promise<void> {
+  return promise
     .then((snapshot) => store.apply(snapshot))
     .catch((e) => {
       if (!(e instanceof IpcUnavailableError)) console.error(`${what} failed`, e);
@@ -169,11 +184,11 @@ class PlaylistState {
   }
 
   setRepeat(mode: RepeatMode) {
-    run('queue_set_repeat', ipc.queueSetRepeat(mode), this);
+    return run('queue_set_repeat', ipc.queueSetRepeat(mode), this);
   }
 
   setShuffle(on: boolean) {
-    run('queue_set_shuffle', ipc.queueSetShuffle(on), this);
+    return run('queue_set_shuffle', ipc.queueSetShuffle(on), this);
   }
 
   /** Replace the queue with a random run drawn from the whole library and
@@ -185,7 +200,7 @@ class PlaylistState {
     try {
       const rows = await ipc.randomTracks(LIBRARY_SHUFFLE_ROWS);
       if (rows.length === 0) return 'empty';
-      this.apply(await ipc.queuePlayList('Library shuffle', rows.map(itemOfTrack), 0, true));
+      this.apply(await ipc.queuePlayList(t('shuffle.library'), rows.map(itemOfTrack), 0, true));
       return 'ok';
     } catch (e) {
       if (e instanceof IpcUnavailableError) return 'unavailable';

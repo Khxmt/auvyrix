@@ -14,6 +14,7 @@
  *  are per album, artist or genre and are bounded by the same cap the bridge
  *  imposes. */
 
+import { t } from '../i18n/index.svelte';
 import { ipc, IpcUnavailableError, type DuplicateGroup, type RemoveReport } from '../ipc';
 import type { Album, LibraryStats, LibraryTrack, NamedGroup, ScanProgress } from '../ipc';
 import { forgetArtwork } from '../artwork';
@@ -63,7 +64,7 @@ const SCAN_IDLE_POLL_MS = 1000;
 const SEARCH_DEBOUNCE_MS = 180;
 
 /** The browse lists, each loaded whole and cached. */
-export type BrowseList = 'albums' | 'artists' | 'genres' | 'songs';
+export type BrowseList = 'albums' | 'artists' | 'genres' | 'years' | 'songs';
 
 /** How the Songs list is ordered. Mirrors `db::TrackSort` on the Rust side,
  *  which owns the actual `ORDER BY`; this is only the name sent over. */
@@ -73,6 +74,14 @@ export type SongSort = 'title' | 'artist' | 'album' | 'added' | 'duration';
  *  `db::TrackQuality`, which owns the predicates — `hires` in particular is
  *  the engine's definition of beyond-CD, not one restated here. */
 export type SongQuality = 'any' | 'lossless' | 'hires' | 'lossy';
+
+/** Release year the Songs list can be narrowed to: `none` is the songs whose
+ *  file declares no year. Mirrors `db::TrackYear`. */
+export type SongYear = 'any' | 'none' | `${number}`;
+
+/** How lately a song joined the library: a day, 7, 30 or 90 of them. Mirrors
+ *  `db::TrackAdded`, which owns the lengths. */
+export type SongAdded = 'any' | 'day' | 'week' | 'month' | 'quarter';
 
 /** What the user has drilled into, if anything.
  *
@@ -105,6 +114,9 @@ class LibraryState {
   albums = $state<Album[]>([]);
   artists = $state<NamedGroup[]>([]);
   genres = $state<NamedGroup[]>([]);
+  /** Release years in the library, newest first, then null if any song has
+   *  none. */
+  years = $state<(number | null)[]>([]);
 
   /** Every track in the library, for the Songs screen. Unlike the three
    *  aggregates this one streams: pages are appended as they arrive, so a
@@ -116,11 +128,18 @@ class LibraryState {
   songGenre = $state('');
   /** Format band the Songs list is narrowed to. */
   songQuality = $state<SongQuality>('any');
+  songYear = $state<SongYear>('any');
+  songAdded = $state<SongAdded>('any');
   /** True when Songs stopped at [`MAX_SONG_ROWS`] rather than at the end. */
   songsTruncated = $state(false);
   /** Whether Songs is showing less than the whole library, so a view can tell
    *  "no songs match" apart from "no songs indexed". */
-  readonly songsFiltered = $derived(this.songGenre !== '' || this.songQuality !== 'any');
+  readonly songsFiltered = $derived(
+    this.songGenre !== '' ||
+      this.songQuality !== 'any' ||
+      this.songYear !== 'any' ||
+      this.songAdded !== 'any'
+  );
 
   /** Detected duplicate groups, one row per copy with the best flagged `keep`.
    *  Empty until the user asks for them, and cleared on every rescan. */
@@ -361,6 +380,7 @@ class LibraryState {
     if (this.requested.has('albums')) void this.ensureAlbums(true);
     if (this.requested.has('artists')) void this.ensureArtists(true);
     if (this.requested.has('genres')) void this.ensureGenres(true);
+    if (this.requested.has('years')) void this.ensureYears(true);
     if (this.requested.has('songs')) void this.ensureSongs(true);
     // `loadSelection`, not `openSelection`: a reload is not a navigation and
     // must leave the trail that Back walks alone.
@@ -406,6 +426,17 @@ class LibraryState {
     );
   }
 
+  async ensureYears(force = false) {
+    if (!this.claim('years', force)) return;
+    await this.load(
+      'years',
+      () => ipc.years(),
+      (rows) => {
+        this.years = rows;
+      }
+    );
+  }
+
   /** Load the Songs list under the current sort. */
   async ensureSongs(force = false) {
     if (!this.claim('songs', force)) return;
@@ -413,17 +444,22 @@ class LibraryState {
     const desc = this.songsDesc;
     const genre = this.songGenre;
     const quality = this.songQuality;
+    const year = this.songYear;
+    const added = this.songAdded;
     this.songsTruncated = false;
     await this.load(
       'songs',
-      (limit, offset) => ipc.tracksPage({ sort, desc, genre, quality, limit, offset }),
+      (limit, offset) =>
+        ipc.tracksPage({ sort, desc, genre, quality, year, added, limit, offset }),
       (rows) => {
         // A sort or filter change while this was in flight owns the list now.
         const stale =
           this.songSort !== sort ||
           this.songsDesc !== desc ||
           this.songGenre !== genre ||
-          this.songQuality !== quality;
+          this.songQuality !== quality ||
+          this.songYear !== year ||
+          this.songAdded !== added;
         if (stale) return;
         this.songs = rows;
         this.songsTruncated = rows.length >= MAX_SONG_ROWS;
@@ -467,12 +503,36 @@ class LibraryState {
     this.reloadSongs();
   }
 
+  /** Narrow Songs to one release year, or to the songs without one. */
+  setSongYear(year: SongYear) {
+    if (this.songYear === year) return;
+    this.songYear = year;
+    this.reloadSongs();
+  }
+
+  /** Narrow Songs to what joined the library lately.
+   *
+   *  Turning it on also sorts by date, newest first: after a first scan that is
+   *  the whole library, and in title order nothing about it would look recent.
+   *  Any other sort can be picked afterwards and stays. */
+  setSongAdded(added: SongAdded) {
+    if (this.songAdded === added) return;
+    if (this.songAdded === 'any') {
+      this.songSort = 'added';
+      this.songsDesc = true;
+    }
+    this.songAdded = added;
+    this.reloadSongs();
+  }
+
   /** Drop every Songs filter. The sort is a view of the list rather than a
    *  narrowing of it, so it is left alone. */
   clearSongFilters() {
     if (!this.songsFiltered) return;
     this.songGenre = '';
     this.songQuality = 'any';
+    this.songYear = 'any';
+    this.songAdded = 'any';
     this.reloadSongs();
   }
 
@@ -585,7 +645,7 @@ class LibraryState {
       }
     } catch (e) {
       if (e instanceof IpcUnavailableError) {
-        this.setError(list, 'The library needs the desktop app; it is unavailable in a browser.');
+        this.setError(list, t('library.needsApp'));
       } else {
         this.setError(list, String(e));
         console.error(`library ${list} failed`, e);
@@ -660,7 +720,8 @@ class LibraryState {
     }
   }
 
-  private fetchTracks(selection: Selection): Promise<LibraryTrack[]> {
+  /** The tracks a selection stands for, up to the bridge's cap. */
+  fetchTracks(selection: Selection): Promise<LibraryTrack[]> {
     switch (selection.kind) {
       case 'album':
         return ipc.albumTracks(selection.album, selection.artist, TRACK_CAP);
@@ -809,6 +870,8 @@ class LibraryState {
         this.hits = swap(this.hits);
         this.folderRows = swap(this.folderRows);
         if (this.nowPlayingPath === path) this.nowPlaying = fresh;
+        // The edit may have brought in a year, or taken the last song of one.
+        if (this.requested.has('years')) void this.ensureYears(true);
       })
       .catch(ignoreOutsideTauri('library_track'));
   }

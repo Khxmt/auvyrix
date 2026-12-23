@@ -252,6 +252,14 @@ impl Library {
         Ok(())
     }
 
+    /// Scan the roots the library was last given.
+    pub fn rescan(self: &Arc<Self>) {
+        let roots = self.desired_roots.lock().clone();
+        if let Err(e) = self.start_scan(roots) {
+            tracing::debug!(reason = %e, "no rescan");
+        }
+    }
+
     /// The scan worker: one connection, then as many passes over
     /// `desired_roots` as were asked for while the previous pass ran.
     fn scan_worker(self: &Arc<Self>) {

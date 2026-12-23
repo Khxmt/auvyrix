@@ -17,6 +17,9 @@ All six are set on `<html>` by `settings.apply()` in `src/lib/stores/settings.sv
 `system` is a theme *preference*, not a value: it resolves to `dark` or `light` before it
 reaches the DOM.
 
+`data-input` (`mouse`, `touch`) sits beside them and is not an axis: nobody chooses it. It says
+what the window is being used with, and `src/lib/stores/input.svelte.ts` writes it.
+
 A seventh choice, the **accent**, is not an axis: it is a continuous value, so no attribute can
 carry it and no stylesheet can match it. `apply()` writes it as an inline custom property on
 `<html>` — `--accent`, a lightened `--accent-alt`, and an `--on-accent` computed for contrast —
@@ -74,6 +77,7 @@ is a bug, not a feature — it will look right in dark mode and wrong in light.
 | Control depth | `--ctl-depth` `--ctl-face` `--ctl-rim` `--ctl-lift` |
 | Rows | `--row-h` |
 | Density | the same tokens again, under `[data-skin="x"][data-density="compact"]` |
+| Touch | the same tokens again, under `[data-skin="x"][data-input="touch"]`, **after** compact |
 | Artwork | `--art-size-bar` `--art-radius` `--art-tile-min` |
 | Slider | `--slider-h` `--slider-thumb` |
 | Composed | `--skin-ctl-bg` `--skin-ctl-bg-active` |
@@ -125,6 +129,25 @@ It is not a shared multiplier for two reasons. A custom property cannot referenc
 `--ctl-size: calc(var(--ctl-size) - 4px)` is a cycle and resolves to nothing. And a uniform scale
 factor would leave `mono` cramped below usable hit targets while barely touching `deck`. Real
 numbers per skin are more lines and a better result.
+
+## Touch is another set of numbers
+
+Under a finger each skin declares its rows and controls again, for the reason compact is declared
+per skin. The block ties with compact on specificity and has to win, so it comes last in the file:
+no density is small enough to matter when the target is a fingertip. No row or main control goes
+below 40px.
+
+| Token | `aurora` | `deck` | `mono` |
+|---|---|---|---|
+| `--row-h` | 48 | 54 | 44 |
+| `--ctl-size` | 44 | 46 | 40 |
+| `--ctl-size-sm` | 40 | 42 | 40 |
+| `--ctl-size-primary` | 48 | 56 | 44 |
+| `--slider-thumb` | 18 | 20 | 16 |
+
+A control with a size of its own takes `max(26px, var(--hit-min))`. `--hit-min` is 0 with a mouse
+and 40px under a finger, and is not a skin's to change. The mini player's strips are the exception:
+they are too small for 40px keys, and stop at 29 to 40.
 
 ## The three skins
 

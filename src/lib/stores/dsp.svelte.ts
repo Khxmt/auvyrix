@@ -15,6 +15,7 @@
  *  presentation only — see {@link curvePoints}.
  */
 
+import { t, type MessageKey } from '../i18n/index.svelte';
 import {
   ipc,
   IpcUnavailableError,
@@ -41,9 +42,9 @@ export const MIN_BAND_Q = 0.2;
 export const MAX_BAND_Q = 18;
 
 /** The EQ modes the panel offers. */
-export const EQ_MODES: { id: EqMode; label: string }[] = [
-  { id: 'graphic', label: 'Graphic' },
-  { id: 'parametric', label: 'Parametric' }
+export const EQ_MODES: { id: EqMode; label: MessageKey }[] = [
+  { id: 'graphic', label: 'dsp.graphic' },
+  { id: 'parametric', label: 'dsp.parametric' }
 ];
 
 /** A band centre as the panel writes it: `220`, `1.2K`, `16K`. */
@@ -79,10 +80,10 @@ export const MAX_REPLAY_GAIN_PREAMP_DB = 12;
 
 /** The ReplayGain modes the panel offers, in signal terms: off, the track's
  *  own declared gain, or its album's. */
-export const REPLAY_GAIN_MODES: { id: ReplayGainMode; label: string }[] = [
-  { id: 'off', label: 'Off' },
-  { id: 'track', label: 'Track' },
-  { id: 'album', label: 'Album' }
+export const REPLAY_GAIN_MODES: { id: ReplayGainMode; label: MessageKey }[] = [
+  { id: 'off', label: 'common.off' },
+  { id: 'track', label: 'field.track' },
+  { id: 'album', label: 'field.album' }
 ];
 
 /** A named curve. The gains are this project's own, chosen by ear against the
@@ -92,26 +93,34 @@ export const REPLAY_GAIN_MODES: { id: ReplayGainMode; label: string }[] = [
  *  Each carries a preamp that takes back roughly half of whatever it boosts,
  *  so switching presets does not also change how loud the music is. */
 export interface EqPreset {
+  /** Identifies the curve. Shown through `label`. */
   name: string;
+  label: MessageKey;
   preamp: number;
   bands: number[];
 }
 
 export const EQ_PRESETS: EqPreset[] = [
-  { name: 'Flat', preamp: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
-  { name: 'Acoustic', preamp: -2, bands: [4, 4, 3, 1, 1.5, 1.5, 3, 3.5, 3, 1.5] },
-  { name: 'Bass boost', preamp: -3.5, bands: [7, 6, 4.5, 2.5, 0.5, 0, 0, 0, 0, 0] },
-  { name: 'Bass cut', preamp: 0, bands: [-7, -6, -4.5, -2.5, -0.5, 0, 0, 0, 0, 0] },
-  { name: 'Classical', preamp: -2, bands: [4.5, 3.5, 3, 2.5, -1, -1, 0, 2, 3, 4] },
-  { name: 'Dance', preamp: -3, bands: [6, 5.5, 3, 0, 1.5, 3, 4.5, 4, 2.5, 0] },
-  { name: 'Hip-hop', preamp: -3, bands: [6, 5, 1.5, 3, -1, -1, 1.5, -0.5, 2, 3] },
-  { name: 'Jazz', preamp: -2, bands: [4, 3, 1.5, 2, -1.5, -1.5, 0, 1.5, 3, 4] },
-  { name: 'Loudness', preamp: -3.5, bands: [7, 5.5, 0, 0, -1.5, 0, -2.5, 0, 5, 6.5] },
-  { name: 'Pop', preamp: -2, bands: [-1.5, -1, 0, 2.5, 4, 4, 2.5, 0, -1, -1.5] },
-  { name: 'Rock', preamp: -3, bands: [5.5, 4.5, 3, 1, -1, -1.5, 1, 3, 4.5, 5] },
-  { name: 'Treble boost', preamp: -3.5, bands: [0, 0, 0, 0, 0, 0.5, 2, 4, 5.5, 7] },
-  { name: 'Vocal', preamp: -2, bands: [-3, -2.5, -1.5, 2, 4, 4.5, 3.5, 2, 0, -1] }
+  { name: 'Flat', label: 'eq.flat', preamp: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { name: 'Acoustic', label: 'eq.acoustic', preamp: -2, bands: [4, 4, 3, 1, 1.5, 1.5, 3, 3.5, 3, 1.5] },
+  { name: 'Bass boost', label: 'eq.bassBoost', preamp: -3.5, bands: [7, 6, 4.5, 2.5, 0.5, 0, 0, 0, 0, 0] },
+  { name: 'Bass cut', label: 'eq.bassCut', preamp: 0, bands: [-7, -6, -4.5, -2.5, -0.5, 0, 0, 0, 0, 0] },
+  { name: 'Classical', label: 'eq.classical', preamp: -2, bands: [4.5, 3.5, 3, 2.5, -1, -1, 0, 2, 3, 4] },
+  { name: 'Dance', label: 'eq.dance', preamp: -3, bands: [6, 5.5, 3, 0, 1.5, 3, 4.5, 4, 2.5, 0] },
+  { name: 'Hip-hop', label: 'eq.hipHop', preamp: -3, bands: [6, 5, 1.5, 3, -1, -1, 1.5, -0.5, 2, 3] },
+  { name: 'Jazz', label: 'eq.jazz', preamp: -2, bands: [4, 3, 1.5, 2, -1.5, -1.5, 0, 1.5, 3, 4] },
+  { name: 'Loudness', label: 'eq.loudness', preamp: -3.5, bands: [7, 5.5, 0, 0, -1.5, 0, -2.5, 0, 5, 6.5] },
+  { name: 'Pop', label: 'eq.pop', preamp: -2, bands: [-1.5, -1, 0, 2.5, 4, 4, 2.5, 0, -1, -1.5] },
+  { name: 'Rock', label: 'eq.rock', preamp: -3, bands: [5.5, 4.5, 3, 1, -1, -1.5, 1, 3, 4.5, 5] },
+  { name: 'Treble boost', label: 'eq.trebleBoost', preamp: -3.5, bands: [0, 0, 0, 0, 0, 0.5, 2, 4, 5.5, 7] },
+  { name: 'Vocal', label: 'eq.vocal', preamp: -2, bands: [-3, -2.5, -1.5, 2, 4, 4.5, 3.5, 2, 0, -1] }
 ];
+
+/** A preset's name in the language in force. */
+export function presetLabel(name: string): string {
+  const preset = EQ_PRESETS.find((candidate) => candidate.name === name);
+  return preset ? t(preset.label) : name;
+}
 
 /** How long changes are batched for before they are sent, in milliseconds.
  *
@@ -694,7 +703,7 @@ export function formatDb(db: number): string {
 
 /** A crossfade length as the panel writes it. */
 export function formatCrossfade(ms: number): string {
-  if (ms === 0) return 'Off';
+  if (ms === 0) return t('dsp.crossfadeOff');
   return `${(ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1)}s`;
 }
 

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { t } from '../i18n/index.svelte';
+
   /** One band of the equaliser, as a fader.
    *
    *  Ten of these side by side are the point of a *graphic* EQ: the row of
@@ -70,6 +72,8 @@
 
   let el: HTMLDivElement;
   let dragging = $state(false);
+  /** The pointer that started the drag. A second finger is not part of it. */
+  let pointer = -1;
   let draft = $state(0);
   let startY = 0;
   let startValue = 0;
@@ -104,8 +108,9 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (disabled || e.button !== 0) return;
+    if (disabled || dragging || e.button !== 0) return;
     el.setPointerCapture(e.pointerId);
+    pointer = e.pointerId;
     dragging = true;
     draft = clamp(value);
     startValue = draft;
@@ -114,14 +119,14 @@
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     const scale = e.shiftKey ? 0.25 : 1;
     draft = clamp(startValue + ((startY - e.clientY) / travel) * range * 2 * scale);
     send(draft);
   }
 
   function onPointerUp(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== pointer) return;
     el.releasePointerCapture(e.pointerId);
     dragging = false;
   }
@@ -173,10 +178,10 @@
     aria-valuemin={-range}
     aria-valuemax={range}
     aria-valuenow={shown}
-    aria-valuetext="{readout} decibels"
+    aria-valuetext={t('dsp.decibels', { n: readout })}
     aria-orientation="vertical"
     aria-disabled={disabled}
-    title="{description ?? label}: {readout} dB — drag, or double-click to flatten"
+    title={t('dsp.faderHint', { label: description ?? label, value: readout })}
     onpointerdown={onPointerDown}
     onpointermove={onPointerMove}
     onpointerup={onPointerUp}

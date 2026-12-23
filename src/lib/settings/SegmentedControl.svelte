@@ -90,9 +90,13 @@
 </div>
 
 <style>
+  /* Wraps onto a second line only when the row it is in is narrower than all
+     of its options, which a six-way choice is at the smallest window. */
   .segmented {
     display: inline-flex;
+    flex-wrap: wrap;
     flex: none;
+    max-width: 100%;
     padding: 2px;
     gap: 2px;
     border: 1px solid var(--border);

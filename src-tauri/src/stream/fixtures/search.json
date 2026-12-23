@@ -1,0 +1,43 @@
+{
+ "response": {
+  "numFound": 25909,
+  "start": 0,
+  "docs": [
+   {
+    "collection": [
+     "opensource_audio",
+     "community"
+    ],
+    "date": "2006-05-27T00:00:00Z",
+    "identifier": "SplinteredSunlight2006-05-27",
+    "licenseurl": "http://creativecommons.org/licenses/publicdomain/",
+    "mediatype": "audio",
+    "title": "Splintered Sunlight 2006-05-27 Brownies, Ardmore PA"
+   },
+   {
+    "collection": [
+     "opensource_audio",
+     "community"
+    ],
+    "creator": "Patrick Varine",
+    "date": "2004-06-03T00:00:00Z",
+    "identifier": "PatrickVarineCrayMorrison6304BlindPigSaloonNewKensingtonPa",
+    "licenseurl": "http://creativecommons.org/licenses/by-nc-nd/3.0/",
+    "mediatype": "audio",
+    "source": "SBD > CDR",
+    "title": "Patrick Varine & Cray Morrison, 6/3/04 Blind Pig Saloon, New Kensington, PA"
+   },
+   {
+    "collection": [
+     "PhuncleSam",
+     "etree"
+    ],
+    "creator": "Phuncle Sam",
+    "date": "2012-04-25T00:00:00Z",
+    "identifier": "PhuncleSam2012-04-25",
+    "mediatype": "etree",
+    "title": "Phuncle Sam Live at Pisgah Brewery on 2012-04-25"
+   }
+  ]
+ }
+}

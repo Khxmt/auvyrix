@@ -13,6 +13,7 @@
    *  only renders what the scanner reports; it computes no counts of its own
    *  beyond the percentage the counters already imply. */
 
+  import { t, tn } from '../../i18n/index.svelte';
   import SettingsPage from '../../settings/SettingsPage.svelte';
   import SettingRow from '../../settings/SettingRow.svelte';
   import Icon from '../../icons/Icon.svelte';
@@ -82,16 +83,16 @@
       if (outcome.added.length > 0) {
         const count = outcome.added.length;
         toast.success(
-          `Added ${count} ${count === 1 ? 'folder' : 'folders'} — scanning the library`
+          tn('lib.added', count)
         );
       } else if (outcome.skipped.length > 0) {
-        toast.warning('No new folders added — they are already in the library');
+        toast.warning(t('lib.noneAdded'));
       }
     } catch (e) {
       toast.error(
         e instanceof IpcUnavailableError
-          ? 'Music folders need the desktop app; they are unavailable in a browser.'
-          : `could not add the folders: ${e instanceof Error ? e.message : String(e)}`
+          ? t('lib.needsApp')
+          : t('lib.addFailed', { reason: e instanceof Error ? e.message : String(e) })
       );
     } finally {
       busy = false;
@@ -112,7 +113,7 @@
       picking = false;
       if (chosen !== null) await addFolders([chosen]);
     } catch (e) {
-      report('could not choose a folder', e);
+      report(t('lib.chooseFailed'), e);
     } finally {
       picking = false;
     }
@@ -124,9 +125,9 @@
     try {
       await settings.removeFolder(path);
       library.invalidate();
-      toast.success(`Removed “${folderLabel(path)}” and forgot its tracks`);
+      toast.success(t('lib.removed', { path: folderLabel(path) }));
     } catch (e) {
-      report('could not remove the folder', e);
+      report(t('lib.removeFailed'), e);
     } finally {
       busy = false;
     }
@@ -136,18 +137,18 @@
     try {
       await ipc.scanLibrary();
       await library.refreshStatus();
-      toast.info('Rescanning the library…');
+      toast.info(t('lib.rescanning'));
     } catch (e) {
-      report('could not start a rescan', e);
+      report(t('lib.rescanFailed'), e);
     }
   }
 
   async function stopScan() {
     try {
       await ipc.cancelScan();
-      toast.info('Stopping the scan…');
+      toast.info(t('lib.stopping'));
     } catch (e) {
-      report('could not stop the scan', e);
+      report(t('lib.stopFailed'), e);
     }
   }
 
@@ -157,18 +158,18 @@
     if (seconds <= 0) return null;
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.round((seconds % 3600) / 60);
-    return hours > 0 ? `${hours} h ${minutes} min` : `${minutes} min`;
+    return hours > 0 ? t('lib.hoursMinutes', { hours, minutes }) : `${minutes} min`;
   });
 
   /** One line describing the library, or what it is doing. */
   const libraryStatus = $derived.by(() => {
     const scanning = scanStatusText(library.scan);
     if (scanning) return scanning;
-    if (!library.stats || library.stats.tracks === 0) return 'Nothing indexed yet';
+    if (!library.stats || library.stats.tracks === 0) return t('settings.sum.notIndexed');
     const parts = [
-      `${library.stats.tracks} ${library.stats.tracks === 1 ? 'track' : 'tracks'}`,
-      `${library.stats.albums} ${library.stats.albums === 1 ? 'album' : 'albums'}`,
-      `${library.stats.artists} ${library.stats.artists === 1 ? 'artist' : 'artists'}`
+      tn('count.tracks', library.stats.tracks),
+      tn('count.albums', library.stats.albums),
+      tn('count.artists', library.stats.artists)
     ];
     if (libraryDuration) parts.push(libraryDuration);
     return parts.join(' · ');
@@ -197,21 +198,21 @@
   const phaseLabel = $derived.by(() => {
     switch (scan?.phase) {
       case 'walking':
-        return 'Finding files';
+        return t('lib.phase.finding');
       case 'checking':
-        return 'Checking for changes';
+        return t('lib.phase.checking');
       case 'reading':
-        return 'Reading tags';
+        return t('lib.phase.reading');
       case 'removing':
-        return 'Removing missing files';
+        return t('lib.phase.removing');
       case 'done':
-        return 'Finished';
+        return t('lib.phase.done');
       case 'cancelled':
-        return 'Cancelled';
+        return t('lib.phase.cancelled');
       case 'failed':
-        return 'Failed';
+        return t('lib.phase.failed');
       default:
-        return 'Scanning';
+        return t('lib.phase.scanning');
     }
   });
 
@@ -219,16 +220,16 @@
   const scanStats = $derived.by(() => {
     if (!scan) return [];
     const stats: [string, string][] = [
-      [`${scan.files_seen} of ${scan.files_total}`, 'files checked'],
-      [`${scan.dirs_seen}`, scan.dirs_seen === 1 ? 'folder visited' : 'folders visited']
+      [t('lib.of', { seen: scan.files_seen, total: scan.files_total }), t('lib.stat.checked')],
+      [`${scan.dirs_seen}`, scan.dirs_seen === 1 ? t('lib.stat.folder') : t('lib.stat.folders')]
     ];
-    if (scan.tracks_written > 0) stats.push([`${scan.tracks_written}`, 'written']);
-    if (scan.unchanged > 0) stats.push([`${scan.unchanged}`, 'unchanged']);
-    if (scan.tracks_removed > 0) stats.push([`${scan.tracks_removed}`, 'removed']);
-    if (scan.videos_skipped > 0) stats.push([`${scan.videos_skipped}`, 'videos skipped']);
-    if (scan.files_skipped > 0) stats.push([`${scan.files_skipped}`, 'files skipped']);
-    if (scan.dirs_skipped > 0) stats.push([`${scan.dirs_skipped}`, 'system folders skipped']);
-    if (scan.errors > 0) stats.push([`${scan.errors}`, 'unreadable entries']);
+    if (scan.tracks_written > 0) stats.push([`${scan.tracks_written}`, t('lib.stat.written')]);
+    if (scan.unchanged > 0) stats.push([`${scan.unchanged}`, t('lib.stat.unchanged')]);
+    if (scan.tracks_removed > 0) stats.push([`${scan.tracks_removed}`, t('lib.stat.removed')]);
+    if (scan.videos_skipped > 0) stats.push([`${scan.videos_skipped}`, t('lib.stat.videos')]);
+    if (scan.files_skipped > 0) stats.push([`${scan.files_skipped}`, t('lib.stat.files')]);
+    if (scan.dirs_skipped > 0) stats.push([`${scan.dirs_skipped}`, t('lib.stat.system')]);
+    if (scan.errors > 0) stats.push([`${scan.errors}`, t('lib.stat.unreadable')]);
     return stats;
   });
 
@@ -244,12 +245,12 @@
 </script>
 
 <SettingsPage
-  title="Library"
-  blurb="Folders the scanner indexes and watches. Auvyrix reads audio and artwork from these paths and nowhere else."
+  title={t('nav.library')}
+  blurb={t('lib.blurb')}
 >
   <SettingRow
-    label="Music folders"
-    description="Each folder is scanned with all its subfolders. Videos are skipped; files added, re-tagged or removed while Auvyrix runs are picked up on their own."
+    label={t('lib.folders')}
+    description={t('lib.foldersNote')}
     stacked
   >
     <div class="folders">
@@ -264,7 +265,7 @@
                 class="remove"
                 onclick={() => removeFolder(folder)}
                 disabled={busy}
-                aria-label="Remove {folder} and forget its tracks"
+                aria-label={t('lib.removeFolder', { folder })}
               >
                 <Icon name="close" size={14} />
               </button>
@@ -272,8 +273,7 @@
           {/each}
         </ul>
         <p class="caption">
-          {settings.folders.length}
-          {settings.folders.length === 1 ? 'folder' : 'folders'} · subfolders included · videos skipped
+          {tn('lib.folderCount', settings.folders.length)}
         </p>
       {/if}
 
@@ -288,10 +288,10 @@
         <textarea
           bind:value={newFolders}
           rows="3"
-          placeholder={'One folder per line\nC:\\Users\\you\\Music'}
+          placeholder={t('lib.addHint') + '\nC:\\Users\\you\\Music'}
           spellcheck="false"
           autocomplete="off"
-          aria-label="Music folders to add, one per line"
+          aria-label={t('lib.toAdd')}
         ></textarea>
         {#if pickerAvailable}
           <button
@@ -299,9 +299,9 @@
             class="go ghost"
             onclick={browse}
             disabled={busy || picking}
-            title="Browse for a folder and add it"
+            title={t('lib.browseHint')}
           >
-            Browse…
+            {t('common.browse')}
           </button>
         {/if}
         <button
@@ -309,7 +309,7 @@
           class="go"
           disabled={busy || picking || parsedFolders.length === 0}
         >
-          Add {parsedFolders.length > 1 ? `${parsedFolders.length} folders` : 'folder'}
+          {parsedFolders.length > 1 ? t('lib.addMany', { count: parsedFolders.length }) : t('lib.addOne')}
         </button>
       </form>
 
@@ -319,25 +319,25 @@
     </div>
   </SettingRow>
 
-  <SettingRow label="Indexed" description={libraryStatus}>
+  <SettingRow label={t('lib.indexed')} description={libraryStatus}>
     {#if library.scanning}
-      <button type="button" class="go" onclick={stopScan}>Stop</button>
+      <button type="button" class="go" onclick={stopScan}>{t('common.stop')}</button>
     {:else}
       <button
         type="button"
         class="go"
         onclick={rescan}
         disabled={settings.folders.length === 0}
-        title={settings.folders.length === 0 ? 'Add a music folder first' : 'Rescan now'}
+        title={settings.folders.length === 0 ? t('lib.addFirst') : t('lib.rescanNow')}
       >
-        Rescan
+        {t('lib.rescan')}
       </button>
     {/if}
   </SettingRow>
 
   {#if showScanPanel && scan}
     <SettingRow
-      label={scan.running ? 'Scanning' : 'Last scan'}
+      label={scan.running ? t('lib.phase.scanning') : t('lib.lastScan')}
       description={`${phaseLabel}${percent !== null ? ` — ${percent}%` : ''}`}
       stacked
     >
@@ -345,7 +345,7 @@
         <div
           class="bar"
           role="progressbar"
-          aria-label="Library scan progress"
+          aria-label={t('lib.progress')}
           aria-valuemin="0"
           aria-valuemax="100"
           aria-valuenow={percent ?? undefined}
@@ -361,10 +361,9 @@
         <div class="scan-head">
           <span class="scan-count">
             {#if scan.phase === 'walking'}
-              {scan.files_total} found · {scan.dirs_seen}
-              {scan.dirs_seen === 1 ? 'folder' : 'folders'} visited
+              {tn('lib.found', scan.dirs_seen, { files: scan.files_total })}
             {:else}
-              {Math.min(scan.files_seen, scan.files_total)} of {scan.files_total} files
+              {t('lib.filesOf', { seen: Math.min(scan.files_seen, scan.files_total), total: scan.files_total })}
             {/if}
           </span>
           {#if scan.current_path}
@@ -382,14 +381,14 @@
         </dl>
 
         <div class="log-head">
-          <span>Scan log <span class="log-count">({logs.length})</span></span>
+          <span>{t('lib.log')} <span class="log-count">({logs.length})</span></span>
           <button type="button" class="toggle" onclick={() => (showLogs = !showLogs)}>
-            {showLogs ? 'Hide' : 'Show'}
+            {showLogs ? t('common.hide') : t('common.show')}
           </button>
         </div>
         {#if showLogs}
           {#if logs.length > 0}
-            <ol class="log" bind:this={logList} aria-label="Scan log">
+            <ol class="log" bind:this={logList} aria-label={t('lib.log')}>
               {#each logs as entry (entry.seq)}
                 <li class:warn={entry.level === 'warn'} class:error={entry.level === 'error'}>
                   {entry.message}
@@ -397,7 +396,7 @@
               {/each}
             </ol>
           {:else}
-            <p class="log-empty">No log lines yet.</p>
+            <p class="log-empty">{t('lib.logEmpty')}</p>
           {/if}
         {/if}
       </div>

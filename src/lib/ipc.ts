@@ -22,6 +22,8 @@ export type SkinId = 'aurora' | 'deck' | 'mono';
 export type ThemeId = 'dark' | 'light' | 'system';
 /** Scale of rows, controls and gaps. */
 export type DensityId = 'comfortable' | 'compact';
+/** How a set of things is laid out. */
+export type LayoutId = 'grid' | 'list';
 /** Motion preference. `reduced` forces the token collapse on; it can never turn
  *  the OS setting off. */
 export type MotionId = 'full' | 'reduced';
@@ -34,7 +36,11 @@ export type TransparencyId = 'off' | 'subtle' | 'strong';
 /** How album art backs the full-screen player. `default` is the plain cover on
  *  the app surface; `blend` bleeds it into the background. */
 export type ArtBackdropId = 'blend' | 'default';
-export type SeekStyleId = 'default' | 'line' | 'pulse';
+/** What the player's artwork is drawn as: the flat cover, or a CD case ajar
+ *  with a turning disc in it. */
+export type PlayerArtId = 'cover' | 'cd';
+/** How the seek bar is drawn. One control in every case; see `Slider.svelte`. */
+export type SeekStyleId = 'default' | 'line' | 'pulse' | 'wave' | 'capsule' | 'segments';
 /** Where the player's queue pane sits when it is open: a band under the
  *  artwork, or a portrait column against the nav rail. */
 export type QueuePlacementId = 'under' | 'side';
@@ -57,10 +63,13 @@ export interface UiSettings {
   skin: SkinId;
   theme: ThemeId;
   density: DensityId;
+  /** How the Settings page lays out its categories. */
+  settings_view: LayoutId;
   motion: MotionId;
   gradient: GradientId;
   transparency: TransparencyId;
   art_backdrop: ArtBackdropId;
+  player_art: PlayerArtId;
   art_cover_bg: boolean;
   art_hide_carousel: boolean;
   seek_style: SeekStyleId;
@@ -389,10 +398,20 @@ export interface NamedGroup {
   album_count: number;
 }
 
+export type GroupKind = 'artist' | 'genre';
+
+/** An artist or a genre picked out for the banner over its list. */
+export interface Feature extends NamedGroup {
+  /** Covers of its tracks, the most used first. Up to four; may be empty. */
+  artwork_ids: string[];
+}
+
 /** What the Songs list is asking for: an order, and how it is narrowed.
  *
- *  `sort` is one of the names `db::TrackSort::parse` accepts and `quality` one
- *  of `db::TrackQuality::parse`'s; an unknown name is an error rather than a
+ *  `sort` is one of the names `db::TrackSort::parse` accepts, `quality` one of
+ *  `db::TrackQuality::parse`'s and `added` one of `db::TrackAdded::parse`'s.
+ *  `year` is `any`, `none` for the tracks without one, or the year in digits.
+ *  An unknown name is an error rather than a
  *  silent default, so a screen can never claim to be filtered while showing
  *  everything. `genre` is matched against the whole tag in the same collation
  *  the genre browse groups in — null or empty means every genre. */
@@ -401,6 +420,8 @@ export interface TrackPageQuery {
   desc?: boolean;
   genre?: string | null;
   quality?: string;
+  year?: string;
+  added?: string;
   limit?: number;
   offset?: number;
 }
@@ -479,14 +500,265 @@ export interface LyricsFetchOutcome {
   retry_after_secs: number | null;
 }
 
-/** Streaming sidebar visibility, as the Rust side stores them. Streaming is
- *  phase 7 and not built yet, so the Radio, Podcasts and Servers pages are
- *  placeholders and all three default to hidden. Showing one puts its
- *  placeholder in the sidebar; it does not make anything stream. */
+/** Which file is played when a source has several of one track: the lossless
+ *  original, or a smaller copy for a slow or metered connection. */
+export type StreamPreferId = 'original' | 'smaller';
+
+/** What a lossless file can be converted to while it is saved: Apple Lossless
+ *  or AAC, both in an M4A, or MP3. */
+export type ConvertId = 'alac' | 'aac' | 'mp3';
+
+export type SaveFormatId = 'original' | ConvertId;
+
+/** Streaming, as the Rust side stores it. Discover works and is shown by
+ *  default. Radio, Podcasts and Servers are placeholders for later stages and
+ *  default to hidden; showing one does not make anything stream. */
 export interface StreamingSettings {
+  show_discover: boolean;
   show_radio: boolean;
   show_podcasts: boolean;
   show_servers: boolean;
+  prefer: StreamPreferId;
+  /** Most the stream cache may hold on disk, in megabytes. */
+  cache_limit_mb: number;
+  /** Where saved tracks go. Empty means the default; `download_folder_path`
+   *  says where that is. */
+  download_folder: string;
+  /** What Save converts to. Tracks with nothing lossless are saved as they are. */
+  save_format: SaveFormatId;
+}
+
+/** Somewhere music is streamed from. Jamendo needs an ID of the listener's own. */
+export type SourceId = 'archive' | 'jamendo';
+
+/** What is known about the listener's Jamendo client ID. Never the ID. */
+export interface JamendoStatus {
+  has_id: boolean;
+  /** What was wrong last, or how long Jamendo is being left alone. */
+  problem: string | null;
+}
+
+/** One search result. */
+export interface StreamItem {
+  /** What `stream_album` takes. */
+  key: string;
+  title: string;
+  /** Empty when the item names nobody. */
+  artist: string;
+  /** `1977-05-08`, or as much of it as is known. */
+  date: string;
+  /** What tells it from a result like it: the start of the uploader's note on
+   *  what was recorded from, or at Jamendo the track that matched. May be
+   *  empty. */
+  source: string;
+  /** Whose picture to show when this has none of its own. */
+  artist_key: string | null;
+  /** Something of it is saved on this computer. */
+  saved: boolean;
+}
+
+/** A row of the Discover home page. `artists` holds artists, whose keys are
+ *  good for a picture and a search and do not open as albums. `popular` and
+ *  `newest` are Jamendo's, the others the Archive's. */
+export type ShelfId =
+  | 'today'
+  | 'trending'
+  | 'netlabels'
+  | 'fresh'
+  | 'artists'
+  | 'popular'
+  | 'newest';
+
+export interface StreamPage {
+  items: StreamItem[];
+  /** How many there are in all, or null when the source does not say. */
+  total: number | null;
+  /** Pass back for the next page; null on the last. */
+  cursor: string | null;
+}
+
+/** What the uploader wrote about how a recording was made. Their words,
+ *  unchecked; null for what they left out. */
+export interface RecordingDetails {
+  source: string | null;
+  lineage: string | null;
+  taper: string | null;
+  transferer: string | null;
+}
+
+export interface StreamTrack {
+  /** A `QueueItem.path`. Not a URL, and not a file. */
+  key: string;
+  title: string;
+  artist: string;
+  /** Seconds; 0 when the source does not say. */
+  duration: number;
+  /** The file that will be played: `FLAC`, `MP3`. */
+  format: string;
+  size_bytes: number;
+  /** That file is saved on this computer and plays from there. */
+  saved: boolean;
+}
+
+/** One way to save an album: files the source has, never a conversion. */
+export interface SaveFormat {
+  /** What `download_start` takes as its format. */
+  id: string;
+  /** Set when it is made here from lossless files, and passed instead. */
+  convert: ConvertId | null;
+  label: string;
+  /** How many tracks have it, or can be converted to it. The others are saved
+   *  as the best they have. */
+  track_count: number;
+  /** A guess when it is converted. */
+  size_bytes: number;
+  /** The files that are being played, so what has arrived is used. */
+  is_played: boolean;
+}
+
+export interface StreamAlbum {
+  source: SourceId;
+  key: string;
+  title: string;
+  artist: string;
+  date: string;
+  /** Null when none is given, or not the same one for every track. */
+  license_url: string | null;
+  page_url: string;
+  /** The source lets this be played and not kept. */
+  stream_only: boolean;
+  /** Best first. Empty when it cannot be saved. */
+  formats: SaveFormat[];
+  /** Null at a source that has no such thing. */
+  recording: RecordingDetails | null;
+  tracks: StreamTrack[];
+}
+
+/** `finishing` is checking, tagging and moving into place. */
+export type DownloadStateId =
+  | 'waiting'
+  | 'fetching'
+  | 'finishing'
+  | 'paused'
+  | 'failed'
+  | 'done';
+
+/** One row of the Downloads page. */
+export interface Download {
+  id: number;
+  /** The stream key being saved. */
+  key: string;
+  album_key: string;
+  title: string;
+  artist: string;
+  album: string;
+  artwork_id: string | null;
+  /** What it is converted to. */
+  convert: ConvertId | null;
+  /** 0 when the source does not say. */
+  size_bytes: number;
+  state: DownloadStateId;
+  /** Why it failed, paused by itself or was not converted, in words to show. */
+  reason: string | null;
+  /** The saved file, once it is done. */
+  path: string | null;
+}
+
+/** What changes while downloads run. */
+export interface DownloadsState {
+  /** Goes up when the list has changed and is worth asking for again. */
+  revision: number;
+  moving: { id: number; done_bytes: number }[];
+  /** Rows that wait or move. */
+  unfinished: number;
+  /** Why nothing moves although something waits, or null. */
+  held: string | null;
+}
+
+export interface DownloadsAdded {
+  added: number;
+  /** Already saved, or already in the list. */
+  skipped: number;
+}
+
+/** What a streamed track can say about itself that a file cannot. */
+export interface StreamStatus {
+  /** How far the track has arrived without a gap, 0 to 1. */
+  buffered: number;
+  /** False while seeking would need a part that cannot be fetched. */
+  can_seek: boolean;
+  /** Why playback stopped, in words to show, or null. Play tries again. */
+  failure: string | null;
+}
+
+/** What the visualiser does when a preset's time is up. */
+export type VisualizerCycleId = 'off' | 'order' | 'random';
+/** How much of the real resolution the visualiser is drawn at. */
+export type VisualizerQualityId = 'low' | 'medium' | 'high';
+
+/** The MilkDrop visualiser, as the Rust side stores it. The ranges are
+ *  enforced there, in `VisualizerSettings::sanitized`. */
+export interface VisualizerSettings {
+  /** Background of the full-screen player. */
+  player: boolean;
+  /** Background of the mini player. */
+  mini: boolean;
+  /** Id from `visualizer/presets.json`, or null for the first in the pack. */
+  preset: string | null;
+  cycle: VisualizerCycleId;
+  /** Seconds, 10..300. */
+  cycle_seconds: number;
+  /** Seconds, 0..10. */
+  blend_seconds: number;
+  /** Also change with the track, when cycling. */
+  change_on_track: boolean;
+  /** Percent, 25..300. 100 is what the preset was drawn for. */
+  sensitivity_pct: number;
+  /** Percent, 0..80. */
+  dim_pct: number;
+  quality: VisualizerQualityId;
+  fps: 30 | 60;
+  /** Leave the player's artwork out while the visualiser is behind it. */
+  hide_art: boolean;
+}
+
+/** What is behind the library pages. Of these only `wallpaper` contacts anyone. */
+export type BackgroundModeId = 'off' | 'gradient' | 'wallpaper';
+/** Which two colours the gradient has. */
+export type BackgroundGradientId = 'accent' | 'ocean' | 'sunset' | 'forest' | 'violet' | 'custom';
+/** When the wallpaper changes by itself. */
+export type WallpaperChangeId = 'launch' | 'hour' | 'day' | 'manual';
+
+/** The background of the library pages, as the Rust side stores it. The ranges
+ *  are enforced there, in `BackgroundSettings::sanitized`. */
+export interface BackgroundSettings {
+  mode: BackgroundModeId;
+  gradient: BackgroundGradientId;
+  /** The custom gradient's colours as `#rrggbb`, or null for the accent's. */
+  color_a: string | null;
+  color_b: string | null;
+  /** Percent, 10..60. */
+  strength_pct: number;
+  change: WallpaperChangeId;
+  /** Percent, 50..95: how far the photo is faded into the page. */
+  fade_pct: number;
+  /** Pixels, 0..40. */
+  blur_px: number;
+}
+
+/** The photo in use: a file the webview may read, and its credit. */
+export interface Wallpaper {
+  path: string;
+  title: string;
+  author: string;
+  license: string;
+}
+
+/** The banner over the Artists and Genres lists, as the Rust side stores it. */
+export interface HeroSettings {
+  show: boolean;
+  /** Whether the featured name may be sent to Wikimedia to find a photo. */
+  online: boolean;
 }
 
 /** Playback modes, as the Rust side stores them. The queue is seeded from
@@ -498,14 +770,37 @@ export interface PlaybackSettings {
   shuffle: boolean;
 }
 
+/** Languages of the interface, as `settings.rs` spells them. `fil` is Tagalog:
+ *  the name the locale data has for it. */
+export type LanguageId = 'en-US' | 'fil';
+
+/** Who is listening and where. Mirrors `GeneralSettings` in `settings.rs`.
+ *
+ *  `region` is an ISO country code and `time_zone` an IANA name; null for
+ *  either follows Windows. `nickname` is empty for none. */
+export interface GeneralSettings {
+  language: LanguageId;
+  region: string | null;
+  time_zone: string | null;
+  nickname: string;
+  /** The setup page was finished or skipped. */
+  setup_done: boolean;
+  /** The navigation hints were finished or skipped. */
+  hints_done: boolean;
+}
+
 export interface Settings {
   version: number;
+  general: GeneralSettings;
   ui: UiSettings;
   audio: AudioSettings;
   library: LibrarySettings;
   window: WindowSettings;
   lyrics: LyricsSettings;
   streaming: StreamingSettings;
+  visualizer: VisualizerSettings;
+  background: BackgroundSettings;
+  heroes: HeroSettings;
   dsp: DspSettings;
   playback: PlaybackSettings;
 }
@@ -625,6 +920,8 @@ export interface EngineSnapshot {
   /** Loudest sample on the left and right since the last event, linear, as it
    *  is heard. Measured on the engine's output; above 1 is clipping. */
   peak: [number, number];
+  /** Set while the track is a stream, null for a file. */
+  stream: StreamStatus | null;
   track: TrackSnapshot | null;
 }
 
@@ -731,14 +1028,89 @@ export interface RecentTrack {
 interface Commands {
   app_info: { args: void; returns: AppInfo };
   get_settings: { args: void; returns: Settings };
+  /** Also puts the tray menu in the language given. */
+  set_general_settings: { args: { general: GeneralSettings }; returns: void };
   set_ui_settings: { args: { ui: UiSettings }; returns: WindowEffectStatus };
   window_effect_status: { args: void; returns: WindowEffectStatus };
   set_audio_settings: { args: { audio: AudioSettings }; returns: void };
   set_last_folder: { args: { path: string }; returns: void };
   set_window_settings: { args: { window: WindowSettings }; returns: void };
   set_lyrics_settings: { args: { lyrics: LyricsSettings }; returns: void };
-  /** Replace the streaming sidebar-visibility settings. */
+  /** Replace the streaming settings and apply the cache limit. */
   set_streaming_settings: { args: { streaming: StreamingSettings }; returns: void };
+  /** Search a source. `cursor` is null for the first page. */
+  stream_search: {
+    args: { source: SourceId; query: string; cursor: string | null };
+    returns: StreamPage;
+  };
+  /** One album or concert and its tracks. */
+  stream_album: { args: { key: string }; returns: StreamAlbum };
+  /** What this machine can convert to. */
+  stream_conversions: { args: void; returns: ConvertId[] };
+  /** An album's cover as a thumbnail key, or null when it has none. */
+  stream_artwork: { args: { key: string }; returns: string | null };
+  /** One row of the Discover home page. `today` is the local date. */
+  stream_shelf: {
+    args: { source: SourceId; shelf: ShelfId; today: string };
+    returns: StreamItem[];
+  };
+  /** A small picture for an album or artist, as a thumbnail key. */
+  stream_thumbnail: { args: { key: string; fallback: string | null }; returns: string | null };
+  /** Open the page of an album or a track at its source in the default browser. */
+  stream_open_page: { args: { key: string }; returns: void };
+  /** Try a Jamendo client ID and keep it, or remove it with null. */
+  jamendo_set_id: { args: { id: string | null }; returns: void };
+  jamendo_status: { args: void; returns: JamendoStatus };
+  /** Open the site where a client ID is made. */
+  jamendo_open_portal: { args: void; returns: void };
+  /** Save an album, or some `tracks` of it, in `format` where a track has it
+   *  and in the best there is where it does not. Null means all, and best. */
+  download_start: {
+    args: {
+      album: string;
+      tracks: string[] | null;
+      format: string | null;
+      convert: ConvertId | null;
+      artwork: string | null;
+    };
+    returns: DownloadsAdded;
+  };
+  download_list: { args: void; returns: Download[] };
+  /** The last `downloads:state`, for a window that has just opened. */
+  download_state: { args: void; returns: DownloadsState };
+  /** Null for all. */
+  download_pause: { args: { ids: number[] | null }; returns: void };
+  /** Null for all that are paused or failed. */
+  download_resume: { args: { ids: number[] | null }; returns: void };
+  /** Take off the list, stopping what runs. Saved files are kept. */
+  download_remove: { args: { ids: number[] }; returns: void };
+  download_clear_done: { args: void; returns: void };
+  /** Where saved tracks go, or null when no folder can be found for them. */
+  download_folder_path: { args: void; returns: string | null };
+  /** Show that folder in Explorer. */
+  download_open_folder: { args: void; returns: void };
+  /** Replace the visualiser settings. */
+  set_visualizer_settings: { args: { visualizer: VisualizerSettings }; returns: void };
+  /** The waveform being heard now: 1024 unsigned bytes of the left channel,
+   *  then 1024 of the right, 128 being silence. Empty when nothing is playing.
+   *  Asked for once a drawn frame; the engine keeps no waveform otherwise. */
+  visualizer_waveform: { args: void; returns: ArrayBuffer };
+  /** Replace the settings of the library pages' background. */
+  set_background_settings: { args: { background: BackgroundSettings }; returns: void };
+  /** The photo to show, fetched if one is due or `next` asks for another.
+   *  Rejects while the background is anything but a wallpaper. */
+  wallpaper: { args: { next: boolean }; returns: Wallpaper };
+  /** Open the photo's page on Wikimedia Commons. */
+  wallpaper_open_page: { args: void; returns: void };
+  /** Replace the settings of the banner over the Artists and Genres lists. */
+  set_hero_settings: { args: { heroes: HeroSettings }; returns: void };
+  /** A few artists or genres at random to feature, with their covers. */
+  library_features: { args: { kind: GroupKind }; returns: Feature[] };
+  /** The photo for a featured name, or null when there is none. Rejects while
+   *  that is switched off, and when Wikimedia did not answer. */
+  hero_photo: { args: { kind: GroupKind; name: string }; returns: Wallpaper | null };
+  /** Open that photo's page on Wikimedia Commons. */
+  hero_open_page: { args: { kind: GroupKind; name: string }; returns: void };
   /** Replace the DSP settings: persisted, and applied inside the running
    *  stream. Sent while a slider is being dragged, so the handler is thin and
    *  a write that changes nothing is dropped on the Rust side. */
@@ -865,6 +1237,7 @@ interface Commands {
   library_artists: { args: { limit?: number; offset?: number }; returns: NamedGroup[] };
   library_genres: { args: { limit?: number; offset?: number }; returns: NamedGroup[] };
   /** Every track, paged and optionally narrowed. See {@link TrackPageQuery}. */
+  library_years: { args: void; returns: (number | null)[] };
   library_tracks: { args: TrackPageQuery; returns: LibraryTrack[] };
   /** A random run of tracks from the whole library, for "shuffle category".
    *  No offset: a random order has no page two to resume. */
@@ -948,6 +1321,7 @@ async function call<K extends keyof Commands>(
 export const ipc = {
   appInfo: () => call('app_info'),
   getSettings: () => call('get_settings'),
+  setGeneralSettings: (general: GeneralSettings) => call('set_general_settings', { general }),
   setUiSettings: (ui: UiSettings) => call('set_ui_settings', { ui }),
   windowEffectStatus: () => call('window_effect_status'),
   setAudioSettings: (audio: AudioSettings) => call('set_audio_settings', { audio }),
@@ -956,6 +1330,44 @@ export const ipc = {
   setLyricsSettings: (lyrics: LyricsSettings) => call('set_lyrics_settings', { lyrics }),
   setStreamingSettings: (streaming: StreamingSettings) =>
     call('set_streaming_settings', { streaming }),
+  streamSearch: (source: SourceId, query: string, cursor: string | null) =>
+    call('stream_search', { source, query, cursor }),
+  streamAlbum: (key: string) => call('stream_album', { key }),
+  streamConversions: () => call('stream_conversions'),
+  streamArtwork: (key: string) => call('stream_artwork', { key }),
+  streamShelf: (source: SourceId, shelf: ShelfId, today: string) =>
+    call('stream_shelf', { source, shelf, today }),
+  streamThumbnail: (key: string, fallback: string | null) =>
+    call('stream_thumbnail', { key, fallback }),
+  streamOpenPage: (key: string) => call('stream_open_page', { key }),
+  jamendoSetId: (id: string | null) => call('jamendo_set_id', { id }),
+  jamendoStatus: () => call('jamendo_status'),
+  jamendoOpenPortal: () => call('jamendo_open_portal'),
+  downloadStart: (
+    album: string,
+    tracks: string[] | null,
+    saveAs: { format: string | null; convert: ConvertId | null },
+    artwork: string | null
+  ) => call('download_start', { album, tracks, ...saveAs, artwork }),
+  downloadList: () => call('download_list'),
+  downloadState: () => call('download_state'),
+  downloadPause: (ids: number[] | null) => call('download_pause', { ids }),
+  downloadResume: (ids: number[] | null) => call('download_resume', { ids }),
+  downloadRemove: (ids: number[]) => call('download_remove', { ids }),
+  downloadClearDone: () => call('download_clear_done'),
+  downloadFolderPath: () => call('download_folder_path'),
+  downloadOpenFolder: () => call('download_open_folder'),
+  setVisualizerSettings: (visualizer: VisualizerSettings) =>
+    call('set_visualizer_settings', { visualizer }),
+  visualizerWaveform: () => call('visualizer_waveform'),
+  setBackgroundSettings: (background: BackgroundSettings) =>
+    call('set_background_settings', { background }),
+  wallpaper: (next: boolean) => call('wallpaper', { next }),
+  wallpaperOpenPage: () => call('wallpaper_open_page'),
+  setHeroSettings: (heroes: HeroSettings) => call('set_hero_settings', { heroes }),
+  libraryFeatures: (kind: GroupKind) => call('library_features', { kind }),
+  heroPhoto: (kind: GroupKind, name: string) => call('hero_photo', { kind, name }),
+  heroOpenPage: (kind: GroupKind, name: string) => call('hero_open_page', { kind, name }),
   setDspSettings: (dsp: DspSettings) => call('set_dsp_settings', { dsp }),
   scanLyrics: (path: string) => call('lyrics_scan', { path }),
   fetchLyrics: (path: string) => call('lyrics_fetch_and_embed', { path }),
@@ -1038,6 +1450,7 @@ export const ipc = {
   albums: (limit?: number, offset?: number) => call('library_albums', { limit, offset }),
   artists: (limit?: number, offset?: number) => call('library_artists', { limit, offset }),
   genres: (limit?: number, offset?: number) => call('library_genres', { limit, offset }),
+  years: () => call('library_years'),
   tracksPage: (query: TrackPageQuery) => call('library_tracks', query),
   randomTracks: (limit?: number) => call('library_random_tracks', { limit }),
   albumTracks: (album: string, artist: string, limit?: number) =>
@@ -1089,6 +1502,10 @@ export const devIpc = {
 /** Name of the one event the engine emits. */
 export const PLAYER_STATE_EVENT = 'player:state';
 
+/** Name of the event saying what is being saved. Sent at most four times a
+ *  second, and not at all while nothing changes. */
+export const DOWNLOADS_STATE_EVENT = 'downloads:state';
+
 /** Name of the event telling the mini window which size it is now. */
 export const MINI_MODE_EVENT = 'window:mini-mode';
 
@@ -1112,6 +1529,16 @@ export async function onPlayerState(
   const { listen } = await import('@tauri-apps/api/event');
   const unlisten = await listen<EngineSnapshot>(PLAYER_STATE_EVENT, (e) => handler(e.payload));
   return unlisten;
+}
+
+/** Subscribe to what is being saved. Once, at the shell level, like
+ *  {@link onPlayerState}. */
+export async function onDownloadsState(
+  handler: (state: DownloadsState) => void
+): Promise<Unlisten> {
+  if (!inTauri) return () => {};
+  const { listen } = await import('@tauri-apps/api/event');
+  return listen<DownloadsState>(DOWNLOADS_STATE_EVENT, (e) => handler(e.payload));
 }
 
 /**

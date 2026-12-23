@@ -45,6 +45,9 @@
       "icons/icon.ico"
     ],
     "copyright": "Copyright (C) 2026 Auvyrix contributors. GPL-3.0-or-later.",
+    "resources": {
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    },
     "category": "Music",
     "shortDescription": "Bit-perfect lossless music player",
     "longDescription": "Auvyrix is a free and open-source lossless music player for Windows with bit-perfect WASAPI exclusive output and a modern animated interface.",

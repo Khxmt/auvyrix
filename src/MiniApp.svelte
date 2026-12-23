@@ -2,7 +2,7 @@
   /** Shell of the mini-player window.
    *
    *  A second document, so three things `App.svelte` does have to happen here
-   *  too — and only those three. Everything else about the mini player is in
+   *  too — and only those three, plus this window's hotkeys. Everything else about the mini player is in
    *  `lib/player/MiniPlayer.svelte`.
    *
    *  What it deliberately does **not** do is mirror the queue. The queue
@@ -13,10 +13,12 @@
 
   import MiniPlayer from './lib/player/MiniPlayer.svelte';
   import { suppressNativeContextMenu } from './lib/contextmenu';
+  import { bindHotkeys, miniHotkeys } from './lib/hotkeys';
   import { ipc, IpcUnavailableError, onMiniMode, onPlayerState } from './lib/ipc';
   import { library } from './lib/stores/library.svelte';
   import { player } from './lib/stores/player.svelte';
   import { settings } from './lib/stores/settings.svelte';
+  import { input } from './lib/stores/input.svelte';
 
   // The appearance axes are attributes on `<html>`, and this is a different
   // `<html>`: without these the mini player would paint in the default skin
@@ -25,14 +27,20 @@
     settings.load();
   });
 
-  $effect(() => {
+  $effect.pre(() => {
     settings.apply();
   });
+
+  // This window's own: a finger on the main one says nothing about here.
+  $effect(() => input.watch());
 
   // The mini player is a webview too, and its whole surface is a drag region —
   // a browser menu over the cover art is the last thing it should answer a
   // right click with. See `lib/contextmenu.ts`.
   $effect(() => suppressNativeContextMenu());
+
+  // The transport and the way back; there are no pages here to go to.
+  $effect(() => bindHotkeys(miniHotkeys));
 
   $effect(() => {
     let unlisten: (() => void) | null = null;
@@ -74,11 +82,18 @@
   // the document is never reloaded and would keep the layout it opened with.
   // On a window that has just been built this is redundant — `settings.load`
   // above reads the mode the command stored before the window existed.
+  //
+  // It is also the one sign of the mini player being opened again, so the
+  // settings are read again with it: whatever was changed in the main window
+  // since is otherwise never seen here.
   $effect(() => {
     let unlisten: (() => void) | null = null;
     let disposed = false;
 
-    onMiniMode((mode) => (settings.miniMode = mode))
+    onMiniMode((mode) => {
+      settings.miniMode = mode;
+      settings.load();
+    })
       .then((fn) => {
         if (disposed) fn();
         else unlisten = fn;

@@ -36,7 +36,9 @@ use std::path::Path;
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use crate::queue::Rng;
 
 /// Schema migrations, applied in order. Index into this array **is** the
 /// schema version: `user_version` records how many have run, so a migration is
@@ -239,6 +241,38 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE tracks ADD COLUMN composer TEXT NOT NULL DEFAULT '';
     ALTER TABLE tracks ADD COLUMN comment  TEXT NOT NULL DEFAULT '';
     "#,
+    // v9 — what is being saved from a stream, and what was.
+    //
+    // Two tables because they end differently. A row of `downloads` goes when
+    // the listener clears it. `saved_streams` stays: it is what makes a stream
+    // key in a playlist play the file. Its path is not a foreign key into
+    // `tracks`, whose rows come and go with the folders that are scanned.
+    r#"
+    CREATE TABLE downloads (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        key        TEXT    NOT NULL UNIQUE,
+        album_key  TEXT    NOT NULL,
+        title      TEXT    NOT NULL,
+        artist     TEXT    NOT NULL DEFAULT '',
+        album      TEXT    NOT NULL DEFAULT '',
+        artwork_id TEXT,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        state      TEXT    NOT NULL,
+        reason     TEXT,
+        path       TEXT,
+        added_at   INTEGER NOT NULL
+    );
+
+    CREATE TABLE saved_streams (
+        key       TEXT    PRIMARY KEY,
+        album_key TEXT    NOT NULL,
+        path      TEXT    NOT NULL,
+        saved_at  INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX saved_streams_album ON saved_streams(album_key);
+    "#,
+    // v10 — what a download is converted to, NULL for the source's own file.
+    "ALTER TABLE downloads ADD COLUMN convert_to TEXT;",
 ];
 
 /// Columns every track query selects, in the order [`track_from_row`] reads.
@@ -344,6 +378,23 @@ pub struct NamedGroup {
     pub name: String,
     pub track_count: i64,
     pub album_count: i64,
+}
+
+/// Which of the two lists of names a [`NamedGroup`] is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupKind {
+    Artist,
+    Genre,
+}
+
+/// An artist or a genre picked out for the banner over its list.
+#[derive(Debug, Clone, Serialize)]
+pub struct Feature {
+    #[serde(flatten)]
+    pub group: NamedGroup,
+    /// Covers of its tracks, the most used first. Empty when none has one.
+    pub artwork_ids: Vec<String>,
 }
 
 /// What the library holds right now, for the settings screen.
@@ -1228,6 +1279,10 @@ pub struct TrackFilter {
     pub genre: Option<String>,
     /// Which audio formats to keep.
     pub quality: TrackQuality,
+    /// Which release year to keep.
+    pub year: TrackYear,
+    /// How lately a track has to have joined the library.
+    pub added: TrackAdded,
 }
 
 impl TrackFilter {
@@ -1246,6 +1301,17 @@ impl TrackFilter {
         }
         if let Some(predicate) = self.quality.predicate() {
             terms.push(format!("({predicate})"));
+        }
+        match self.year {
+            TrackYear::Any => {}
+            TrackYear::Untagged => terms.push("tracks.year IS NULL".to_string()),
+            TrackYear::Is(year) => {
+                args.push(Value::Integer(year));
+                terms.push(format!("tracks.year = ?{}", args.len()));
+            }
+        }
+        if let Some(seconds) = self.added.seconds() {
+            terms.push(format!("tracks.added_at >= unixepoch() - {seconds}"));
         }
 
         (terms, args)
@@ -1303,6 +1369,78 @@ impl TrackQuality {
     }
 }
 
+/// Release years the Songs list can be narrowed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackYear {
+    /// Every year, and no year.
+    #[default]
+    Any,
+    /// Only the tracks whose file declares no year, which is how to find the
+    /// ones to tag.
+    Untagged,
+    /// One year.
+    Is(i64),
+}
+
+impl TrackYear {
+    /// Parse the wire form: `any`, `none`, or the year in digits. `None` for
+    /// anything else, for the reason [`TrackQuality::parse`] gives.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "any" => Some(Self::Any),
+            "none" => Some(Self::Untagged),
+            year => year.parse().ok().map(Self::Is),
+        }
+    }
+}
+
+/// How lately a track joined the library, for the Songs list.
+///
+/// Counted from `added_at`, which is when the scanner first saw the file and
+/// which a rescan leaves alone. It is not the date of the file: an old album
+/// copied in today was added today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackAdded {
+    /// Whenever.
+    #[default]
+    Any,
+    /// The last 24 hours.
+    Day,
+    /// The last 7 days.
+    Week,
+    /// The last 30 days.
+    Month,
+    /// The last 90 days.
+    Quarter,
+}
+
+impl TrackAdded {
+    /// Parse the wire form. `None` for anything else, for the reason
+    /// [`TrackQuality::parse`] gives.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "any" => Some(Self::Any),
+            "day" => Some(Self::Day),
+            "week" => Some(Self::Week),
+            "month" => Some(Self::Month),
+            "quarter" => Some(Self::Quarter),
+            _ => None,
+        }
+    }
+
+    /// How far back this reaches, or `None` when it keeps everything.
+    fn seconds(self) -> Option<i64> {
+        const DAY: i64 = 24 * 60 * 60;
+        match self {
+            Self::Any => None,
+            Self::Day => Some(DAY),
+            Self::Week => Some(7 * DAY),
+            Self::Month => Some(30 * DAY),
+            Self::Quarter => Some(90 * DAY),
+        }
+    }
+}
+
 /// Every track in the library, one page at a time.
 ///
 /// The Songs screen's query. Unlike the album, artist and genre lists this one
@@ -1312,7 +1450,8 @@ impl TrackQuality {
 /// `filter` narrows before the sort. With a genre set, `tracks_genre_group`
 /// serves the filter and the result is sorted in a temp B-tree — the sort
 /// indexes from v4 cover the unfiltered list, which is the common case, and
-/// a filtered list is a fraction of the rows.
+/// a filtered list is a fraction of the rows. A year has no index and is a pass
+/// over the table, about 30 ms at 50k tracks, which is not worth a migration.
 pub fn tracks(
     conn: &Connection,
     sort: TrackSort,
@@ -2260,6 +2399,97 @@ pub fn genres(conn: &Connection, limit: i64, offset: i64) -> Result<Vec<NamedGro
     group_query(conn, &sql, limit, offset)
 }
 
+/// Names a tagger writes when it has none to write. They are listed like any
+/// other, since the files say so, but there is nothing about them to feature.
+const NOBODY: [&str; 13] = [
+    "genre",
+    "misc",
+    "miscellaneous",
+    "music",
+    "none",
+    "other",
+    "unknown",
+    "unknown artist",
+    "unknown genre",
+    "v a",
+    "va",
+    "various",
+    "various artists",
+];
+
+fn is_nobody(name: &str) -> bool {
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
+    let name = words.join(" ").trim().to_lowercase();
+    name.is_empty() || NOBODY.contains(&name.as_str())
+}
+
+/// A few artists or genres at random, for the banner over their list.
+///
+/// Those with a few tracks come first: a banner that plays one song is a
+/// disappointment. A small library has to make do with what there is.
+pub fn features(conn: &Connection, kind: GroupKind) -> Result<Vec<Feature>, DbError> {
+    const FEATURES: usize = 5;
+    const ENOUGH_TRACKS: i64 = 3;
+
+    let groups = match kind {
+        GroupKind::Artist => artists(conn, -1, 0)?,
+        GroupKind::Genre => genres(conn, -1, 0)?,
+    };
+    let (mut first, mut rest): (Vec<_>, Vec<_>) = groups
+        .into_iter()
+        .filter(|g| !is_nobody(&g.name))
+        .partition(|g| g.track_count >= ENOUGH_TRACKS);
+    let mut rng = Rng::seeded();
+    let mut picked = Vec::with_capacity(FEATURES);
+    for from in [&mut first, &mut rest] {
+        while picked.len() < FEATURES && !from.is_empty() {
+            picked.push(from.swap_remove(rng.below(from.len())));
+        }
+    }
+
+    let mut covers = conn.prepare(&format!(
+        "SELECT tracks.artwork_id FROM tracks
+         WHERE {} = ?1 COLLATE NOCASE AND tracks.artwork_id IS NOT NULL
+         GROUP BY tracks.artwork_id
+         ORDER BY COUNT(*) DESC, tracks.artwork_id
+         LIMIT 4",
+        group_column(kind)
+    ))?;
+    picked
+        .into_iter()
+        .map(|group| {
+            let ids = covers.query_map([&group.name], |row| row.get(0))?;
+            Ok(Feature { artwork_ids: ids.filter_map(Result::ok).collect(), group })
+        })
+        .collect()
+}
+
+/// Whether any track is by this artist or of this genre.
+pub fn has_group(conn: &Connection, kind: GroupKind, name: &str) -> Result<bool, DbError> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM tracks WHERE {} = ?1 COLLATE NOCASE)",
+        group_column(kind)
+    );
+    Ok(!name.is_empty() && conn.query_row(&sql, [name], |row| row.get(0))?)
+}
+
+fn group_column(kind: GroupKind) -> &'static str {
+    match kind {
+        GroupKind::Artist => ALBUM_ARTIST,
+        GroupKind::Genre => "tracks.genre",
+    }
+}
+
+/// The release years the library holds, newest first, for the Songs filter.
+///
+/// Ends with `None` when some track declares no year.
+pub fn years(conn: &Connection) -> Result<Vec<Option<i64>>, DbError> {
+    // NULL sorts below every number, so a descending order puts it last.
+    let mut stmt = conn.prepare("SELECT DISTINCT year FROM tracks ORDER BY year DESC")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
 fn group_query(
     conn: &Connection,
     sql: &str,
@@ -2330,6 +2560,7 @@ fn escape_like(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn record(path: &str, title: &str, artist: &str, album: &str) -> TrackRecord {
         TrackRecord {
@@ -2877,6 +3108,69 @@ mod tests {
         assert_eq!(titles, ["First", "Second"]);
     }
 
+    /// `count` tracks by one artist, each of the genre and with its own cover.
+    fn songs(artist: &str, genre: &str, count: usize) -> Vec<TrackRecord> {
+        (0..count)
+            .map(|i| TrackRecord {
+                genre: genre.into(),
+                artwork_id: Some(format!("{artist}-{}", i / 2)),
+                ..record(&format!("C:\\M\\{artist}\\{i}.flac"), "Song", artist, "Album")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn features_are_different_names_with_enough_to_play() {
+        let mut conn = open_in_memory().expect("opening");
+        for i in 0..8 {
+            upsert_batch(&mut conn, &songs(&format!("Band {i}"), "Rock", 3)).expect("seeding");
+        }
+        upsert_batch(&mut conn, &songs("One Hit", "Pop", 1)).expect("seeding");
+        for _ in 0..20 {
+            let picked = features(&conn, GroupKind::Artist).expect("features");
+            let names: HashSet<_> = picked.iter().map(|f| f.group.name.clone()).collect();
+            assert_eq!((picked.len(), names.len()), (5, 5));
+            assert!(!names.contains("One Hit"));
+            // The cover two of its tracks share comes first.
+            assert!(picked.iter().all(|f| f.artwork_ids.len() == 2));
+            assert!(picked.iter().all(|f| f.artwork_ids[0] == format!("{}-0", f.group.name)));
+        }
+        // Too few genres to be choosy about.
+        assert_eq!(features(&conn, GroupKind::Genre).expect("features").len(), 2);
+    }
+
+    #[test]
+    fn a_placeholder_is_never_featured() {
+        let mut conn = open_in_memory().expect("opening");
+        for (artist, genre) in [
+            ("Various Artists", "Genre:"),
+            ("Unknown Artist", "Other"),
+            ("V.A", "Unknown genre"),
+            ("<unknown>", "Various"),
+            ("Various Cruelties", "Other Worldly"),
+        ] {
+            upsert_batch(&mut conn, &songs(artist, genre, 4)).expect("seeding");
+        }
+        let names = |kind| -> Vec<String> {
+            features(&conn, kind).expect("features").into_iter().map(|f| f.group.name).collect()
+        };
+        assert_eq!(names(GroupKind::Artist), ["Various Cruelties"]);
+        assert_eq!(names(GroupKind::Genre), ["Other Worldly"]);
+        assert!(features(&open_in_memory().expect("opening"), GroupKind::Genre)
+            .expect("an empty library")
+            .is_empty());
+    }
+
+    #[test]
+    fn a_group_is_known_by_the_name_its_list_shows() {
+        let mut conn = open_in_memory().expect("opening");
+        upsert_batch(&mut conn, &songs("Paramore", "Rock", 1)).expect("seeding");
+        let has = |kind, name| has_group(&conn, kind, name).expect("asking");
+        assert!(has(GroupKind::Artist, "paramore") && has(GroupKind::Genre, "Rock"));
+        assert!(!has(GroupKind::Genre, "Paramore") && !has(GroupKind::Artist, "Somebody"));
+        assert!(!has(GroupKind::Genre, ""));
+    }
+
     #[test]
     fn a_path_prefix_with_like_wildcards_is_not_a_wildcard() {
         let mut conn = open_in_memory().expect("opening");
@@ -3255,14 +3549,105 @@ mod tests {
         assert_eq!(titles(TrackQuality::Lossy), ["Squashed"], "48 kHz lossy is not hi-res");
     }
 
+    /// Every year the filter offers has to find something, and the tracks with
+    /// no year have to be reachable, since no year in the list would show them.
     #[test]
-    fn an_unknown_sort_or_quality_name_is_refused_rather_than_defaulted() {
+    fn the_songs_year_filter_finds_every_year_it_offers() {
+        let mut conn = discography();
+        upsert_batch(&mut conn, &[record(r"C:\M\f\1.flac", "Undated", "Unit", "Tape")])
+            .expect("seeding");
+        let count = |year: TrackYear| -> usize {
+            let filter = TrackFilter { year, ..TrackFilter::default() };
+            tracks(&conn, TrackSort::Title, false, &filter, 2_000, 0).expect("songs").len()
+        };
+
+        let offered = years(&conn).expect("years");
+        assert_eq!(offered, [Some(1990), Some(1983), Some(1981), None], "newest first, none last");
+        assert_eq!(count(TrackYear::Is(1983)), 2);
+        assert_eq!(count(TrackYear::Is(1990)), 1);
+        assert_eq!(count(TrackYear::Is(2001)), 0, "a year nothing carries is empty, not an error");
+        assert_eq!(count(TrackYear::Untagged), 1);
+        assert_eq!(count(TrackYear::Any), 6);
+    }
+
+    #[test]
+    fn the_songs_added_filter_reaches_back_as_far_as_it_says() {
+        const DAY: i64 = 24 * 60 * 60;
+        let mut conn = open_in_memory().expect("opening the database");
+        for (name, age) in [
+            ("Now", 0),
+            ("Days", 3 * DAY),
+            ("Weeks", 20 * DAY),
+            ("Months", 60 * DAY),
+            ("Old", 400 * DAY),
+        ] {
+            let path = format!(r"C:\M\a\{name}.flac");
+            upsert_batch(&mut conn, &[record(&path, name, "Unit", "Power")]).expect("seeding");
+            conn.execute(
+                "UPDATE tracks SET added_at = unixepoch() - ?1 WHERE path = ?2",
+                params![age, path],
+            )
+            .expect("ageing");
+        }
+        // A rescan of an old file must not make it a new one.
+        upsert_batch(&mut conn, &[record(r"C:\M\a\Old.flac", "Old", "Unit", "Power")])
+            .expect("rescanning");
+
+        let titles = |added: TrackAdded| -> Vec<String> {
+            let filter = TrackFilter { added, ..TrackFilter::default() };
+            tracks(&conn, TrackSort::Added, true, &filter, 2_000, 0)
+                .expect("songs")
+                .into_iter()
+                .map(|t| t.title)
+                .collect()
+        };
+        assert_eq!(titles(TrackAdded::Day), ["Now"]);
+        assert_eq!(titles(TrackAdded::Week), ["Now", "Days"]);
+        assert_eq!(titles(TrackAdded::Month), ["Now", "Days", "Weeks"]);
+        assert_eq!(titles(TrackAdded::Quarter), ["Now", "Days", "Weeks", "Months"]);
+        assert_eq!(titles(TrackAdded::Any).len(), 5);
+    }
+
+    /// The bound values are numbered by the terms before them, so the filters
+    /// are only right together if they are tried together.
+    #[test]
+    fn the_songs_filters_narrow_together() {
+        let conn = discography();
+        let filter = TrackFilter {
+            genre: Some("Post-Punk".into()),
+            quality: TrackQuality::Lossless,
+            year: TrackYear::Is(1981),
+            added: TrackAdded::Day,
+        };
+        let page = |offset| -> Vec<String> {
+            tracks(&conn, TrackSort::Title, false, &filter, 1, offset)
+                .expect("songs")
+                .into_iter()
+                .map(|t| t.title)
+                .collect()
+        };
+        assert_eq!(
+            (page(0), page(1), page(2)),
+            (vec!["Earlier".into()], vec!["Early".into()], vec![])
+        );
+    }
+
+    #[test]
+    fn an_unknown_sort_or_filter_name_is_refused_rather_than_defaulted() {
         assert_eq!(TrackSort::parse("title"), Some(TrackSort::Title));
         assert_eq!(TrackSort::parse("Title"), None, "the wire form is exact");
         assert_eq!(TrackSort::parse("rating"), None);
 
         assert_eq!(TrackQuality::parse("hires"), Some(TrackQuality::HiRes));
         assert_eq!(TrackQuality::parse("mp3"), None);
+
+        assert_eq!(TrackYear::parse("1998"), Some(TrackYear::Is(1998)));
+        assert_eq!(TrackYear::parse("none"), Some(TrackYear::Untagged));
+        assert_eq!(TrackYear::parse("90s"), None);
+        assert_eq!(TrackYear::parse(""), None);
+
+        assert_eq!(TrackAdded::parse("week"), Some(TrackAdded::Week));
+        assert_eq!(TrackAdded::parse("7"), None);
     }
 
     /// A genre filter narrows a list that is otherwise the whole table, so the
@@ -3382,6 +3767,8 @@ mod tests {
              DROP TABLE playlist_tracks;
              DROP TABLE playlists;
              DROP TABLE recent_tracks;
+             DROP TABLE downloads;
+             DROP TABLE saved_streams;
              PRAGMA user_version = 2;",
         )
         .expect("rewinding to v2");

@@ -5,6 +5,7 @@
    *  cover, and the tracks. What differs is only what the cover is taken from
    *  and whether a discography grid sits above the list. */
 
+  import { t, tn } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import Artwork from '../Artwork.svelte';
   import TrackList from '../TrackList.svelte';
@@ -47,17 +48,17 @@
   const subtitle = $derived.by(() => {
     const parts = selection.kind === 'album' ? [selection.artist] : [];
     if (library.tracksLoading && library.tracks.length === 0) {
-      parts.push('Loading…');
+      parts.push(t('common.loading'));
     } else {
       const count = library.tracks.length;
-      parts.push(`${count} ${count === 1 ? 'track' : 'tracks'}`);
+      parts.push(tn('count.tracks', count));
       if (totalSeconds > 0) parts.push(formatTime(totalSeconds));
     }
     return parts.filter(Boolean).join(' · ');
   });
 
   const kindLabel = $derived(
-    selection.kind === 'album' ? 'Album' : selection.kind === 'artist' ? 'Artist' : 'Genre'
+    selection.kind === 'album' ? t('field.album') : selection.kind === 'artist' ? t('field.artist') : t('field.genre')
   );
 
   const fallbackIcon = $derived(
@@ -123,7 +124,7 @@
 
 <div class="detail">
   <header class="head">
-    <button class="back" onclick={() => library.back()} aria-label="Back">
+    <button class="back" onclick={() => library.back()} aria-label={t('common.back')}>
       <Icon name="chevronLeft" size={18} />
     </button>
 
@@ -131,8 +132,8 @@
       class="cover"
       onclick={openPlayer}
       disabled={library.tracks.length === 0}
-      title="Open the player"
-      aria-label="Open the player"
+      title={t('player.open')}
+      aria-label={t('player.open')}
     >
       <div bind:this={artEl}>
         <Artwork {artworkId} size={132} fallback={fallbackIcon} radius="var(--r-md)" />
@@ -147,15 +148,15 @@
       <div class="actions">
         <button class="play" onclick={playAll} disabled={library.tracks.length === 0}>
           <Icon name="play" size={15} />
-          <span>Play</span>
+          <span>{t('common.play')}</span>
         </button>
       </div>
     </div>
   </header>
 
   {#if selection.kind === 'artist' && library.artistAlbums.length > 1}
-    <section class="discography" aria-label="Albums">
-      <p class="heading">{library.artistAlbums.length} albums</p>
+    <section class="discography" aria-label={t('nav.albums')}>
+      <p class="heading">{tn('count.albums', library.artistAlbums.length)}</p>
       <div class="strip">
         {#each library.artistAlbums as album (`${album.album}\u0000${album.artist}`)}
           <button class="mini" onclick={(e) => openAlbum(album, e)}>
@@ -170,15 +171,14 @@
 
   {#if library.tracksTruncated}
     <p class="note">
-      This selection holds more tracks than one query returns; only the first
-      {library.tracks.length} are listed.
+      {t('library.truncated', { count: library.tracks.length })}
     </p>
   {/if}
 
   {#if library.tracksLoading && library.tracks.length === 0}
-    <p class="note">Loading…</p>
+    <p class="note">{t('common.loading')}</p>
   {:else if library.tracks.length === 0}
-    <p class="note">Nothing here.</p>
+    <p class="note">{t('library.nothingHere')}</p>
   {:else}
     <TrackList
       tracks={library.tracks}
@@ -186,7 +186,7 @@
       showArtwork={selection.kind !== 'album'}
       showArtist={selection.kind !== 'album'}
       showAlbum={selection.kind !== 'album'}
-      label="{selectionTitle(selection)} tracks"
+      label={t('library.tracksOf', { name: selectionTitle(selection) })}
     />
   {/if}
 </div>

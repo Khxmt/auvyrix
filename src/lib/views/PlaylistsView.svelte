@@ -17,6 +17,7 @@
    *  the playlist tables, the 3-dot add-to-playlist menu can also fill one
    *  from anywhere in the app. */
 
+  import { formatDate, t, tn } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import PlaylistMosaic from './PlaylistMosaic.svelte';
   import ConfirmDialog from '../ConfirmDialog.svelte';
@@ -26,28 +27,31 @@
   import {
     ipc,
     IpcUnavailableError,
+    type LayoutId,
     type LibraryTrack,
     type PlaylistSortKey,
     type PlaylistSummary,
     type QueueItem
   } from '../ipc';
+  import { listKeys } from '../list-keys';
+  import ViewToggle from '../ViewToggle.svelte';
   import { library } from '../stores/library.svelte';
+  import { input } from '../stores/input.svelte';
   import { playlist, itemOfTrack } from '../stores/playlist.svelte';
   import { player, formatTime } from '../stores/player.svelte';
   import { toast } from '../stores/toast.svelte';
 
   type Tab = 'saved' | 'custom';
-  type Layout = 'list' | 'grid';
 
   // Enough random covers for both mosaics to slide through every one: two
   // full grid pages of nine, which the list mosaic walks as pages of four.
   const COVER_LIMIT = 18;
 
-  const sortOptions: { value: PlaylistSortKey; label: string }[] = [
-    { value: 'title', label: 'Title' },
-    { value: 'artist', label: 'Artist' },
-    { value: 'duration', label: 'Length' }
-  ];
+  const sortOptions: { value: PlaylistSortKey; label: string }[] = $derived([
+    { value: 'title', label: t('field.title') },
+    { value: 'artist', label: t('field.artist') },
+    { value: 'duration', label: t('field.length') }
+  ]);
 
   let activeTab = $state<Tab>('saved');
   let savedTab = $state<HTMLButtonElement | undefined>(undefined);
@@ -57,7 +61,7 @@
   let loaded = $state(false);
   let error = $state<string | null>(null);
   let pickers = $state(true);
-  let layout = $state<Layout>('grid');
+  let layout = $state<LayoutId>('grid');
   let artworks = $state<Record<number, string[]>>({});
   let artworkToken = 0;
   let createName = $state('');
@@ -129,7 +133,7 @@
         })
         .catch((e) => {
           if (cancelled || e instanceof IpcUnavailableError) return;
-          report('could not search the library', e);
+          report(t('playlist.searchFailed'), e);
         })
         .finally(() => {
           if (!cancelled && searchQuery.trim() === query) searching = false;
@@ -156,7 +160,7 @@
         loaded = true;
         return;
       }
-      error = `could not list playlists: ${e instanceof Error ? e.message : String(e)}`;
+      error = t('playlist.listFailed', { reason: e instanceof Error ? e.message : String(e) });
       loaded = true;
     }
   }
@@ -226,10 +230,10 @@
       await ipc.playlistCreate(name, playlist.items);
       createName = '';
       error = null;
-      toast.success(`Saved queue as “${name}”`);
+      toast.success(t('playlist.savedQueue', { name }));
       await load();
     } catch (e) {
-      report('could not create the playlist', e);
+      report(t('playlist.createFailed'), e);
     }
   }
 
@@ -240,11 +244,11 @@
       if (path === null) return;
       const summary = await ipc.playlistImportFile(path);
       error = null;
-      toast.success(`Imported “${summary.name}”`);
+      toast.success(t('playlist.imported', { name: summary.name }));
       await load();
       await open(summary.id);
     } catch (e) {
-      report('could not import that file', e);
+      report(t('playlist.importFailed'), e);
     }
   }
 
@@ -259,7 +263,7 @@
       selected = id;
       error = null;
     } catch (e) {
-      report('could not open the playlist', e);
+      report(t('playlist.openFailed'), e);
     }
   }
 
@@ -301,18 +305,36 @@
     return [
       {
         value: 'play',
-        label: current ? (player.isPlaying ? 'Pause' : 'Resume') : 'Play',
+        label: current ? (player.isPlaying ? t('common.pause') : t('common.resume')) : t('common.play'),
         icon: current && player.isPlaying ? 'pause' : 'play',
-        hint: current ? undefined : 'Double-click'
+        hint: current || input.mode === 'touch' ? undefined : t('common.doubleClick')
       },
-      { value: 'playlist', label: 'Add to playlist…', icon: 'playlist', divider: true },
-      { value: 'info', label: 'Song information & tags…', icon: 'info', divider: true }
+      { value: 'playlist', label: t('playlist.addMenu'), icon: 'playlist', divider: true },
+      { value: 'info', label: t('track.infoMenu'), icon: 'info', divider: true }
     ];
   });
+
+  /** Pause the row that is playing, play any other. */
+  function playOrToggle(id: number, index: number) {
+    const current = playlist.source === currentName && playlist.index === index;
+    if (current && player.isPlaying) player.pause();
+    else void play(id, index);
+  }
+
+  /** A mouse selects, a finger plays, for the reason in `TrackList.svelte`. */
+  function onRowClick(event: MouseEvent, id: number, index: number) {
+    if (input.isTap(event)) playOrToggle(id, index);
+    else if (!input.isTouch(event)) pickedRow = { id, index };
+  }
+
+  function onRowDoubleClick(event: MouseEvent, id: number, index: number) {
+    if (!input.isTouch(event)) void play(id, index);
+  }
 
   function openRowMenu(event: MouseEvent, id: number, index: number) {
     event.preventDefault();
     event.stopPropagation();
+    input.menuOpened(event);
     pickedRow = { id, index };
     const anchor = event.currentTarget;
     if (!(anchor instanceof HTMLElement)) return;
@@ -325,12 +347,7 @@
     rowMenu = null;
     if (open === null || track === null) return;
     if (value === 'play') {
-      const current = playlist.source === currentName && playlist.index === open.index;
-      if (current && player.isPlaying) {
-        player.pause();
-        return;
-      }
-      void play(open.id, open.index);
+      playOrToggle(open.id, open.index);
       return;
     }
     if (value === 'playlist') {
@@ -361,9 +378,9 @@
       error = null;
       const track = index === undefined ? undefined : selectedTracks[index];
       const label = track?.title ?? lists.find((list) => list.id === id)?.name ?? 'playlist';
-      toast.info(`Playing “${label}”`);
+      toast.info(t('playlist.playing', { name: label }));
     } catch (e) {
-      report('could not play the playlist', e);
+      report(t('playlist.playFailed'), e);
     }
   }
 
@@ -374,9 +391,9 @@
       if (path === null) return;
       await ipc.playlistExport(summary.id, path);
       error = null;
-      toast.success(`Exported “${summary.name}” to ${path}`);
+      toast.success(t('playlist.exported', { name: summary.name, file: path }));
     } catch (e) {
-      report('could not export the playlist', e);
+      report(t('playlist.exportFailed'), e);
     }
   }
 
@@ -402,7 +419,7 @@
       }
       error = null;
       pendingDelete = null;
-      toast.success(`Deleted playlist “${pending.summary.name}”`);
+      toast.success(t('playlist.deleted', { name: pending.summary.name }));
       await load();
       if (activeTab === 'custom' && editingId === null && lists[0]) {
         void selectCustom(lists[0].id);
@@ -415,14 +432,14 @@
       pendingDelete = {
         summary: pending.summary,
         busy: false,
-        error: `could not delete the playlist: ${e instanceof Error ? e.message : String(e)}`
+        error: t('playlist.deleteFailed', { reason: e instanceof Error ? e.message : String(e) })
       };
     }
   }
 
   function date(seconds: number): string {
     return seconds > 0
-      ? new Date(seconds * 1000).toLocaleDateString(undefined, {
+      ? formatDate(seconds, {
           year: 'numeric',
           month: 'short',
           day: 'numeric'
@@ -449,7 +466,7 @@
       const tracks = await ipc.playlistTracks(id);
       if (token === editLoadToken && editingId === id) editingTracks = tracks;
     } catch (e) {
-      if (token === editLoadToken) report('could not open the playlist', e);
+      if (token === editLoadToken) report(t('playlist.openFailed'), e);
     } finally {
       if (token === editLoadToken) editingLoading = false;
     }
@@ -463,12 +480,12 @@
       const id = await ipc.playlistCreate(name, []);
       customName = '';
       error = null;
-      toast.success(`Created custom playlist “${name}”`);
+      toast.success(t('playlist.createdCustom', { name }));
       await load();
       activeTab = 'custom';
       await selectCustom(id);
     } catch (e) {
-      report('could not create the playlist', e);
+      report(t('playlist.createFailed'), e);
     } finally {
       editBusy = false;
     }
@@ -485,9 +502,9 @@
       if (editingId === id) editingTracks = tracks;
       await load();
       error = null;
-      toast.success(`Added ${count} ${count === 1 ? 'track' : 'tracks'} from the queue`);
+      toast.success(tn('playlist.addedFromQueue', count));
     } catch (e) {
-      report('could not add the queue to the playlist', e);
+      report(t('playlist.addQueueFailed'), e);
     } finally {
       editBusy = false;
     }
@@ -503,9 +520,9 @@
       if (editingId === id) editingTracks = tracks;
       await load();
       error = null;
-      toast.success(`Added “${track.title}”`);
+      toast.success(t('playlist.addedOne', { title: track.title }));
     } catch (e) {
-      report('could not add the track', e);
+      report(t('playlist.addOneFailed'), e);
     } finally {
       editBusy = false;
     }
@@ -521,9 +538,9 @@
       if (editingId === id) editingTracks = tracks;
       await load();
       error = null;
-      toast.info(`Deleted “${track.title}” from “${name}”`);
+      toast.info(t('playlist.trackDeleted', { title: track.title, playlist: name }));
     } catch (e) {
-      report('could not delete the track', e);
+      report(t('playlist.trackDeleteFailed'), e);
     } finally {
       editBusy = false;
     }
@@ -540,7 +557,7 @@
       await load();
       error = null;
     } catch (e) {
-      report('could not move the track', e);
+      report(t('playlist.moveFailed'), e);
     } finally {
       editBusy = false;
     }
@@ -558,10 +575,13 @@
       error = null;
       const field = sortOptions.find((option) => option.value === sortKey)?.label ?? sortKey;
       toast.success(
-        `Sorted “${name}” by ${field.toLowerCase()} (${sortDesc ? 'descending' : 'ascending'})`
+        t(sortDesc ? 'playlist.sortedDesc' : 'playlist.sortedAsc', {
+          name,
+          field: field.toLocaleLowerCase()
+        })
       );
     } catch (e) {
-      report('could not sort the playlist', e);
+      report(t('playlist.sortFailed'), e);
     } finally {
       editBusy = false;
     }
@@ -577,9 +597,9 @@
         index === undefined
           ? editingSummary?.name ?? 'playlist'
           : editingTracks[index]?.title ?? editingSummary?.name ?? 'playlist';
-      toast.info(`Playing “${label}”`);
+      toast.info(t('playlist.playing', { name: label }));
     } catch (e) {
-      report('could not play the playlist', e);
+      report(t('playlist.playFailed'), e);
     }
   }
 </script>
@@ -597,10 +617,9 @@
         <span class="main">
           <span class="title truncate">{summary.name}</span>
           <span class="meta truncate">
-            {summary.track_count}
-            {summary.track_count === 1 ? 'track' : 'tracks'}
+            {tn('count.tracks', summary.track_count)}
             {#if summary.total_duration > 0}· {formatTime(summary.total_duration)}{/if}
-            {#if date(summary.updated_at)}· changed {date(summary.updated_at)}{/if}
+            {#if date(summary.updated_at)}{t('playlist.changed', { date: date(summary.updated_at) })}{/if}
           </span>
         </span>
         <span class="chev" aria-hidden="true">
@@ -612,64 +631,81 @@
           class="act small"
           disabled={summary.track_count === 0}
           onclick={() => play(summary.id)}
-          title="Play this playlist as the queue"
+          title={t('playlist.playHint')}
         >
-          Play
+          {t('common.play')}
         </button>
         {#if pickers}
           <button
             class="act small"
             disabled={summary.track_count === 0}
             onclick={() => exportPlaylist(summary)}
-            title="Write as .m3u (a .pls name writes pls)"
+            title={t('playlist.exportHint')}
           >
-            Export…
+            {t('common.export')}
           </button>
         {/if}
         <button
           class="act small danger"
           onclick={() => askDelete(summary)}
-          aria-label={`Delete playlist “${summary.name}”`}
-          title="Delete playlist"
+          aria-label={t('playlist.deleteNamed', { name: summary.name })}
+          title={t('playlist.delete')}
         >
-          Delete
+          {t('common.delete')}
         </button>
       </div>
     </div>
 
     {#if selected === summary.id}
-      <div class="tracks" role="list" aria-label={`Tracks in ${summary.name}`}>
+      <div
+        class="tracks"
+        role="list"
+        aria-label={t('playlist.tracksIn', { name: summary.name })}
+        {@attach listKeys({ count: () => selectedTracks.length })}
+      >
         {#each selectedTracks as track, i (track.path + '#' + i)}
           {@const current = playlist.source === summary.name && playlist.index === i}
-          <button
-            class="track"
-            class:current
-            class:picked={pickedRow?.id === summary.id && pickedRow.index === i}
-            aria-current={current ? 'true' : undefined}
-            onclick={() => (pickedRow = { id: summary.id, index: i })}
-            ondblclick={() => play(summary.id, i)}
-            oncontextmenu={(event) => openRowMenu(event, summary.id, i)}
-            onkeydown={(event) => onRowKeyDown(event, summary.id, i)}
-            title={track.path}
-          >
-            <span class="num">
-              {#if current}
-                <Icon name={player.isPlaying ? 'pause' : 'play'} size={13} />
-              {:else}
-                {i + 1}
-              {/if}
-            </span>
-            <span class="main">
-              <span class="title truncate">{track.title}</span>
-              {#if track.subtitle}
-                <span class="artist truncate">{track.subtitle}</span>
-              {/if}
-            </span>
-            <span class="time">{track.duration > 0 ? formatTime(track.duration) : ''}</span>
-          </button>
+          <div class="line" role="listitem" data-index={i}>
+            <button
+              class="track"
+              class:current
+              class:picked={pickedRow?.id === summary.id && pickedRow.index === i}
+              aria-current={current ? 'true' : undefined}
+              onclick={(event) => onRowClick(event, summary.id, i)}
+              ondblclick={(event) => onRowDoubleClick(event, summary.id, i)}
+              oncontextmenu={(event) => openRowMenu(event, summary.id, i)}
+              onkeydown={(event) => onRowKeyDown(event, summary.id, i)}
+              title={track.path}
+            >
+              <span class="num">
+                {#if current}
+                  <Icon name={player.isPlaying ? 'pause' : 'play'} size={13} />
+                {:else}
+                  {i + 1}
+                {/if}
+              </span>
+              <span class="main">
+                <span class="title truncate">{track.title}</span>
+                {#if track.subtitle}
+                  <span class="artist truncate">{track.subtitle}</span>
+                {/if}
+              </span>
+              <span class="time">{track.duration > 0 ? formatTime(track.duration) : ''}</span>
+            </button>
+            {#if input.mode === 'touch'}
+              <button
+                class="iconbtn"
+                onclick={(event) => openRowMenu(event, summary.id, i)}
+                aria-label={t('track.actions')}
+                aria-haspopup="menu"
+              >
+                <Icon name="more" size={18} />
+              </button>
+            {/if}
+          </div>
         {/each}
         {#if selectedTracks.length === 0}
-          <p class="hint pad">This playlist has no tracks.</p>
+          <p class="hint pad">{t('playlist.noTracks')}</p>
         {/if}
       </div>
     {/if}
@@ -678,24 +714,22 @@
 
 <div class="screen">
   <header class="head">
-    <h1>Playlists</h1>
+    <h1>{t('nav.playlists')}</h1>
     <p>
       {#if activeTab === 'saved'}
-        {lists.length}
-        {lists.length === 1 ? 'playlist' : 'playlists'}
+        {tn('count.playlists', lists.length)}
         {#if playlist.items.length > 0}
-          · {playlist.items.length} in the queue
+          {t('playlist.inQueue', { count: playlist.items.length })}
         {/if}
       {:else if editingSummary}
-        Editing “{editingSummary.name}” · {editingTracks.length}
-        {editingTracks.length === 1 ? 'track' : 'tracks'}
+        {tn('playlist.editing', editingTracks.length, { name: editingSummary.name })}
       {:else}
-        Build and arrange a playlist by hand — add songs, delete them, reorder, or sort.
+        {t('playlist.customIntro')}
       {/if}
     </p>
   </header>
 
-  <div class="tabs" role="tablist" aria-label="Playlist views">
+  <div class="tabs" role="tablist" aria-label={t('playlist.views')}>
     <button
       bind:this={savedTab}
       class="tab"
@@ -708,7 +742,7 @@
       onclick={() => selectTab('saved')}
       onkeydown={onTabKeyDown}
     >
-      Saved
+      {t('common.saved')}
       <span class="count">{lists.length}</span>
     </button>
     <button
@@ -723,7 +757,7 @@
       onclick={() => selectTab('custom')}
       onkeydown={onTabKeyDown}
     >
-      Custom playlist
+      {t('playlist.custom')}
     </button>
   </div>
 
@@ -738,9 +772,9 @@
           class="name"
           type="text"
           bind:value={createName}
-          placeholder="Name for the current queue"
+          placeholder={t('playlist.queueName')}
           spellcheck="false"
-          aria-label="New playlist name"
+          aria-label={t('playlist.newName')}
           onkeydown={(e) => {
             if (e.key === 'Enter') void createFromQueue();
           }}
@@ -749,56 +783,39 @@
           class="act"
           disabled={createName.trim() === '' || playlist.items.length === 0}
           onclick={createFromQueue}
-          title={playlist.items.length === 0 ? 'Play something first — the queue is what gets saved' : ''}
+          title={playlist.items.length === 0 ? t('playlist.needQueueSave') : ''}
         >
-          Save playlist
+          {t('playlist.save')}
         </button>
         {#if pickers}
-          <button class="act" onclick={importFile} title="Import an .m3u or .pls file">
-            Import…
+          <button class="act" onclick={importFile} title={t('playlist.importHint')}>
+            {t('common.import')}
           </button>
         {/if}
         <div class="spacer"></div>
-        <div class="view-toggle" role="group" aria-label="Saved playlists view">
-          <button
-            class="view-btn"
-            class:on={layout === 'list'}
-            aria-pressed={layout === 'list'}
-            onclick={() => (layout = 'list')}
-            title="List view"
-          >
-            <Icon name="list" size={15} />
-            <span>List</span>
-          </button>
-          <button
-            class="view-btn"
-            class:on={layout === 'grid'}
-            aria-pressed={layout === 'grid'}
-            onclick={() => (layout = 'grid')}
-            title="Grid view"
-          >
-            <Icon name="grid" size={15} />
-            <span>Grid</span>
-          </button>
-        </div>
+        <ViewToggle
+          value={layout}
+          label={t('playlist.savedView')}
+          onChange={(value) => (layout = value)}
+        />
       </div>
 
       {#if lists.length === 0}
         <div class="empty">
           <Icon name="playlist" size={36} weight={1.4} />
-          <p>{loaded ? 'No playlists yet.' : 'Loading…'}</p>
+          <p>{loaded ? t('playlist.noneSentence') : t('common.loading')}</p>
           {#if loaded}
-            <p class="hint">Play a list, then save the queue under a name above.</p>
+            <p class="hint">{t('playlist.noneHint')}</p>
           {/if}
         </div>
       {:else if layout === 'list'}
-        <div class="list" role="list" aria-label="Saved playlists">
+        <div class="list" role="list" aria-label={t('playlist.savedList')}>
           {#each lists as summary (summary.id)}
             {@render playlistBlock(summary, false)}
           {/each}
         </div>
       {:else}
-        <div class="cards" role="list" aria-label="Saved playlists">
+        <div class="cards" role="list" aria-label={t('playlist.savedList')}>
           {#each lists as summary (summary.id)}
             {@render playlistBlock(summary, true)}
           {/each}
@@ -809,7 +826,7 @@
     <div class="panel" id="custom-playlist-panel" role="tabpanel" aria-labelledby="custom-playlist-tab">
       <div class="toolbar">
         <label class="pick">
-          <span class="pick-label">Playlist</span>
+          <span class="pick-label">{t('playlist.one')}</span>
           <span class="select-wrap">
             <select
               class="custom-select"
@@ -819,10 +836,10 @@
                 void selectCustom(value === '' ? null : Number(value));
               }}
               disabled={lists.length === 0 || editBusy}
-              aria-label="Playlist to edit"
+              aria-label={t('playlist.toEdit')}
             >
               {#if lists.length === 0}
-                <option value="">{loaded ? 'No playlists yet' : 'Loading…'}</option>
+                <option value="">{loaded ? t('playlist.noneYet') : t('common.loading')}</option>
               {/if}
               {#each lists as list (list.id)}
                 <option value={String(list.id)}>{list.name} ({list.track_count})</option>
@@ -843,9 +860,9 @@
             class="name"
             type="text"
             bind:value={customName}
-            placeholder="Name for a new custom playlist"
+            placeholder={t('playlist.customNameHint')}
             spellcheck="false"
-            aria-label="New custom playlist name"
+            aria-label={t('playlist.customName')}
             disabled={editBusy}
           />
           <button
@@ -853,7 +870,7 @@
             type="submit"
             disabled={customName.trim() === '' || editBusy}
           >
-            Create playlist
+            {t('playlist.create')}
           </button>
         </form>
       </div>
@@ -861,27 +878,25 @@
       {#if editingId === null}
         <div class="empty">
           <Icon name="playlist" size={36} weight={1.4} />
-          <p>{loaded ? 'Choose a playlist above or create a custom one.' : 'Loading…'}</p>
+          <p>{loaded ? t('playlist.chooseFirst') : t('common.loading')}</p>
           {#if loaded}
             <p class="hint">
-              Custom playlists can be filled from your library, the queue, or any track's 3-dot
-              menu.
+              {t('playlist.customHelp')}
             </p>
           {/if}
         </div>
       {:else if editingLoading}
         <div class="empty">
-          <p>Loading songs…</p>
+          <p>{t('playlist.loadingSongs')}</p>
         </div>
       {:else}
         {@const summary = editingSummary}
         <div class="editor">
           <div class="editor-head">
             <div class="editor-title">
-              <h2 class="truncate">{summary?.name ?? 'Playlist'}</h2>
+              <h2 class="truncate">{summary?.name ?? t('playlist.one')}</h2>
               <p class="note">
-                {editingTracks.length}
-                {editingTracks.length === 1 ? 'track' : 'tracks'}
+                {tn('count.tracks', editingTracks.length)}
                 {#if editingDuration > 0}
                   · {formatTime(editingDuration)}
                 {/if}
@@ -893,28 +908,28 @@
                 class="act"
                 disabled={editingTracks.length === 0 || editBusy}
                 onclick={() => playCustom()}
-                title="Play this playlist as the queue"
+                title={t('playlist.playHint')}
               >
-                Play
+                {t('common.play')}
               </button>
               <button
                 class="act danger"
                 disabled={editBusy}
                 onclick={() => askDelete(summary)}
-                title="Delete playlist"
+                title={t('playlist.delete')}
               >
-                Delete playlist
+                {t('playlist.delete')}
               </button>
             {/if}
           </div>
 
           <div class="toolbar">
-            <span class="note">Sort</span>
+            <span class="note">{t('common.sort')}</span>
             <select
               class="custom-select small"
               value={sortKey}
               onchange={(e) => (sortKey = e.currentTarget.value as PlaylistSortKey)}
-              aria-label="Sort songs by"
+              aria-label={t('songs.sortBy')}
               disabled={editingTracks.length < 2 || editBusy}
             >
               {#each sortOptions as option (option.value)}
@@ -926,17 +941,17 @@
               disabled={editingTracks.length < 2 || editBusy}
               onclick={() => (sortDesc = !sortDesc)}
               aria-pressed={sortDesc}
-              title="Toggle sort direction"
+              title={t('playlist.toggleSort')}
             >
-              {sortDesc ? 'Descending' : 'Ascending'}
+              {sortDesc ? t('songs.descending') : t('songs.ascending')}
             </button>
             <button
               class="act small"
               disabled={editingTracks.length < 2 || editBusy}
               onclick={sortCustom}
-              title="Sort the saved order"
+              title={t('playlist.sortHint')}
             >
-              Sort
+              {t('common.sort')}
             </button>
             <div class="spacer"></div>
             <button
@@ -944,10 +959,10 @@
               disabled={playlist.items.length === 0 || editBusy}
               onclick={addQueueToCustom}
               title={playlist.items.length === 0
-                ? 'Play something first — the queue is what gets added'
-                : 'Append every current queue track'}
+                ? t('playlist.needQueueAdd')
+                : t('playlist.appendQueue')}
             >
-              Add queue ({playlist.items.length})
+              {t('playlist.addQueue', { count: playlist.items.length })}
             </button>
           </div>
 
@@ -956,17 +971,18 @@
               <Icon name="search" size={15} />
               <input
                 type="text"
+                data-search
                 bind:value={searchQuery}
-                placeholder="Search the library to add songs"
-                aria-label="Search the library to add songs"
+                placeholder={t('playlist.searchToAdd')}
+                aria-label={t('playlist.searchToAdd')}
                 spellcheck="false"
               />
               {#if searchQuery !== ''}
                 <button
                   class="clear-search"
                   onclick={() => (searchQuery = '')}
-                  aria-label="Clear song search"
-                  title="Clear search"
+                  aria-label={t('playlist.clearSongSearch')}
+                  title={t('common.clearSearch')}
                 >
                   <Icon name="close" size={13} />
                 </button>
@@ -974,26 +990,26 @@
             </span>
             <span class="note">
               {#if searching}
-                Searching…
+                {t('common.searching')}
               {:else if searchQuery.trim() !== ''}
-                Add a song from the results below.
+                {t('playlist.addFromResults')}
               {/if}
             </span>
           </div>
 
           {#if searchQuery.trim() !== ''}
-            <div class="search-results" aria-label="Library search results">
+            <div class="search-results" aria-label={t('playlist.libraryResults')}>
               {#if searching && searchResults.length === 0}
-                <p class="hint pad">Searching the library…</p>
+                <p class="hint pad">{t('playlist.searchingLibrary')}</p>
               {:else if searchResults.length === 0}
-                <p class="hint pad">No songs match “{searchQuery.trim()}”.</p>
+                <p class="hint pad">{t('playlist.noSongMatch', { query: searchQuery.trim() })}</p>
               {:else}
                 {#each searchResults as track (track.id)}
                   <div class="result">
                     <span class="main">
                       <span class="title truncate">{track.title}</span>
                       <span class="artist truncate">
-                        {track.artist || 'Unknown artist'}{#if track.album} · {track.album}{/if}
+                        {track.artist || t('common.unknownArtist')}{#if track.album} · {track.album}{/if}
                       </span>
                     </span>
                     <span class="time">{track.duration > 0 ? formatTime(track.duration) : ''}</span>
@@ -1001,9 +1017,9 @@
                       class="act small"
                       disabled={editBusy}
                       onclick={() => addSearchTrack(track)}
-                      aria-label={`Add “${track.title}” to the playlist`}
+                      aria-label={t('playlist.addTitle', { title: track.title })}
                     >
-                      Add
+                      {t('common.add')}
                     </button>
                   </div>
                 {/each}
@@ -1014,16 +1030,17 @@
           <div
             class="tracks editable"
             role="list"
-            aria-label={`Songs in ${summary?.name ?? 'playlist'}`}
+            aria-label={t('playlist.songsIn', { name: summary?.name ?? 'playlist' })}
+            {@attach listKeys({ count: () => editingTracks.length })}
           >
             {#each editingTracks as track, i (track.path + '#' + i)}
               {@const current = summary !== null && playlist.source === summary.name && playlist.index === i}
-              <div class="edit-row" class:current role="listitem">
+              <div class="edit-row" class:current role="listitem" data-index={i}>
                 <button
                   class="play"
                   onclick={() => playCustom(i)}
                   title={track.path}
-                  aria-label={`Play “${track.title}”`}
+                  aria-label={t('playlist.playTitle', { title: track.title })}
                 >
                   <span class="num">
                     {#if current}
@@ -1044,8 +1061,8 @@
                   class="iconbtn up"
                   disabled={i === 0 || editBusy}
                   onclick={() => moveCustomTrack(i, i - 1)}
-                  aria-label={`Move “${track.title}” up`}
-                  title="Move up"
+                  aria-label={t('common.moveUpItem', { title: track.title })}
+                  title={t('common.moveUp')}
                 >
                   <Icon name="chevronDown" size={14} />
                 </button>
@@ -1053,8 +1070,8 @@
                   class="iconbtn"
                   disabled={i === editingTracks.length - 1 || editBusy}
                   onclick={() => moveCustomTrack(i, i + 1)}
-                  aria-label={`Move “${track.title}” down`}
-                  title="Move down"
+                  aria-label={t('common.moveDownItem', { title: track.title })}
+                  title={t('common.moveDown')}
                 >
                   <Icon name="chevronDown" size={14} />
                 </button>
@@ -1062,8 +1079,8 @@
                   class="iconbtn danger"
                   disabled={editBusy}
                   onclick={() => removeCustomTrack(i, track)}
-                  aria-label={`Delete “${track.title}” from the playlist`}
-                  title="Delete from playlist"
+                  aria-label={t('playlist.removeTitle', { title: track.title })}
+                  title={t('playlist.removeFrom')}
                 >
                   <Icon name="close" size={14} />
                 </button>
@@ -1071,8 +1088,7 @@
             {/each}
             {#if editingTracks.length === 0}
               <p class="hint pad">
-                No songs yet. Search the library above, add the queue, or use a track's 3-dot menu
-                to add it here.
+                {t('playlist.noSongsYet')}
               </p>
             {/if}
           </div>
@@ -1084,11 +1100,11 @@
 
 {#if pendingDelete}
   <ConfirmDialog
-    title="Delete playlist?"
+    title={t('playlist.deleteAsk')}
     message={pendingDelete.summary.track_count === 0
-      ? `Delete the empty playlist “${pendingDelete.summary.name}”? This cannot be undone. Audio files stay on disk.`
-      : `Delete “${pendingDelete.summary.name}” and its ${pendingDelete.summary.track_count} ${pendingDelete.summary.track_count === 1 ? 'track' : 'tracks'}? This cannot be undone. Audio files stay on disk.`}
-    confirmLabel="Delete playlist"
+      ? t('playlist.deleteEmptyWarn', { name: pendingDelete.summary.name })
+      : tn('playlist.deleteWarn', pendingDelete.summary.track_count, { name: pendingDelete.summary.name })}
+    confirmLabel={t('playlist.delete')}
     busy={pendingDelete.busy}
     error={pendingDelete.error}
     onConfirm={confirmDelete}
@@ -1102,7 +1118,7 @@
     y={rowMenu.y}
     items={rowActions}
     heading={menuRow.title}
-    label="Track actions"
+    label={t('track.actions')}
     onChoose={chooseRowAction}
     onClose={() => (rowMenu = null)}
   />
@@ -1287,43 +1303,6 @@
     color: var(--danger);
   }
 
-  .view-toggle {
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    height: calc(var(--ctl-size) + 6px);
-    padding: 2px;
-    gap: 2px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    background: var(--bg-base);
-  }
-
-  .view-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 100%;
-    padding: 0 10px;
-    border-radius: calc(var(--r-md) - 2px);
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-muted);
-    transition:
-      background var(--t-fast) var(--ease-out),
-      color var(--t-fast) var(--ease-out);
-  }
-
-  .view-btn:hover:not(.on) {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-
-  .view-btn.on {
-    background: var(--bg-selected);
-    color: var(--accent);
-  }
-
   .note {
     font-size: 12px;
     color: var(--text-faint);
@@ -1486,7 +1465,16 @@
     overflow-y: auto;
   }
 
+  .line {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
   .track {
+    flex: 1;
+    min-width: 0;
+    min-height: var(--hit-min);
     display: flex;
     align-items: center;
     gap: 10px;
@@ -1497,6 +1485,15 @@
     transition:
       background var(--t-fast) var(--ease-out),
       color var(--t-fast) var(--ease-out);
+  }
+
+  /* A card is narrow, and the ⋮ takes what the title had. */
+  :global([data-input='touch']) .grid-card .track .time {
+    display: none;
+  }
+
+  :global([data-input='touch']) .grid-card .track .num {
+    width: 20px;
   }
 
   .track:hover {
@@ -1810,8 +1807,8 @@
     flex: none;
     display: grid;
     place-items: center;
-    width: 26px;
-    height: 26px;
+    width: max(26px, var(--hit-min));
+    height: max(26px, var(--hit-min));
     border-radius: var(--r-xs);
     color: var(--text-muted);
     opacity: 0.72;

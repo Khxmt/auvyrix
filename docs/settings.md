@@ -18,14 +18,24 @@ created on first write.
 ```json
 {
   "version": 1,
+  "general": {
+    "language": "en-US",
+    "region": null,
+    "time_zone": null,
+    "nickname": "",
+    "setup_done": false,
+    "hints_done": false
+  },
   "ui": {
     "skin": "aurora",
     "theme": "dark",
     "density": "comfortable",
+    "settings_view": "grid",
     "motion": "full",
     "gradient": "soft",
     "transparency": "off",
     "art_backdrop": "blend",
+    "player_art": "cover",
     "art_cover_bg": false,
     "art_hide_carousel": false,
     "seek_style": "default",
@@ -68,9 +78,42 @@ created on first write.
     "font_size": "medium"
   },
   "streaming": {
+    "show_discover": true,
     "show_radio": false,
     "show_podcasts": false,
-    "show_servers": false
+    "show_servers": false,
+    "prefer": "original",
+    "cache_limit_mb": 2048,
+    "download_folder": "",
+    "save_format": "original"
+  },
+  "visualizer": {
+    "player": false,
+    "mini": false,
+    "preset": null,
+    "cycle": "random",
+    "cycle_seconds": 30,
+    "blend_seconds": 3,
+    "change_on_track": true,
+    "sensitivity_pct": 100,
+    "dim_pct": 35,
+    "quality": "medium",
+    "fps": 60,
+    "hide_art": false
+  },
+  "background": {
+    "mode": "gradient",
+    "gradient": "accent",
+    "color_a": null,
+    "color_b": null,
+    "strength_pct": 30,
+    "change": "day",
+    "fade_pct": 75,
+    "blur_px": 4
+  },
+  "heroes": {
+    "show": true,
+    "online": true
   },
   "dsp": {
     "enabled": true,
@@ -101,16 +144,24 @@ created on first write.
 
 | Field | Values | Default |
 |---|---|---|
+| `general.language` | `en-US`, `fil` | `en-US` |
+| `general.region` | two-letter ISO 3166 country code, or `null` to follow Windows | `null` |
+| `general.time_zone` | IANA zone name, or `null` to follow Windows | `null` |
+| `general.nickname` | up to 32 characters, or empty for no name | empty |
+| `general.setup_done` | `true`, `false` | `false` |
+| `general.hints_done` | `true`, `false` | `false` |
 | `ui.skin` | `aurora`, `deck`, `mono` | `aurora` |
 | `ui.theme` | `dark`, `light`, `system` | `dark` |
 | `ui.density` | `comfortable`, `compact` | `comfortable` |
+| `ui.settings_view` | `grid`, `list` | `grid` |
 | `ui.motion` | `full`, `reduced` | `full` |
 | `ui.gradient` | `off`, `soft`, `vivid` | `soft` |
 | `ui.transparency` | `off`, `subtle`, `strong` | `off` |
 | `ui.art_backdrop` | `blend`, `default` | `blend` |
+| `ui.player_art` | `cover`, `cd` | `cover` |
 | `ui.art_cover_bg` | `true`, `false` | `false` |
 | `ui.art_hide_carousel` | `true`, `false` | `false` |
-| `ui.seek_style` | `default`, `line`, `pulse` | `default` |
+| `ui.seek_style` | `default`, `line`, `pulse`, `wave`, `capsule`, `segments` | `default` |
 | `ui.footer_art_disc` | `true`, `false` | `false` |
 | `ui.player_queue_pane` | `true`, `false` | `false` |
 | `ui.queue_pane_placement` | `under`, `side` | `under` |
@@ -140,9 +191,34 @@ created on first write.
 | `lyrics.auto_search` | `true`, `false` | `true` |
 | `lyrics.embed_fetched` | `true`, `false` | `true` |
 | `lyrics.font_size` | `small`, `medium`, `large` | `medium` |
+| `streaming.show_discover` | `true`, `false` | `true` |
 | `streaming.show_radio` | `true`, `false` | `false` |
 | `streaming.show_podcasts` | `true`, `false` | `false` |
 | `streaming.show_servers` | `true`, `false` | `false` |
+| `streaming.prefer` | `original`, `smaller` | `original` |
+| `streaming.cache_limit_mb` | `256` to `65536` | `2048` |
+| `streaming.download_folder` | an absolute path, or empty for `Auvyrix` in the user's Music folder | empty |
+| `streaming.save_format` | `original`, `alac`, `aac` or `mp3` | `original` |
+| `visualizer.player`, `visualizer.mini` | `true`, `false` | `false` |
+| `visualizer.preset` | id from `src/lib/visualizer/presets.json`, or `null` for the first | `null` |
+| `visualizer.cycle` | `off`, `order`, `random` | `random` |
+| `visualizer.cycle_seconds` | 10–300 | `30` |
+| `visualizer.blend_seconds` | 0–10 | `3` |
+| `visualizer.change_on_track` | `true`, `false` | `true` |
+| `visualizer.sensitivity_pct` | 25–300 | `100` |
+| `visualizer.dim_pct` | 0–80 | `35` |
+| `visualizer.quality` | `low`, `medium`, `high` | `medium` |
+| `visualizer.fps` | `30`, `60` | `60` |
+| `visualizer.hide_art` | `true`, `false` | `false` |
+| `background.mode` | `off`, `gradient`, `wallpaper` | `gradient` |
+| `background.gradient` | `accent`, `ocean`, `sunset`, `forest`, `violet`, `custom` | `accent` |
+| `background.color_a`, `background.color_b` | `#rrggbb`, or `null` for the accent's | `null` |
+| `background.strength_pct` | 10–60 | `30` |
+| `background.change` | `launch`, `hour`, `day`, `manual` | `day` |
+| `background.fade_pct` | 50–95 | `75` |
+| `background.blur_px` | 0–40 | `4` |
+| `heroes.show` | `true`, `false` | `true` |
+| `heroes.online` | `true`, `false` | `true` |
 | `playback.repeat` | `off`, `all`, `one` | `off` |
 | `playback.shuffle` | `true`, `false` | `false` |
 
@@ -159,7 +235,7 @@ than an error, while a missing root simply contributes no files to the next scan
 
 `folders` carries more weight than the rest of the file: it is also the webview's filesystem
 allowlist. `assetProtocol.scope` is empty in `tauri.conf.json`, and `lib.rs` widens it at
-startup to the artwork cache plus exactly these paths. Adding a folder in the settings screen
+startup to the artwork cache, the wallpaper and banner photo caches and exactly these paths. Adding a folder in the settings screen
 is therefore a grant of read access under it, which is why the list is explicit rather than
 inferred from whatever has been played.
 
@@ -215,15 +291,30 @@ neither the carousel nor a cover behind it would have no artwork on the screen a
 keeps its space in the layout when hidden, so the controls stay where they were, and it keeps its
 drag, so the background still changes track under the pointer.
 
-`ui.seek_style` is presentation only — all three are the same control, with the same drag, the same
-keyboard and the same ARIA, and all three keep the handle hidden until the pointer is over the bar
-or the bar is being dragged. `default` is the rail with a round handle. `line` swaps that handle
+`ui.player_art` is what the full-screen player's artwork is drawn as, and is independent of
+`art_backdrop`, which is what is behind it. `cover` is the flat cover. `cd` is a CD case: the track
+playing stands ajar with the whole cover on its lid and the disc half out behind it, and the tracks
+either side are cases still shut. The disc turns while the track plays and stops where it was on
+pause — paused, not removed — and carries the same hand-written reduced-motion rules as
+`footer_art_disc`. Only what is drawn inside each cover's box changes, so the carousel, its drag and
+`art_hide_carousel` behave the same with either.
+
+`ui.seek_style` is presentation only — all six are the same control, with the same drag, the same
+keyboard and the same ARIA. `default`, `line`, `pulse` and `segments` keep the handle hidden until
+the pointer is over the bar or the bar is being dragged; `wave` always shows it, and `capsule` has
+none. `default` is the rail with a round handle. `line` swaps that handle
 for a thin marker standing across the rail. `pulse` draws the played part as an ECG trace that
 scrolls one beat per cycle while the track plays and freezes when it pauses; its duration cannot be
 a motion token, since a token collapsed to 1ms would spin it rather than stop it, so it honours
 `prefers-reduced-motion` and `data-motion="reduced"` with rules of its own. Its beats are not a
 tiling: fourteen different ones are generated from a fixed seed and drawn twice, and the scroll
 travels exactly one of those periods, which is how an irregular trace still loops without a seam.
+`wave` draws the played part as a travelling wave, with a marker standing in a gap between it and
+the rail; it flattens to a line when the track pauses and while it is being dragged, and follows the
+same reduced-motion rules as `pulse`. `capsule` is a bar twice the skin's rail height whose fill edge
+is the position, and which grows under the pointer. `segments` shows the default rail and fill
+through a row of slots, so the tick the position is inside is lit part-way. None of them is a
+waveform: the shapes are decoration, and say nothing about the audio beyond how far in it is.
 
 `ui.footer_art_disc` draws the now-playing bar's cover as a disc that turns while the track plays
 and stops where it was when it pauses — paused, not removed, so it picks the turn back up rather
@@ -308,6 +399,20 @@ looking at a lamp is.
 Five colours rather than one accent: a set of lamps in one colour is a row of identical dots, and the
 point of a lamp beside a switch is knowing which switch it belongs to without reading the label.
 
+`general` is what the setup page asks for: the language, where the clock is, and what the greeting
+calls the listener. `setup_done` and `hints_done` are absent from a file written before the section
+existed, so they read as `false`, and someone who already had Auvyrix sees the setup page once too.
+Nothing else in their file changes. The pickers on that page write as they are clicked, so skipping
+it keeps a language or a country already picked there.
+
+`general.region` decides whether the clock says 6:00 PM or 18:00, and `general.time_zone` what time
+it is. Rust checks only their shape. The webview has the zone data, so it finds out whether a zone
+exists and falls back to the computer's own for one it does not know. `null` is not the same as the
+country Windows is in today: it keeps following Windows on a laptop that travels.
+
+`general` is written by `set_general_settings`, which also puts the tray menu into the language, as
+that is the only text Rust draws.
+
 `window` is its own section rather than four more `ui` fields, for two reasons. `close_action`
 is behaviour, not appearance — it decides whether the app keeps running, which is a different
 kind of question from what colour it is. And `set_ui_settings` carries an OS side effect: it
@@ -373,13 +478,43 @@ state pump flushes the queue when the engine moves to another track or stops. Sy
 the engine's heard position; between its ~60 Hz snapshots the viewer runs a frame clock anchored
 to the last snapshot, so lines and words change at their stamped seconds.
 
-`streaming` is its own section rather than three `ui` fields for the same reason `window` is:
-it is shell behaviour — which placeholder pages the sidebar shows — not appearance, and it is
-written through its own setter with no window effect to re-apply. All three booleans default to
-`false`: streaming is phase 7 and does not exist yet, so Radio, Podcasts and Servers are
-placeholder screens, and a sidebar entry pointing at one is hidden until the user shows it
-(Settings → Streaming). Showing a page changes visibility only; nothing streams. Adding the
-section does not bump `version` — a file written before it existed loads with every page hidden.
+`streaming` is its own section rather than more `ui` fields for the same reason `window` is: it is
+behaviour and not appearance, and it is written through its own setter with no window effect to
+re-apply. The `show_` switches choose which pages the sidebar has. Discover works and is on. Radio,
+Podcasts and Servers are placeholder screens for later stages of phase 7, so they default to `false`,
+and showing one changes visibility only. `prefer` is which file to *play* when a source has several of
+a track, and applies to albums opened after it is changed. A Jamendo track does not name a file in its key, so
+there it applies to every track opened from then on. `cache_limit_mb` is how much played audio
+is kept on disk (none of it from Jamendo), clamped on load and on arrival. `download_folder` is where saved tracks go. It joins the
+library's folders with the first track saved in it, and a path that is not absolute is dropped. `save_format` is what the
+Save button of a track converts to, and what the menu of an album has marked. It applies to lossless
+files only; anything else is saved as it is. Neither the section nor its later fields bumped
+`version`: a file without one loads with its default.
+
+The Jamendo ID is not in this section, and neither will a server's password be. They go to Windows
+Credential Manager; this file is plain text. The field under Settings → Streaming → Jamendo takes only the
+listener's `client_id`; the developer portal's client secret is never requested or stored. See [streaming.md](streaming.md) and [how to get a Jamendo client ID](jamendo-client-id.md).
+
+`visualizer` is the MilkDrop visualiser, with a switch for each place it can be. Numbers out of
+range are clamped on load and on arrival. A `preset` that is not a short slug is dropped, and one
+the pack no longer has shows the first instead — the pack is the webview's, so Rust stores the id
+without judging it. A setting that is on is not a promise: reduced motion, a system without
+WebGL 2 and a lost graphics context all keep it off, and its page says which. The mini window reads
+the settings again each time it is opened, since it is resized rather than reloaded and would
+otherwise not see a change made in the main one. Adding the section does not bump `version`.
+
+`background` is what is behind the library pages: Songs, Albums, Artists, Genres, Folders, Playlists
+and Queue. Of its modes only `wallpaper` contacts anyone, which is why `gradient` is what ships. The two colours
+count only while `gradient` is `custom`. `change` is when a new photo is fetched without being asked
+for, and `fade_pct` stops at 50 because track lists are read on top of it. It is a section of its own,
+not part of `ui`, because writing `ui` applies the window effect and a slider writes often. The photo
+and its credit are not settings; they are in the cache. Adding the section does not bump `version`.
+
+`heroes` is the banner over the Artists and Genres lists. While `online` is on, the name of the
+featured artist goes to Wikidata, and Wikimedia Commons is asked for their photo or for one of a
+concert that suits the featured genre. It ships on, unlike the wallpaper, and the settings page says
+what is sent. With `show` off nothing is asked whatever `online` says. Who is featured is not a
+setting: it is picked again at every start. Adding the section does not bump `version`.
 
 `dsp` is the DSP chain, and it is the one section whose type lives somewhere else:
 `settings::DspSettings` is an alias for `audio::dsp::DspConfig`, where the ranges and the
@@ -473,19 +608,21 @@ defaults. Do not guess at a schema from the future.
 
 ## Sections
 
-The settings screen is honest about what is not built. Every category works today; streaming
-(phase 7) is the one placeholder, and its page says so.
+The settings screen is honest about what is not built. Every category works today. Three of the
+streaming pages it can show are placeholders, and the switches for them say so.
 
-The screen is a root list of categories, each drilling into its own page. Every root row carries
-the values currently in force, so the list reads as a status page as much as a menu.
+The screen is a root page of categories, each drilling into its own page. They stand in a grid or in
+a list, by the buttons at the top (`ui.settings_view`). Each carries the values currently in force, so
+the root reads as a status page as much as a menu.
 
 | Category | Contents | State |
 |---|---|---|
-| Look and Feel | skin, theme, accent, UI gradients, density, motion, app transparency, album art, window | works |
+| Look and Feel | skin, theme, accent, UI gradients, library background, artist and genre banners, density, motion, app transparency, album art, window | works |
+| Visualizer | live preview, main and mini player switches, preset and cycling, blend, sensitivity, dimming, hiding the artwork, quality, frame rate | works |
 | Lyrics | show by default, follow the playing line, text size, embedded/sidecar scanning, preferred source, LRCLIB auto-search, write fetched lyrics into files | works |
 | Audio | output device, exclusive mode, buffer size, output status | works |
 | Library | music folders, rescan, index status | works |
-| Streaming | show/hide the Radio, Podcasts and Servers pages in the sidebar | works (visibility only; streaming itself is phase 7, not built) |
+| Streaming | show/hide Discover, the file to play, download folder, cache size, show/hide the Radio, Podcasts and Servers pages | works; those last three pages are placeholders |
 | DSP | ReplayGain (mode, preamp, clipping prevention), equaliser and preamp, tone, limiter, balance, stereo width, tempo, crossfade, indicator lamp colours | works |
 
 The sub-page is held in `ui.settingsPage` rather than in the view, because selecting Settings in

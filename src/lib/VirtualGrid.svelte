@@ -13,6 +13,7 @@
 
   import { untrack } from 'svelte';
   import type { Snippet } from 'svelte';
+  import { listKeys } from './list-keys';
 
   interface Props {
     items: T[];
@@ -90,6 +91,21 @@
     });
   }
 
+  /** Bring the row holding `index` into view, moving by the least that does it.
+   *  See `VirtualList.revealIndex`. */
+  function revealIndex(index: number) {
+    if (!viewport) return;
+    const top = Math.floor(index / columns) * rowHeight;
+    const view = viewport.clientHeight;
+    const current = viewport.scrollTop;
+    if (top < current) viewport.scrollTop = top;
+    else if (top + rowHeight > current + view) viewport.scrollTop = top + rowHeight - view;
+    else return;
+    // Not left to the scroll event, which arrives a frame after the caller
+    // wants to focus the tile.
+    onScroll();
+  }
+
   /** See the same guard in `VirtualList`. */
   $effect(() => {
     if (!import.meta.env.DEV) return;
@@ -112,6 +128,7 @@
   bind:clientHeight={viewportH}
   bind:clientWidth={viewportW}
   onscroll={onScroll}
+  {@attach listKeys({ count: () => items.length, columns: () => columns, reveal: revealIndex })}
   role="list"
   aria-label={label}
 >
@@ -123,7 +140,7 @@
       style:gap="{gap}px"
     >
       {#each slice as item, i (key(item, firstIndex + i))}
-        <div class="cell" style:height="{tileEdge + captionHeight}px" role="listitem">
+        <div class="cell" style:height="{tileEdge + captionHeight}px" role="listitem" data-index={firstIndex + i}>
           {@render cell(item, firstIndex + i, tileEdge)}
         </div>
       {/each}
@@ -153,5 +170,10 @@
 
   .cell {
     min-width: 0;
+  }
+
+  /* Inside the edge: the viewport clips a ring drawn outside the first column. */
+  .cell :global(:focus-visible) {
+    outline-offset: -2px;
   }
 </style>

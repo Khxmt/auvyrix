@@ -1,7 +1,8 @@
 <script lang="ts">
-  import type { Component } from 'svelte';
+  import { tick, type Component } from 'svelte';
   import TitleBar from './lib/TitleBar.svelte';
   import ToastHost from './lib/ToastHost.svelte';
+  import HotkeysDialog from './lib/HotkeysDialog.svelte';
   import NavRail from './lib/NavRail.svelte';
   import NowPlayingBar from './lib/NowPlayingBar.svelte';
   import Placeholder from './lib/Placeholder.svelte';
@@ -13,16 +14,28 @@
   import PlayerView from './lib/views/PlayerView.svelte';
   import QueueView from './lib/views/QueueView.svelte';
   import PlaylistsView from './lib/views/PlaylistsView.svelte';
+  import DiscoverView from './lib/views/DiscoverView.svelte';
+  import DownloadsView from './lib/views/DownloadsView.svelte';
+  import SetupPage from './lib/setup/SetupPage.svelte';
+  import NavHints from './lib/hints/NavHints.svelte';
+  import LibraryBackground from './lib/LibraryBackground.svelte';
   import CoverBackdrop from './lib/player/CoverBackdrop.svelte';
-  import { ipc, IpcUnavailableError, onPlayerState, type AppInfo } from './lib/ipc';
+  import Visualizer from './lib/visualizer/Visualizer.svelte';
+  import { ipc, IpcUnavailableError, onDownloadsState, onPlayerState, type AppInfo } from './lib/ipc';
   import { player } from './lib/stores/player.svelte';
   import { playlist } from './lib/stores/playlist.svelte';
   import { library } from './lib/stores/library.svelte';
   import { settings } from './lib/stores/settings.svelte';
+  import { input } from './lib/stores/input.svelte';
+  import { downloads } from './lib/stores/downloads.svelte';
   import { dsp } from './lib/stores/dsp.svelte';
   import { ui } from './lib/stores/ui.svelte';
+  import { visualizer } from './lib/stores/visualizer.svelte';
+  import { background } from './lib/stores/background.svelte';
+  import { finishBoot } from './lib/boot';
   import { tokenMs } from './lib/tokens';
   import { suppressNativeContextMenu } from './lib/contextmenu';
+  import { bindHotkeys, focusSearch, mainHotkeys } from './lib/hotkeys';
 
   let info = $state<AppInfo | null>(null);
 
@@ -33,8 +46,28 @@
    *  continuous background and the artwork does not stop against a dark frame
    *  on two sides. Tied to `playerOpen`, which stays true for the exit, so the
    *  art leaves with the player rather than a frame before it. */
-  const windowArt = $derived(
+  const coverArt = $derived(
     ui.playerOpen && settings.artBackdrop === 'blend' && settings.artCoverBg
+  );
+
+  /** The same reach, for the visualiser. The cover stays under it until it has
+   *  faded in, and comes back if it stops. */
+  const visual = $derived(ui.playerOpen && visualizer.player);
+  const windowArt = $derived(coverArt || visual);
+
+  /** The setup page stands in for the app until it has been answered or
+   *  skipped. Not before the settings are in, which is when that is known. */
+  const settingUp = $derived(settings.loaded && !settings.setupDone);
+
+  /** The hints come straight after it, and once. They point at the browse
+   *  screens, so they wait for whatever is over those. */
+  const hinting = $derived(
+    ui.booted &&
+      settings.loaded &&
+      settings.setupDone &&
+      !settings.hintsDone &&
+      !ui.playerOpen &&
+      !ui.hotkeysOpen
   );
 
   /** The phase 4 frame-rate harness, in dev builds only.
@@ -68,6 +101,10 @@
     settings.load();
   });
 
+  $effect(() => {
+    if (settings.loaded) finishBoot();
+  });
+
   // The DSP settings come from the same file through a store of their own, for
   // the reason the Rust side gives them their own command: they change while a
   // control is being dragged, and they have no business sharing a write path
@@ -79,9 +116,18 @@
 
   // The only place the appearance attributes are written. Reading the four axes
   // here is what makes this effect re-run when any of them changes.
-  $effect(() => {
+  // Before the screens render, not after: the lists read their row height back
+  // out of the skin, and would keep the default skin's until something changed.
+  $effect.pre(() => {
     settings.apply();
   });
+
+  // After the axes: a skin's finger sizes are matched on the skin as well.
+  $effect(() => input.watch());
+
+  // Here and not where the photo is drawn: Settings shows its credit too, and
+  // that page is not one the background is behind.
+  $effect(() => background.watch());
 
   // Right click belongs to the app, not to the webview underneath it. One
   // listener for the document, like the engine subscription below, rather than
@@ -137,19 +183,34 @@
     };
   });
 
-  /** Quit for real, past a close button that may be set to hide to the tray.
-   *
-   *  In-window only: a global hotkey needs the OS to register it, which is
-   *  phase 6's media-key work. This is the keyboard equivalent of the tray
-   *  menu's Quit, for anyone who does not want to reach for the tray to end an
-   *  app they can see. */
-  function onKeyDown(event: KeyboardEvent) {
-    if (!event.ctrlKey || event.key.toLowerCase() !== 'q') return;
-    event.preventDefault();
-    ipc.quit().catch((e) => {
-      if (!(e instanceof IpcUnavailableError)) console.error('window_quit failed', e);
-    });
-  }
+  // The same for what is being saved: the rail counts it on every screen.
+  $effect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    onDownloadsState((state) => downloads.apply(state))
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((e) => console.error('downloads:state subscribe failed', e));
+    void downloads.load();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  });
+
+  // Everything the keyboard does, quitting included. See `lib/hotkeys.ts`.
+  $effect(() => bindHotkeys(mainHotkeys));
+
+  // A search asked for by key waits here for the player to finish closing: the
+  // screen under it is inert until then, and the player hands the focus back to
+  // whatever opened it on the way out.
+  $effect(() => {
+    if (!ui.searchWanted || ui.playerOpen) return;
+    ui.searchWanted = false;
+    void tick().then(focusSearch);
+  });
 
   // The player's exit animation lifetime. `closePlayer` only *starts* the
   // exit; the player stays mounted (fading/dropping via its `closing`
@@ -163,22 +224,32 @@
   });
 </script>
 
-<svelte:window onkeydown={onKeyDown} />
-
-<div class="shell" class:ready={settings.loaded} class:art-window={windowArt}>
-  {#if windowArt}
+<div class="shell" class:ready={settings.loaded} class:art-window={windowArt} class:backed={background.shown}>
+  {#if visual}
+    <div class="visual-base"></div>
+  {/if}
+  {#if coverArt && !(visual && visualizer.settled)}
     <CoverBackdrop closing={ui.playerExiting} />
+  {/if}
+  {#if visual}
+    <div class="visual"><Visualizer closing={ui.playerExiting} /></div>
   {/if}
 
   <TitleBar version={info?.version ?? null} />
+  {#if settingUp}
+    <SetupPage />
+  {:else}
   <div class="body">
     <NavRail />
     <main>
+      {#if background.shown}
+        <LibraryBackground hidden={windowArt} />
+      {/if}
       <!-- `inert` while the player covers the content: the overlay is a modal
            dialog, and the browse screen behind it must not stay reachable by
            tab or by a screen reader. The wrapper exists for that attribute —
            it cannot go on `<main>`, which contains the player itself. -->
-      <div class="view" inert={ui.playerOpen}>
+      <div class="view" class:over-backdrop={background.shown} inert={ui.playerOpen}>
         {#if ui.view === 'settings'}
           <SettingsView />
         {:else if ui.view === 'songs'}
@@ -195,6 +266,10 @@
           <QueueView />
         {:else if ui.view === 'playlists'}
           <PlaylistsView />
+        {:else if ui.view === 'discover'}
+          <DiscoverView />
+        {:else if ui.view === 'downloads'}
+          <DownloadsView />
         {:else}
           <Placeholder />
         {/if}
@@ -221,11 +296,20 @@
   {#if !ui.playerOpen}
     <NowPlayingBar />
   {/if}
+  {/if}
 
   {#if Bench}
     <Bench />
   {/if}
 </div>
+
+{#if ui.hotkeysOpen}
+  <HotkeysDialog onClose={() => (ui.hotkeysOpen = false)} />
+{/if}
+
+{#if hinting}
+  <NavHints />
+{/if}
 
 <ToastHost />
 
@@ -274,6 +358,38 @@
      so closing the player brings the browse screen back with it. */
   .shell.art-window .view {
     opacity: 0;
+  }
+
+  /* A library page with a background: a negative-z child of `<main>`, so the
+     same two things as above, but the shell keeps its own backing. */
+  .shell.backed {
+    isolation: isolate;
+  }
+
+  .shell.backed main {
+    background: transparent;
+  }
+
+  /* The quieter text colours are chosen against a flat surface. Over a photo or
+     a strong gradient they move part of the way to the full one. */
+  .view.over-backdrop {
+    --text-muted: var(--text-muted-backed);
+    --text-faint: var(--text-faint-backed);
+  }
+
+  /* The visualiser, and what the window is made of while there is not yet a
+     frame of it. Two layers because the cover, when there is one, belongs
+     between them. */
+  .visual-base,
+  .visual {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+  }
+
+  .visual-base {
+    background: var(--bg-base);
   }
 
   .body {

@@ -37,6 +37,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::stream::{SourceId, StreamKey};
+
 /// One playable row, from wherever it came — a library track, a folder
 /// listing, a playlist file. The webview's `PlaylistItem` is this shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,17 +96,18 @@ pub enum Advance {
 /// A shuffle toy that is not worth a crate: xorshift64* over a time-seeded
 /// state. Fisher–Yates does not care about the quality of the bits, only
 /// that they are not the same sequence every launch.
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn seeded() -> Self {
+    pub(crate) fn seeded() -> Self {
         let nanos =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
         // A zero state is a fixed point of xorshift; never hand it one.
         Self(nanos | 1)
     }
 
-    fn below(&mut self, bound: usize) -> usize {
+    /// A number from 0 up to, not including, `bound`.
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
         // xorshift64*
         let mut x = self.0;
         x ^= x >> 12;
@@ -499,6 +502,26 @@ impl PlayQueue {
         true
     }
 
+    /// The cover of the queued item naming `path`.
+    pub fn artwork_of(&self, path: &str) -> Option<String> {
+        self.items.iter().find(|item| item.path == path)?.artwork_id.clone()
+    }
+
+    /// Give every queued track of one streamed item the same cover, and say
+    /// whether any was there. The cover can arrive after the tracks were
+    /// queued, and the queue holds a copy.
+    pub fn set_stream_cover(&mut self, source: SourceId, item: &str, artwork_id: &str) -> bool {
+        let mut found = false;
+        for queued in &mut self.items {
+            let key = StreamKey::parse(&queued.path);
+            if key.is_some_and(|key| key.source == source && key.item == item) {
+                queued.artwork_id = Some(artwork_id.to_owned());
+                found = true;
+            }
+        }
+        found
+    }
+
     /// The file the engine should pre-open behind the current one.
     ///
     /// Repeat-one names the current file itself: a second decoder on the
@@ -595,8 +618,12 @@ fn resolve(base: &Path, raw: &str) -> String {
 }
 
 /// The path to write for `item` in a file living in `base`: relative when
-/// the target is inside that folder, absolute otherwise.
+/// the target is inside that folder, absolute otherwise. A stream is written
+/// as its public address, since no other player knows a stream key.
 fn display_path(item: &QueueItem, base: &Path) -> String {
+    if let Some(key) = StreamKey::parse(&item.path) {
+        return key.public_url();
+    }
     let path = Path::new(&item.path);
     match path.strip_prefix(base) {
         Ok(relative) => relative.display().to_string().replace('\\', "/"),
@@ -731,6 +758,27 @@ mod tests {
         queue.snapshot().items.iter().map(|i| i.path.clone()).collect()
     }
 
+    /// No other player knows a stream key, so an exported list has the address
+    /// the key stands for, wherever the list is saved.
+    #[test]
+    fn an_exported_stream_is_a_public_address() {
+        let key = "stream:archive/gd77-05-08/d1%20t01.flac";
+        assert_eq!(
+            display_path(&item(key), Path::new("C:\\music")),
+            "https://archive.org/download/gd77-05-08/d1%20t01.flac"
+        );
+        // The address of the file would have the listener's own ID in it.
+        assert_eq!(
+            display_path(&item("stream:jamendo/a104336/887202"), Path::new("C:\\music")),
+            "https://www.jamendo.com/track/887202"
+        );
+        let mut queue = PlayQueue::new();
+        let covered = QueueItem { artwork_id: Some("cover".into()), ..item(key) };
+        queue.play_list("x".to_string(), vec![covered], 0, false);
+        assert_eq!(queue.artwork_of(key).as_deref(), Some("cover"));
+        assert_eq!(queue.artwork_of("stream:archive/other/x.flac"), None);
+    }
+
     /// A tag save refreshes the copied display fields in place: rows naming
     /// the file (in whatever casing) take the new title and cover, every
     /// other row and the play order stay exactly as they were.
@@ -755,6 +803,20 @@ mod tests {
         assert_eq!(snap.items[1].artwork_id.as_deref(), Some("0123456789abcdef"));
 
         assert!(!q.update_item(r"C:\music\absent.flac", "x", "y", None));
+    }
+
+    #[test]
+    fn a_late_cover_reaches_the_tracks_of_its_item_and_no_others() {
+        let mut q = PlayQueue::new();
+        let mut items = numbered(3);
+        items[0].path = "stream:archive/a1/1.flac".into();
+        // The same name at another source is another album.
+        items[1].path = "stream:jamendo/a1/1".into();
+        q.play_list("src".into(), items, 0, false).expect("starts");
+        assert!(q.set_stream_cover(SourceId::Archive, "a1", "00000000000000aa"));
+        let covers: Vec<_> = q.snapshot().items.iter().map(|i| i.artwork_id.clone()).collect();
+        assert_eq!(covers, [Some("00000000000000aa".to_string()), None, None]);
+        assert!(!q.set_stream_cover(SourceId::Archive, "absent", "00000000000000aa"));
     }
 
     #[test]

@@ -64,6 +64,20 @@ migration is needed for a pure re-read; a migration is only for when the stored 
 changes. Add or update a test that asserts a behind-revision row is re-read, the same way
 `db.rs`'s v4 migration test pins the stamp.
 
+### Adding a language
+
+1. Copy `src/lib/i18n/en-US.json` to a file named after the language's tag, such as `ceb.json`, and
+   translate the values. Leave the keys and anything in `{braces}` as they are. A key ending in
+   `_one` or `_other` is the same sentence for one thing and for several.
+2. Add the tag to `LanguageId` in `src/lib/ipc.ts`, and the file to `messages` and `LANGUAGES` in
+   `src/lib/i18n/index.svelte.ts`. Name the language in itself.
+3. Add it to `LanguageId` in `src-tauri/src/settings.rs`, and its tray labels in
+   `src-tauri/src/os/tray.rs`.
+
+`npm run check` and the Rust compiler point at whatever is still missing. Neither can tell whether a
+sentence is right or fits, so look at the app in the new language at its smallest size. Write the
+translation yourself: strings from another player are not ours to use, in any language.
+
 Before pushing:
 
 ```sh

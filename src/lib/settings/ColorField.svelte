@@ -21,12 +21,13 @@
    *  repaint the interface, and a half-typed colour is not an error worth
    *  reporting — only a finished one that is wrong. */
 
+  import { t, type MessageKey } from '../i18n/index.svelte';
   import { ACCENT_PATTERN } from '../stores/settings.svelte';
 
   interface Props {
     /** The stored override, or null for the theme's own accent. */
     value: string | null;
-    presets: { hex: string; name: string }[];
+    presets: { hex: string; name: MessageKey }[];
     onChange: (accent: string | null) => void;
     /** Names the group for assistive technology. */
     label: string;
@@ -42,7 +43,7 @@
     presets,
     onChange,
     label,
-    defaultName = 'Theme default',
+    defaultName = t('color.themeDefault'),
     defaultColor = 'var(--accent)'
   }: Props = $props();
 
@@ -71,7 +72,7 @@
 
   const options = $derived<{ accent: string | null; name: string }[]>([
     { accent: null, name: defaultName },
-    ...presets.map((p) => ({ accent: p.hex, name: p.name }))
+    ...presets.map((p) => ({ accent: p.hex, name: t(p.name) }))
   ]);
 
   const index = $derived(options.findIndex((o) => o.accent === value));
@@ -138,7 +139,7 @@
     spellcheck="false"
     autocomplete="off"
     maxlength="7"
-    aria-label="{label} as a hex value"
+    aria-label={t('color.asHex', { label })}
     aria-invalid={malformed ? 'true' : undefined}
   />
 </div>

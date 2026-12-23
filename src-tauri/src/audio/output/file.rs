@@ -24,6 +24,9 @@ pub struct FileSink {
     path: PathBuf,
     writer: Option<std::thread::JoinHandle<Result<u64, String>>>,
     stop_flag: Arc<AtomicBool>,
+    /// Streams open paused, as a device does. Draining before `play` would let
+    /// a track loaded paused run to its end inside the engine's first fill.
+    playing: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     format: Option<StreamFormat>,
 }
@@ -34,6 +37,7 @@ impl FileSink {
             path: path.to_path_buf(),
             writer: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            playing: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
             format: None,
         }
@@ -62,6 +66,8 @@ impl AudioSink for FileSink {
         let mut file = File::create(&self.path).map_err(|e| SinkError::Backend(e.to_string()))?;
         write_header(&mut file, requested).map_err(|e| SinkError::Backend(e.to_string()))?;
 
+        self.playing.store(false, Ordering::Relaxed);
+        let playing = Arc::clone(&self.playing);
         let stop_flag = Arc::clone(&self.stop_flag);
         let failed = Arc::clone(&self.failed);
         let frame_bytes = requested.frame_bytes().max(1);
@@ -78,6 +84,10 @@ impl AudioSink for FileSink {
                 let mut buf = vec![0u8; 4096 * frame_bytes];
                 let mut written: u64 = 0;
                 while !stop_flag.load(Ordering::Relaxed) {
+                    if !playing.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
                     let n = consumer.read_full(&mut buf);
                     if n == 0 && consumer.available() == 0 {
                         // Ring empty and nothing produced yet: avoid a busy
@@ -114,13 +124,12 @@ impl AudioSink for FileSink {
     }
 
     fn play(&mut self) -> Result<(), SinkError> {
-        // The writer runs from `start`; there is no device to start. The
-        // engine's play/pause still calls these, and pause is honoured by
-        // the engine not filling the ring further.
+        self.playing.store(true, Ordering::Relaxed);
         Ok(())
     }
 
     fn pause(&mut self) -> Result<(), SinkError> {
+        self.playing.store(false, Ordering::Relaxed);
         Ok(())
     }
 

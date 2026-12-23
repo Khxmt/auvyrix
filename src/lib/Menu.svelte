@@ -257,7 +257,7 @@
     align-items: center;
     gap: 8px;
     padding: 0 10px 0 6px;
-    height: 32px;
+    height: max(32px, var(--hit-min));
     border-radius: var(--r-sm);
     background: transparent;
     color: var(--text-muted);

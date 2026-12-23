@@ -417,6 +417,123 @@ pub fn write_tags(path: &Path, edits: &EditedTags) -> Result<(), String> {
     file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
 }
 
+/// What is known about a file saved from a stream.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedTags {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub year: Option<u32>,
+    pub track_no: u32,
+    pub track_total: u32,
+    /// Where it came from and on what terms, as `Label: value`. Added to a
+    /// comment that is there, without what that says already.
+    pub comment: Vec<String>,
+}
+
+/// Give a converted file the tags and pictures of the file it was made from.
+/// What the new format has no place for is left behind, and so is the name of
+/// the encoder, which is another one now.
+pub fn carry_over(from: &Path, from_ext: &str, to: &Path, to_ext: &str) -> Result<(), String> {
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(1024);
+    let source =
+        probe_as(from, FileType::from_ext(from_ext), options).map_err(|e| e.to_string())?;
+    let Some(tag) = source.primary_tag().or_else(|| source.first_tag()) else { return Ok(()) };
+    let mut tag = tag.clone();
+    let mut file = probe_as(to, FileType::from_ext(to_ext), options).map_err(|e| e.to_string())?;
+    tag.re_map(file.primary_tag_type());
+    tag.remove_key(ItemKey::EncoderSoftware);
+    tag.remove_key(ItemKey::EncoderSettings);
+    tag.remove_key(ItemKey::EncodedBy);
+    file.insert_tag(tag);
+    file.save_to_path(to, WriteOptions::default()).map_err(|e| e.to_string())
+}
+
+/// Write which frames of an M4A are music, as `iTunSMPB`. After every other tag:
+/// the general interface of the tag library does not know this one.
+pub fn write_gapless(path: &Path, value: &str) -> Result<(), String> {
+    use lofty::mp4::{Atom, AtomData, AtomIdent, Ilst};
+
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut mp4 = Mp4File::read_from(&mut file, ParseOptions::new().read_properties(false))
+        .map_err(|e| e.to_string())?;
+    drop(file);
+    let ident = AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: "iTunSMPB".into() };
+    let mut tags = mp4.remove_ilst().unwrap_or_else(Ilst::new);
+    tags.replace_atom(Atom::new(ident, AtomData::UTF8(value.to_string())));
+    mp4.set_ilst(tags);
+    mp4.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
+}
+
+/// Tag a file that was just saved, keeping what its maker put in it.
+///
+/// Unlike [`write_tags`], which writes what the listener typed, this sets only
+/// the fields that hold an album together, and adds a year or a cover only where
+/// there is none. A field the format cannot hold is left out.
+///
+/// `extension` is what the file will be called: it may still have a working name.
+pub fn write_saved(
+    path: &Path,
+    extension: &str,
+    tags: &SavedTags,
+    cover: Option<&[u8]>,
+) -> Result<(), String> {
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(1024);
+    let mut file =
+        probe_as(path, FileType::from_ext(extension), options).map_err(|e| e.to_string())?;
+    if file.primary_tag_mut().is_none() {
+        let tag_type = file.primary_tag_type();
+        if !file.tag_support(tag_type).is_writable() {
+            return Err("this format cannot hold tags".into());
+        }
+        file.insert_tag(lofty::tag::Tag::new(tag_type));
+    }
+    let tag = file.primary_tag_mut().ok_or("no writable tag")?;
+
+    for (key, value) in [
+        (ItemKey::TrackTitle, &tags.title),
+        (ItemKey::TrackArtist, &tags.artist),
+        (ItemKey::AlbumTitle, &tags.album),
+        (ItemKey::AlbumArtist, &tags.album_artist),
+    ] {
+        if !value.is_empty() {
+            let _ = set_text(tag, key, value);
+        }
+    }
+    let theirs = tag.get_string(ItemKey::Comment).map(str::trim).unwrap_or_default();
+    let is_news = |line: &&str| {
+        let value = line.split_once(": ").map_or(*line, |(_, value)| value);
+        !theirs.contains(value)
+    };
+    let ours = tags.comment.iter().map(String::as_str).filter(is_news);
+    let parts: Vec<&str> = Some(theirs).filter(|t| !t.is_empty()).into_iter().chain(ours).collect();
+    let comment = parts.join(" | ");
+    let _ = set_text(tag, ItemKey::Comment, &comment);
+    let has_year = [ItemKey::Year, ItemKey::RecordingDate]
+        .into_iter()
+        .any(|key| tag.get_string(key).is_some_and(|year| !year.trim().is_empty()));
+    if let Some(year) = tags.year.filter(|_| !has_year) {
+        let _ = set_text(tag, ItemKey::RecordingDate, &year.to_string());
+    }
+    tag.set_track(tags.track_no);
+    tag.set_track_total(tags.track_total);
+    if let Some(cover) = cover.filter(|_| tag.pictures().is_empty()) {
+        match picture_from_bytes(cover) {
+            Ok(picture) => tag.push_picture(picture),
+            Err(e) => tracing::debug!(error = %e, "a cover was left out"),
+        }
+    }
+
+    file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
+}
+
 /// Validate raw picture bytes and build the front-cover [`lofty::picture::Picture`]
 /// for them. Shared by [`write_tags`] and [`write_artwork`] so both fail the
 /// same way on an unusable image, before any file is touched.
@@ -674,6 +791,21 @@ pub fn playback_facts(path: &Path) -> PlaybackFacts {
     }
 }
 
+/// [`playback_facts`] for a FLAC that is not a file on disk. Reads the
+/// metadata at the front and nothing past it.
+pub fn playback_facts_from_flac(reader: impl std::io::Read + std::io::Seek) -> PlaybackFacts {
+    let options =
+        ParseOptions::new().read_properties(true).read_cover_art(false).max_junk_bytes(1024);
+    let probe = Probe::with_file_type(std::io::BufReader::new(reader), FileType::Flac);
+    match probe.options(options).read() {
+        Ok(file) => PlaybackFacts {
+            replay: replay_gain_from(&tag_sources(&file)),
+            bitrate_kbps: file.properties().audio_bitrate().unwrap_or(0),
+        },
+        Err(_) => PlaybackFacts::default(),
+    }
+}
+
 /// A ReplayGain gain as taggers write it: `-6.12 dB`, `+3.4 dB`, or a bare
 /// number. Anything else — a word, an empty string, a number too large to be
 /// a measurement — is no value. Outlandish-but-finite values are clamped by
@@ -714,6 +846,15 @@ fn probe_file(
     path: &Path,
     options: ParseOptions,
 ) -> Result<lofty::file::TaggedFile, lofty::error::LoftyError> {
+    probe_as(path, FileType::from_path(path), options)
+}
+
+/// [`probe_file`], for a file whose name does not say what it is.
+fn probe_as(
+    path: &Path,
+    named: Option<FileType>,
+    options: ParseOptions,
+) -> Result<lofty::file::TaggedFile, lofty::error::LoftyError> {
     let sniffed = Probe::open(path)?.options(options).guess_file_type()?;
     let guessed = sniffed.file_type();
 
@@ -722,7 +863,7 @@ fn probe_file(
         Err(e) => e,
     };
 
-    match FileType::from_path(path) {
+    match named {
         Some(from_ext) if Some(from_ext) != guessed => {
             Probe::open(path)?.options(options).set_file_type(from_ext).read().map_err(|_| error)
         }
@@ -960,6 +1101,37 @@ mod tests {
     fn control_characters_and_padding_are_stripped() {
         assert_eq!(clean(Some("  Blue Monday\u{0}\u{0}  ")).as_deref(), Some("Blue Monday"));
         assert_eq!(clean(Some("A\tB")).as_deref(), Some("AB"));
+    }
+
+    #[test]
+    fn a_saved_file_keeps_what_its_maker_wrote_and_gets_what_is_missing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("auvyrix-1.part");
+        let samples: Vec<i16> = (0..20_000).map(|i| i as i16).collect();
+        std::fs::write(&path, crate::stream::testing::flac(&samples)).expect("writing");
+        let link = "https://archive.org/details/show";
+        let mut tags = SavedTags {
+            title: "Song".into(),
+            album: "Show".into(),
+            year: Some(1999),
+            track_no: 3,
+            track_total: 9,
+            comment: vec![format!("Source: {link}"), "Licence: CC".into()],
+            ..SavedTags::default()
+        };
+        write_saved(&path, "flac", &tags, None).expect("tagging");
+        let first = read(&path);
+        assert_eq!((first.track_no, first.year), (Some(3), Some(1999)));
+        assert_eq!(first.comment, Some(format!("Source: {link} | Licence: CC")));
+
+        // Again, as if the maker had written all that.
+        tags.year = Some(2005);
+        tags.comment.push("Recorded from: SBD".into());
+        write_saved(&path, "flac", &tags, None).expect("tagging");
+        let second = read(&path);
+        assert_eq!(second.year, Some(1999), "the file knew its year");
+        let comment = second.comment.expect("a comment");
+        assert_eq!(comment, format!("Source: {link} | Licence: CC | Recorded from: SBD"));
     }
 
     #[test]

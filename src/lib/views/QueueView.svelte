@@ -20,6 +20,7 @@
    *  longer claims it. That is stated on the row's remove button rather
    *  than discovered. */
 
+  import { formatDate, t, tn } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import Artwork from '../Artwork.svelte';
   import VirtualList from '../VirtualList.svelte';
@@ -30,6 +31,7 @@
   import { playlist, type PlaylistItem } from '../stores/playlist.svelte';
   import { player, formatTime } from '../stores/player.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { input } from '../stores/input.svelte';
   import { toast } from '../stores/toast.svelte';
   import { ui } from '../stores/ui.svelte';
   import { tokenPx } from '../tokens';
@@ -57,6 +59,7 @@
   const baseRow = $derived.by(() => {
     void settings.skin;
     void settings.density;
+    void input.mode;
     return tokenPx('--row-h', 36);
   });
   const rowHeight = $derived(baseRow + 14);
@@ -96,7 +99,7 @@
     } catch (e) {
       recentLoaded = true;
       if (!(e instanceof IpcUnavailableError)) {
-        error = `could not load recently played: ${e instanceof Error ? e.message : String(e)}`;
+        error = t('queue.recentFailed', { reason: e instanceof Error ? e.message : String(e) });
       }
     }
   }
@@ -130,7 +133,7 @@
   }
 
   function playRecent(index: number) {
-    playlist.playList('Recently played', recent.map(recentItem), index);
+    playlist.playList(t('queue.recent'), recent.map(recentItem), index);
   }
 
   function isCurrent(track: { path: string }): boolean {
@@ -140,12 +143,12 @@
 
   function playedLabel(seconds: number): string {
     const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - seconds);
-    if (elapsed < 60) return 'Just now';
-    if (elapsed < 3600) return `${Math.floor(elapsed / 60)}m ago`;
-    if (elapsed < 86_400) return `${Math.floor(elapsed / 3600)}h ago`;
+    if (elapsed < 60) return t('time.justNow');
+    if (elapsed < 3600) return t('time.minutesAgo', { count: Math.floor(elapsed / 60) });
+    if (elapsed < 86_400) return t('time.hoursAgo', { count: Math.floor(elapsed / 3600) });
     const days = Math.floor(elapsed / 86_400);
-    if (days <= 7) return `${days}d ago`;
-    return new Date(seconds * 1000).toLocaleDateString(undefined, {
+    if (days <= 7) return t('time.daysAgo', { count: days });
+    return formatDate(seconds, {
       month: 'short',
       day: 'numeric'
     });
@@ -159,7 +162,7 @@
       await ipc.recentClear();
       recent = [];
       error = null;
-      toast.success('Cleared recently played');
+      toast.success(t('queue.recentCleared'));
       pendingClear = null;
     } catch (e) {
       if (e instanceof IpcUnavailableError) {
@@ -169,7 +172,7 @@
       pendingClear = {
         kind: 'recent',
         busy: false,
-        error: `could not clear recently played: ${e instanceof Error ? e.message : String(e)}`
+        error: t('queue.recentClearFailed', { reason: e instanceof Error ? e.message : String(e) })
       };
     }
   }
@@ -181,7 +184,7 @@
     try {
       playlist.apply(await ipc.queueClear());
       error = null;
-      toast.success('Queue cleared');
+      toast.success(t('queue.cleared'));
       pendingClear = null;
     } catch (e) {
       if (e instanceof IpcUnavailableError) {
@@ -192,7 +195,7 @@
       pendingClear = {
         kind: 'queue',
         busy: false,
-        error: `could not clear the queue: ${e instanceof Error ? e.message : String(e)}`
+        error: t('queue.clearFailed', { reason: e instanceof Error ? e.message : String(e) })
       };
     }
   }
@@ -230,9 +233,9 @@
       await ipc.playlistCreate(name, playlist.items);
       saveName = '';
       error = null;
-      toast.success(`Saved “${name}”`);
+      toast.success(t('playlist.saved', { name }));
     } catch (e) {
-      report('could not save the playlist', e);
+      report(t('playlist.saveFailed'), e);
     }
   }
 
@@ -243,9 +246,9 @@
       if (path === null) return;
       await ipc.queueExport(path);
       error = null;
-      toast.success(`Exported queue to ${path}`);
+      toast.success(t('queue.exported', { file: path }));
     } catch (e) {
-      report('could not export the queue', e);
+      report(t('queue.exportFailed'), e);
     }
   }
 
@@ -258,37 +261,35 @@
     playlist.removeAt(index);
     toast.info(
       wasCurrent
-        ? `Removed “${item.title}” from the queue — still playing, untracked`
-        : `Removed “${item.title}” from the queue`
+        ? t('queue.removedPlaying', { title: item.title })
+        : t('queue.removed', { title: item.title })
     );
   }
 </script>
 
 <div class="screen">
   <header class="head">
-    <h1>Queue</h1>
+    <h1>{t('nav.queue')}</h1>
     <p>
       {#if activeTab === 'queue'}
         {#if playlist.items.length > 0}
-          {playlist.items.length}
-          {playlist.items.length === 1 ? 'track' : 'tracks'}
+          {tn('count.tracks', playlist.items.length)}
           {#if totalDuration > 0}· {formatTime(totalDuration)}{/if}
           {#if playlist.source}· {playlist.source}{/if}
         {:else}
-          Nothing queued — play something and it becomes the queue.
+          {t('queue.nothing')}
         {/if}
       {:else if recent.length > 0}
-        {recent.length}
-        {recent.length === 1 ? 'track' : 'tracks'} · played in the last 7 days
+        {tn('queue.recentCount', recent.length)}
       {:else if recentLoaded}
-        Nothing played in the last 7 days.
+        {t('queue.recentNone')}
       {:else}
-        Loading…
+        {t('common.loading')}
       {/if}
     </p>
   </header>
 
-  <div class="tabs" role="tablist" aria-label="Queue views">
+  <div class="tabs" role="tablist" aria-label={t('queue.views')}>
     <button
       bind:this={queueTab}
       class="tab"
@@ -301,7 +302,7 @@
       onclick={() => selectTab('queue')}
       onkeydown={onTabKeyDown}
     >
-      Queue
+      {t('nav.queue')}
       <span class="count">{playlist.items.length}</span>
     </button>
     <button
@@ -316,7 +317,7 @@
       onclick={() => selectTab('recent')}
       onkeydown={onTabKeyDown}
     >
-      Recently played
+      {t('queue.recent')}
       <span class="count">{recentLoaded ? recent.length : '…'}</span>
     </button>
   </div>
@@ -334,18 +335,18 @@
           class="act"
           disabled={playlist.items.length === 0}
           onclick={() => askClear('queue')}
-          title="Clear the queue (playback continues, untracked)"
+          title={t('queue.clearHint')}
         >
-          Clear queue
+          {t('queue.clear')}
         </button>
         {#if pickers}
           <button
             class="act"
             disabled={playlist.items.length === 0}
             onclick={exportQueue}
-            title="Write the queue as an .m3u file (a .pls name writes pls)"
+            title={t('queue.exportHint')}
           >
-            Export…
+            {t('common.export')}
           </button>
         {/if}
       </div>
@@ -355,9 +356,9 @@
           class="name"
           type="text"
           bind:value={saveName}
-          placeholder="Playlist name for this queue"
+          placeholder={t('queue.playlistName')}
           spellcheck="false"
-          aria-label="Playlist name"
+          aria-label={t('playlist.name')}
           onkeydown={(e) => {
             if (e.key === 'Enter') void savePlaylist();
           }}
@@ -367,21 +368,21 @@
           disabled={saveName.trim() === '' || playlist.items.length === 0}
           onclick={savePlaylist}
         >
-          Save as playlist
+          {t('queue.saveAsPlaylist')}
         </button>
       </div>
 
       {#if playlist.items.length === 0}
         <div class="empty">
           <Icon name="queue" size={36} weight={1.4} />
-          <p>The queue is empty.</p>
-          <button class="link" onclick={() => ui.go('songs')}>Play something from Songs</button>
+          <p>{t('queue.empty')}</p>
+          <button class="link" onclick={() => ui.go('songs')}>{t('queue.playFromSongs')}</button>
         </div>
       {:else}
         <VirtualList
           items={playlist.items}
           {rowHeight}
-          label="Play queue"
+          label={t('queue.list')}
           key={(item: PlaylistItem, index: number) => `${item.path}#${index}`}
         >
           {#snippet row(item: PlaylistItem, index: number)}
@@ -407,10 +408,10 @@
               <button
                 class="iconbtn more"
                 onclick={(e) => openPlaylistMenu(item, e)}
-                aria-label={`Add “${item.title}” to a playlist`}
+                aria-label={t('playlist.addTrack', { track: item.title })}
                 aria-haspopup="menu"
                 aria-expanded={menuOpenFor(item.path)}
-                title="Add to playlist"
+                title={t('playlist.add')}
               >
                 <Icon name="more" size={16} />
               </button>
@@ -418,8 +419,8 @@
                 class="iconbtn up"
                 disabled={index === 0}
                 onclick={() => playlist.move(index, index - 1)}
-                aria-label={`Move “${item.title}” up`}
-                title="Move up"
+                aria-label={t('common.moveUpItem', { title: item.title })}
+                title={t('common.moveUp')}
               >
                 <Icon name="chevronDown" size={14} />
               </button>
@@ -427,16 +428,16 @@
                 class="iconbtn"
                 disabled={index === playlist.items.length - 1}
                 onclick={() => playlist.move(index, index + 1)}
-                aria-label={`Move “${item.title}” down`}
-                title="Move down"
+                aria-label={t('common.moveDownItem', { title: item.title })}
+                title={t('common.moveDown')}
               >
                 <Icon name="chevronDown" size={14} />
               </button>
               <button
                 class="iconbtn danger"
                 onclick={() => removeTrack(index, item)}
-                aria-label={`Remove “${item.title}” from the queue`}
-                title={current ? 'Remove (keeps playing, untracked)' : 'Remove from queue'}
+                aria-label={t('queue.removeItem', { title: item.title })}
+                title={current ? t('queue.removePlaying') : t('queue.remove')}
               >
                 <Icon name="close" size={14} />
               </button>
@@ -448,33 +449,33 @@
   {:else}
     <div class="panel" id="recent-panel" role="tabpanel" aria-labelledby="recent-tab">
       <div class="toolbar">
-        <span class="note">Saved history — nothing clears it but you.</span>
+        <span class="note">{t('queue.history')}</span>
         <div class="spacer"></div>
         <button
           class="act danger"
           disabled={recent.length === 0}
           onclick={() => askClear('recent')}
-          title="Remove every track from the recently played history"
+          title={t('queue.recentClearHint')}
         >
-          Clear recently played
+          {t('queue.recentClear')}
         </button>
       </div>
 
       {#if !recentLoaded}
         <div class="empty">
-          <p>Loading…</p>
+          <p>{t('common.loading')}</p>
         </div>
       {:else if recent.length === 0}
         <div class="empty">
           <Icon name="track" size={36} weight={1.4} />
-          <p>Nothing played in the last 7 days.</p>
-          <button class="link" onclick={() => ui.go('songs')}>Play something from Songs</button>
+          <p>{t('queue.recentNone')}</p>
+          <button class="link" onclick={() => ui.go('songs')}>{t('queue.playFromSongs')}</button>
         </div>
       {:else}
         <VirtualList
           items={recent}
           {rowHeight}
-          label="Recently played"
+          label={t('queue.recent')}
           key={(item: RecentTrack, index: number) => `${item.path}#${index}`}
         >
           {#snippet row(item: RecentTrack, index: number)}
@@ -501,10 +502,10 @@
               <button
                 class="iconbtn more"
                 onclick={(e) => openPlaylistMenu(recentItem(item), e)}
-                aria-label={`Add “${item.title}” to a playlist`}
+                aria-label={t('playlist.addTrack', { track: item.title })}
                 aria-haspopup="menu"
                 aria-expanded={menuOpenFor(item.path)}
-                title="Add to playlist"
+                title={t('playlist.add')}
               >
                 <Icon name="more" size={16} />
               </button>
@@ -529,9 +530,9 @@
 
 {#if pendingClear?.kind === 'queue'}
   <ConfirmDialog
-    title="Clear the queue?"
-    message={`Remove all ${playlist.items.length} ${playlist.items.length === 1 ? 'track' : 'tracks'} from the queue? Playback continues, but the current track is no longer tracked. Audio files stay on disk.`}
-    confirmLabel="Clear queue"
+    title={t('queue.clearAsk')}
+    message={tn('queue.clearWarn', playlist.items.length)}
+    confirmLabel={t('queue.clear')}
     busy={pendingClear.busy}
     error={pendingClear.error}
     onConfirm={clearQueue}
@@ -539,9 +540,9 @@
   />
 {:else if pendingClear?.kind === 'recent'}
   <ConfirmDialog
-    title="Clear recently played?"
-    message={`Delete the entire recently played history (${recent.length} shown from the last 7 days)? This cannot be undone. Audio files stay on disk.`}
-    confirmLabel="Clear recently played"
+    title={t('queue.recentClearAsk')}
+    message={t('queue.recentClearWarn', { count: recent.length })}
+    confirmLabel={t('queue.recentClear')}
     busy={pendingClear.busy}
     error={pendingClear.error}
     onConfirm={clearRecent}
@@ -809,11 +810,15 @@
     flex: none;
     display: grid;
     place-items: center;
-    width: 26px;
-    height: 26px;
+    width: max(26px, var(--hit-min));
+    height: max(26px, var(--hit-min));
     border-radius: var(--r-xs);
     color: var(--text-muted);
     opacity: 0;
+    /* A finger does not hover first, so a key that is not drawn must not be
+       there to press either: one of them removes the song. `data-touched`
+       below is the other half — see stores/input.svelte.ts. */
+    pointer-events: none;
     transition:
       opacity var(--t-fast) var(--ease-out),
       background var(--t-fast) var(--ease-out),
@@ -824,9 +829,39 @@
      one you are looking at, and permanent keys would spend the row's width
      on chrome. Keyboard users tab onto them, which the focus rule reveals
      the same way. */
-  .row:hover .iconbtn,
-  .row:focus-within .iconbtn {
+  :global(:root:not([data-touched])) .row:hover .iconbtn,
+  :global(:root:not([data-touched])) .row:focus-within .iconbtn,
+  :global([data-input='touch']) .iconbtn {
     opacity: 1;
+    pointer-events: auto;
+  }
+
+  @media (any-pointer: coarse) {
+    .iconbtn {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
+
+  /* Four finger-sized keys leave a narrow row no room for its title, which is
+     the one thing in it that has to stay. */
+  @media (width < 620px) {
+    :global([data-input='touch']) .row {
+      gap: 0;
+    }
+
+    :global([data-input='touch']) .row .iconbtn {
+      width: 36px;
+    }
+
+    :global([data-input='touch']) .row .num {
+      width: 24px;
+    }
+
+    :global([data-input='touch']) .row .time,
+    :global([data-input='touch']) .row .play :global([data-artwork]) {
+      display: none;
+    }
   }
 
   .iconbtn:hover:not(:disabled) {
@@ -847,6 +882,7 @@
      the menu is discoverable before a pointer passes over the list. */
   .iconbtn.more {
     opacity: 0.72;
+    pointer-events: auto;
   }
 
   /* The set has a down chevron and no up one; the up key is the same glyph

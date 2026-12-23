@@ -13,6 +13,7 @@
    *  matching `pause`/`resume` pair keeps the timer honest when the pointer
    *  leaves or focus moves to another element. */
 
+  import { t } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
   import { toast, type ToastTone } from './stores/toast.svelte';
   import { ui } from './stores/ui.svelte';
@@ -41,7 +42,7 @@
   class="toasts"
   class:player-open={ui.playerOpen}
   {@attach portal}
-  aria-label="Notifications"
+  aria-label={t('toast.region')}
 >
   {#each toast.items as item (item.id)}
     <div
@@ -62,8 +63,8 @@
         type="button"
         class="dismiss"
         onclick={() => toast.dismiss(item.id)}
-        aria-label="Dismiss notification"
-        title="Dismiss"
+        aria-label={t('toast.dismiss')}
+        title={t('common.dismiss')}
       >
         <Icon name="close" size={13} weight={1.6} />
       </button>

@@ -9,6 +9,7 @@
    *  the page *is* the section once it has a page to itself, and nesting a
    *  titled card inside a titled page states the same heading twice. */
 
+  import { t } from '../i18n/index.svelte';
   import type { Snippet } from 'svelte';
   import Icon from '../icons/Icon.svelte';
   import { ui } from '../stores/ui.svelte';
@@ -48,12 +49,12 @@
   <header class="head">
     <button type="button" class="back" onclick={() => ui.closeSettingsPage()}>
       <Icon name="chevronLeft" size={17} />
-      <span>Settings</span>
+      <span>{t('nav.settings')}</span>
     </button>
     <h1>
       {title}
       {#if planned}
-        <span class="chip">Phase {phase}</span>
+        <span class="chip">{t('settings.phase', { phase: phase ?? 0 })}</span>
       {/if}
     </h1>
     {#if blurb}

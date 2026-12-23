@@ -13,3 +13,4 @@ pub mod meter;
 pub mod output;
 pub mod resample;
 pub mod ring;
+pub mod scope;

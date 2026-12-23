@@ -30,6 +30,7 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `app_info` | – | `AppInfo` | `commands/mod.rs` |
 | `get_settings` | – | `Settings` | `settings.rs` |
 | `set_ui_settings` | `ui: UiSettings` | `Result<WindowEffectStatus, String>` | `settings.rs` |
+| `set_general_settings` | `general: GeneralSettings` | `Result<(), String>` | `settings.rs` + `os/tray.rs` |
 | `window_effect_status` | – | `WindowEffectStatus` | `os/effects.rs` |
 | `set_audio_settings` | `audio: AudioSettings` | `Result<(), String>` | `settings.rs` + engine |
 | `set_last_folder` | `path: String` | `Result<(), String>` | `settings.rs` |
@@ -84,7 +85,8 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `library_albums` | `limit`, `offset` | `Result<Vec<Album>, String>` | `library/db.rs` |
 | `library_artists` | `limit`, `offset` | `Result<Vec<NamedGroup>, String>` | `library/db.rs` |
 | `library_genres` | `limit`, `offset` | `Result<Vec<NamedGroup>, String>` | `library/db.rs` |
-| `library_tracks` | `sort`, `desc`, `genre`, `quality`, `limit`, `offset` | `Result<Vec<Track>, String>` | `library/db.rs` (`TrackSort`, `TrackFilter`) |
+| `library_years` | – | `Result<Vec<Option<i64>>, String>` | `library/db.rs` |
+| `library_tracks` | `sort`, `desc`, `genre`, `quality`, `year`, `added`, `limit`, `offset` | `Result<Vec<Track>, String>` | `library/db.rs` (`TrackSort`, `TrackFilter`) |
 | `library_random_tracks` | `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_album_tracks` | `album`, `artist`, `limit` | `Result<Vec<Track>, String>` | `library/db.rs` |
 | `library_artist_albums` | `artist: String`, `limit` | `Result<Vec<Album>, String>` | `library/db.rs` |
@@ -104,6 +106,34 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `library_delete_duplicate_tracks` | `paths: Vec<String>`, `permanent` | `Result<RemoveReport, String>` | `library/db.rs` + `os/recycle.rs` |
 | `set_lyrics_settings` | `lyrics: LyricsSettings` | `Result<(), String>` | `settings.rs` |
 | `set_streaming_settings` | `streaming: StreamingSettings` | `Result<(), String>` | `settings.rs` |
+| `stream_search` | `source`, `query`, `cursor` | `Result<StreamPage, String>` | the source, in `stream/` |
+| `stream_album` | `key: String` | `Result<StreamAlbum, String>` | the source, in `stream/` |
+| `stream_conversions` | – | `Vec<Convert>` | `stream/convert/mod.rs` |
+| `stream_artwork` | `key: String` | `Result<Option<String>, String>` | the source + `library/artwork.rs` |
+| `stream_shelf` | `source`, `shelf`, `today` | `Result<Vec<StreamItem>, String>` | the source, in `stream/` |
+| `stream_thumbnail` | `key`, `fallback` | `Result<Option<String>, String>` | the source + `stream/covers.rs` |
+| `stream_open_page` | `key: String` | `Result<(), String>` | `os/open.rs` |
+| `jamendo_set_id` | `id: Option<String>` | `Result<(), String>` | `stream/jamendo.rs` + `os/credentials.rs` |
+| `jamendo_status` | – | `JamendoStatus` | `stream/jamendo.rs` |
+| `jamendo_open_portal` | – | `Result<(), String>` | `os/open.rs` |
+| `download_start` | `album`, `tracks`, `format`, `convert`, `artwork` | `Result<Added, String>` | `stream/download.rs` |
+| `download_list` | – | `Vec<Download>` | `stream/download.rs` |
+| `download_state` | – | `DownloadsState` | `stream/download.rs` |
+| `download_pause` | `ids: Option<Vec<i64>>` | `()` | `stream/download.rs` |
+| `download_resume` | `ids: Option<Vec<i64>>` | `Result<(), String>` | `stream/download.rs` |
+| `download_remove` | `ids: Vec<i64>` | `()` | `stream/download.rs` |
+| `download_clear_done` | – | `()` | `stream/download.rs` |
+| `download_folder_path` | – | `Option<String>` | `commands` |
+| `download_open_folder` | – | `Result<(), String>` | `os/open.rs` |
+| `set_visualizer_settings` | `visualizer: VisualizerSettings` | `Result<(), String>` | `settings.rs` |
+| `visualizer_waveform` | – | raw bytes | `audio/scope.rs` through the engine |
+| `set_background_settings` | `background: BackgroundSettings` | `Result<(), String>` | `settings.rs` |
+| `wallpaper` | `next: bool` | `Result<Shown, String>` | `wallpaper.rs` |
+| `wallpaper_open_page` | – | `Result<(), String>` | `wallpaper.rs` + `os/open.rs` |
+| `set_hero_settings` | `heroes: HeroSettings` | `Result<(), String>` | `settings.rs` |
+| `library_features` | `kind: GroupKind` | `Result<Vec<Feature>, String>` | `library/db.rs` |
+| `hero_photo` | `kind: GroupKind`, `name: String` | `Result<Option<Shown>, String>` | `heroes.rs` |
+| `hero_open_page` | `kind: GroupKind`, `name: String` | `Result<(), String>` | `heroes.rs` + `os/open.rs` |
 | `lyrics_scan` | `path: String` | `LyricsResult` | `library/lyrics.rs` |
 | `lyrics_fetch_and_embed` | `path: String` | `LyricsFetchOutcome` | `library/lyrics.rs` + engine snapshot |
 | `library_embedded_lyrics` | `path: String` | `Result<EmbeddedLyricsInfo, String>` | `library/tags.rs` + `library/lyrics.rs` |
@@ -126,7 +156,11 @@ sort: the list can be the whole library, so narrowing it in the webview would me
 rows across the bridge to show 300 of them. `genre` is matched against the whole tag in the
 collation the genre browse groups in — null or empty means every genre — and `quality` names
 one of `db::TrackQuality`'s bands (`any`, `lossless`, `hires`, `lossy`), decided from the
-recorded bit depth and sample rate rather than from a list of codec names. An unknown band is
+recorded bit depth and sample rate rather than from a list of codec names. `year` is `any`,
+`none` for the tracks whose file declares no year, or the year in digits; `library_years` lists
+the ones there are. `added` is one of `db::TrackAdded`'s spans (`any`, `day`, `week`, `month`,
+`quarter`: 1, 7, 30 and 90 days), counted from when the scanner first saw the file, which a rescan
+does not change. An unknown name in any of them is
 an error on the same grounds as an unknown sort: a screen that silently showed everything
 while saying it was filtered is worse than one that reports a failure.
 
@@ -256,6 +290,24 @@ not a setting: it depends on the playing file's tags. The engine therefore repor
 gain actually applied (`replay_gain_db` on the snapshot, null when nothing is applied)
 and the declared track/album values ride on the track snapshot; the UI displays both and
 computes neither.
+
+### `visualizer_waveform`
+
+```ts
+ipc.visualizerWaveform(): Promise<ArrayBuffer>
+```
+
+The waveform being heard at this moment: 1024 unsigned bytes of the left channel, then 1024 of the
+right, with silence at 128. Empty when nothing is playing.
+
+Engine state is pushed, as one event, and this is asked for. The difference is who needs it. The
+event goes to every window whether or not it is drawing anything; a waveform is 2 KB that one
+canvas wants, and only on the frames it draws. Asking makes the picture its own throttle: at 30 fps
+it is 30 requests a second, paused or hidden it is none, and the engine stops keeping a waveform a
+second after the last one. `milkdrop.ts` has one request out at a time, so a slow bridge repeats a
+picture rather than building a queue.
+
+It returns `tauri::ipc::Response`, which crosses as bytes rather than as a JSON array of numbers.
 
 ## Window modes
 
@@ -401,6 +453,58 @@ makes no network calls and the CSP is unchanged.
 Phase 5 adds the DSP surface (EQ bands, tone, preamp, ReplayGain); phase 6 the queue and
 playlist commands above, which replace `player_set_next` and the `player:control` relay.
 
+### Streaming
+
+There is no `stream_play`. A streamed track is a `QueueItem` whose `path` is a stream key, so
+`queue_play_list` already plays it, and `stream_album` returns the keys to put there.
+
+All but `stream_open_page` wait on a server and are `async` handlers. `source` is `archive` or `jamendo`.
+`StreamPage.total` is null when the source does not say how many there are, as Jamendo does not. `cursor` is null for the first
+page and whatever the last page returned after that. `StreamAlbum` carries the uploader's recording
+details (`source`, `lineage`, `taper`, `transferer`), each null when the item does not give it.
+`recording` is null altogether for Jamendo, which has none.
+`stream_artwork` is separate so that the album does not wait for its cover, and returns a thumbnail
+key like any other. It is the uploader's full-size cover, and tracks of that album already in the
+queue are given it too.
+
+`stream_shelf` is one row of the Discover home page: `today`, `trending`, `netlabels`, `fresh` or
+`artists` from the Archive, `popular` or `newest` from Jamendo. The date comes from the webview as `2026-12-22`, being the listener's own. The items of
+`artists` have keys that are good for a picture and do not open as albums. `stream_thumbnail` is the
+small picture for a tile or a row; `fallback` is tried when `key` has none, which for a concert is the
+`artist_key` of its `StreamItem`. The webview asks for four at a time. Both run on blocking threads, so
+a page of pictures does not hold up other commands.
+
+`stream_open_page` takes the key of an album or a track and builds the address in Rust: a command that
+opened whatever it was given would let a page start any program with a URL scheme.
+
+`jamendo_set_id` tries an ID with one request and stores it only if Jamendo accepts it; null removes it.
+`jamendo_status` says whether there is one and what was wrong last. No command returns the ID, and none
+takes a client secret. `jamendo_open_portal` opens the site where an ID is made, and takes no address. See
+[jamendo.md](jamendo.md#the-id) and [how to get a Jamendo client ID](jamendo-client-id.md).
+
+Commands that read or write a file's tags, cover or lyrics refuse a stream key and say why.
+
+`StreamItem.saved` and `StreamTrack.saved` say what is on disk already. `StreamAlbum.formats` is what
+the album can be saved as, best first, and is empty when the source does not allow it. After the source's
+own files come those that can be made from its lossless ones, with `convert` set and a size that is a
+guess. `stream_conversions` is what this machine can make: always `alac`, and `aac` and `mp3` where
+Windows has the encoders.
+
+### Downloads
+
+`download_start` takes an album key. `tracks` is some of its stream keys, or null for all; `format` is
+an `id` from `StreamAlbum.formats`, or null for the best of each track, and `convert` goes before it:
+`alac`, `aac`, `mp3`, or null for the source's own files. A track with nothing lossless is saved as it
+is, whatever `convert` says. It answers once the source has
+been asked and the rows are in the list, with how many were `added` and how many `skipped` for being
+saved or listed already. `artwork` is the cover the page shows, for the list to show too.
+
+`download_pause` and `download_resume` take null for everything. `download_remove` stops what is running
+and takes rows off the list; saved files stay. The webview never names a folder to write to: it can
+choose one through `set_streaming_settings`, and `download_open_folder` opens that one only.
+
+A station's live title joins `EngineSnapshot.stream` in 7d.
+
 ## Adding a command
 
 Four steps, in this order:
@@ -446,7 +550,12 @@ is the one to copy.
 | Event | Payload | Emitted by |
 |---|---|---|
 | `player:state` | `EngineSnapshot` | the state pump in `lib.rs` |
+| `downloads:state` | `DownloadsState` | `stream/download.rs`, through `lib.rs` |
 | `window:mini-mode` | `MiniModeId` | `os/window.rs` |
+
+`downloads:state` is sent at most four times a second and only when something changed. It carries the
+bytes of the files that are moving and a `revision`; the webview asks for the list again when that goes
+up. It is not part of `player:state`, which runs at 60 Hz and has nothing to do with it.
 
 `player:state` is a **broadcast**: every webview receives it, so the mini-player window renders
 engine state with nothing added to the backend. Two consequences worth knowing. The pump skips
@@ -490,7 +599,7 @@ in `ipc.ts`, called from `App.svelte`. A listener per component multiplies the s
 the number of mounted components and leaks on unmount.
 
 `EngineSnapshot` carries state, position, duration, volume, `bit_perfect`, `device_rate`,
-`device_bits`, `exclusive`, `device_name`, `peak` and the track together. They travel as one object on
+`device_bits`, `exclusive`, `device_name`, `peak`, `stream` and the track together. They travel as one object on
 purpose: split across events, the UI would render frames where the position belonged to the
 previous track. `device_bits`, `exclusive` and `device_name` are engine-reported facts for
 display (the settings status line, the format and device badges); none may be used to derive
@@ -508,6 +617,11 @@ it, or the meter would run up to a ring ahead of the sound (`audio/meter.rs`). I
 something is playing. Only the state pump resets it, through `Engine::sample`: a second reader
 doing so would take peaks the pump then never reports, so `player_snapshot` leaves it alone. It
 cannot see past the engine — not Windows' own volume, nor other applications in the mixer.
+
+`stream` is null for a local file. For a stream it has `buffered` (how far the track has arrived
+without a gap, 0 to 1, refreshed four times a second), `can_seek`, and `failure`: why it stopped, in
+words to show, or null. A failed stream is `stopped` with its track still there, which is how the
+queue tells it from one that ended, and `player_play` or `player_toggle` tries it again.
 
 `TrackSnapshot` carries `bitrate_kbps` beside the codec, rate and depth: the encoded audio's own
 rate as the container declares it, read with the ReplayGain tags when the decoder opens

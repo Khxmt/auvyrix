@@ -9,6 +9,10 @@
    *  do (add to a playlist, open its tags) lives in that menu rather than
    *  behind a hover-only button.
    *
+   *  **A finger's tap does play.** It scrolls by dragging, so there is no stray
+   *  click to guard against, and it has no comfortable double-click to fall
+   *  back on. Its menu is a long press, or the ⋮ each row shows for it.
+   *
    *  Playing a row still makes this list what plays next: an album started at
    *  track three continues into track four. And playing the row that is
    *  *already* the engine's track continues it rather than restarting it —
@@ -19,6 +23,7 @@
    *  the keyboard and the menu act on, and nothing else reads it. The playing
    *  row is marked separately and the two are often different rows. */
 
+  import { t } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
   import Artwork from './Artwork.svelte';
   import VirtualList from './VirtualList.svelte';
@@ -30,6 +35,7 @@
   import { player, formatTime } from './stores/player.svelte';
   import { playlist, itemOfTrack, type PlaylistItem } from './stores/playlist.svelte';
   import { settings } from './stores/settings.svelte';
+  import { input } from './stores/input.svelte';
   import { tokenPx } from './tokens';
 
   interface Props {
@@ -61,7 +67,7 @@
     showArtwork = false,
     showArtist = true,
     showAlbum = false,
-    label = 'Tracks',
+    label = t('track.list'),
     firstVisible = $bindable(0)
   }: Props = $props();
 
@@ -97,12 +103,12 @@
     return [
       {
         value: 'play',
-        label: current ? (player.isPlaying ? 'Pause' : 'Resume') : 'Play',
+        label: current ? (player.isPlaying ? t('common.pause') : t('common.resume')) : t('common.play'),
         icon: current && player.isPlaying ? 'pause' : 'play',
-        hint: current ? undefined : 'Double-click'
+        hint: current || input.mode === 'touch' ? undefined : t('common.doubleClick')
       },
-      { value: 'playlist', label: 'Add to playlist…', icon: 'playlist', divider: true },
-      { value: 'info', label: 'Song information & tags…', icon: 'info', divider: true }
+      { value: 'playlist', label: t('track.addToPlaylist'), icon: 'playlist', divider: true },
+      { value: 'info', label: t('track.info'), icon: 'info', divider: true }
     ];
   });
 
@@ -117,6 +123,7 @@
   const baseRow = $derived.by(() => {
     void settings.skin;
     void settings.density;
+    void input.mode;
     return tokenPx('--row-h', 36);
   });
 
@@ -165,6 +172,18 @@
     play(index);
   }
 
+  /** A mouse selects, a finger plays. See the note at the top. */
+  function onRowClick(event: MouseEvent, index: number) {
+    if (input.isTap(event)) playOrToggle(index);
+    else if (!input.isTouch(event)) selected = tracks[index]?.path ?? null;
+  }
+
+  /** Not for a finger: its first tap has already played the row, and playing it
+   *  again here would undo a pause. */
+  function onRowDoubleClick(event: MouseEvent, index: number) {
+    if (!input.isTouch(event)) play(index);
+  }
+
   function openMenu(event: MouseEvent, index: number) {
     const track = tracks[index];
     if (track === undefined) return;
@@ -172,6 +191,7 @@
     // keeps the event from any outer list that wants its own.
     event.preventDefault();
     event.stopPropagation();
+    input.menuOpened(event);
     selected = track.path;
     const anchor = event.currentTarget;
     if (!(anchor instanceof HTMLElement)) return;
@@ -272,39 +292,51 @@
   {#snippet row(track: LibraryTrack, index: number)}
     {@const active = player.track?.path === track.path}
     {@const second = secondary(track)}
-    <button
-      class="row"
-      class:active
-      class:picked={selected === track.path}
-      class:art={showArtwork}
-      aria-current={active ? 'true' : undefined}
-      onclick={() => (selected = track.path)}
-      ondblclick={() => play(index)}
-      oncontextmenu={(event) => openMenu(event, index)}
-      onkeydown={(event) => onRowKeyDown(event, index)}
-    >
-      <span class="num">
-        {#if active}
-          <Icon name={player.isPlaying ? 'pause' : 'play'} size={14} />
-        {:else}
-          {trackLabel(track)}
-        {/if}
-      </span>
+    <div class="line">
+      <button
+        class="row"
+        class:active
+        class:picked={selected === track.path}
+        class:art={showArtwork}
+        aria-current={active ? 'true' : undefined}
+        onclick={(event) => onRowClick(event, index)}
+        ondblclick={(event) => onRowDoubleClick(event, index)}
+        oncontextmenu={(event) => openMenu(event, index)}
+        onkeydown={(event) => onRowKeyDown(event, index)}
+      >
+        <span class="num">
+          {#if active}
+            <Icon name={player.isPlaying ? 'pause' : 'play'} size={14} />
+          {:else}
+            {trackLabel(track)}
+          {/if}
+        </span>
 
-      {#if showArtwork}
-        <Artwork artworkId={track.artwork_id} size={artSize} />
+        {#if showArtwork}
+          <Artwork artworkId={track.artwork_id} size={artSize} />
+        {/if}
+
+        <span class="main">
+          <span class="title truncate">{track.title}</span>
+          {#if second}
+            <span class="artist truncate">{second}</span>
+          {/if}
+        </span>
+
+        <span class="format">{formatLabel(track)}</span>
+        <span class="time">{track.duration > 0 ? formatTime(track.duration) : ''}</span>
+      </button>
+      {#if input.mode === 'touch'}
+        <button
+          class="more"
+          onclick={(event) => openMenu(event, index)}
+          aria-label={t('track.actions')}
+          aria-haspopup="menu"
+        >
+          <Icon name="more" size={18} />
+        </button>
       {/if}
-
-      <span class="main">
-        <span class="title truncate">{track.title}</span>
-        {#if second}
-          <span class="artist truncate">{second}</span>
-        {/if}
-      </span>
-
-      <span class="format">{formatLabel(track)}</span>
-      <span class="time">{track.duration > 0 ? formatTime(track.duration) : ''}</span>
-    </button>
+    </div>
   {/snippet}
 </VirtualList>
 
@@ -314,7 +346,7 @@
     y={menu.y}
     items={actions}
     heading={menuTrack.title}
-    label="Track actions"
+    label={t('track.actions')}
     onChoose={choose}
     onClose={() => (menu = null)}
   />
@@ -347,11 +379,28 @@
 {/if}
 
 <style>
+  .line {
+    display: flex;
+    align-items: center;
+    height: 100%;
+  }
+
+  .more {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 100%;
+    border-radius: var(--r-sm);
+    color: var(--text-muted);
+  }
+
   .row {
     display: flex;
     align-items: center;
     gap: 12px;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     height: 100%;
     padding-inline: 10px;
     border-radius: var(--r-sm);

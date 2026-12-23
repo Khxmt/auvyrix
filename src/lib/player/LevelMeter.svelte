@@ -19,6 +19,7 @@
    *  leave the lamps frozen part-way down. The loop ends once all are dark.
    */
 
+  import { t } from '../i18n/index.svelte';
   import { player } from '../stores/player.svelte';
 
   /** Lamps that report a level, below the one that reports clipping. */
@@ -102,8 +103,8 @@
 <div
   class="meter"
   role="img"
-  aria-label="Output level, left and right"
-  title="Output level. The red light means the sound is clipping."
+  aria-label={t('meter.label')}
+  title={t('meter.hint')}
 >
   {#each columns as column (column.name)}
     <span class="name">{column.name}</span>

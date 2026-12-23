@@ -1,0 +1,84 @@
+{
+ "headers": {
+  "status": "success",
+  "code": 0,
+  "error_message": "",
+  "warnings": "",
+  "results_count": 36,
+  "next": "https://api.jamendo.com/v3.0/albums?client_id=REMOVED&format=json&order=releasedate_desc&limit=36&imagesize=300&offset=36"
+ },
+ "results": [
+  {
+   "id": "652939",
+   "name": "ROMPE EL PISO - Marshall Aquicci - Electro house Latin house",
+   "releasedate": "2026-12-23",
+   "artist_id": "480445",
+   "artist_name": "PUETO PA LO MIO RECORDS",
+   "image": "https://usercontent.jamendo.com?type=album&id=652939&width=300&trackid=2360320",
+   "zip": "https://storage.jamendo.com/download/a652939/mp32/",
+   "shorturl": "https://jamen.do/l/a652939",
+   "shareurl": "https://www.jamendo.com/list/a652939",
+   "zip_allowed": true
+  },
+  {
+   "id": "652938",
+   "name": "75",
+   "releasedate": "2026-12-23",
+   "artist_id": "595902",
+   "artist_name": "anikingmaldom",
+   "image": "https://usercontent.jamendo.com?type=album&id=652938&width=300&trackid=2360322",
+   "zip": "https://storage.jamendo.com/download/a652938/mp32/",
+   "shorturl": "https://jamen.do/l/a652938",
+   "shareurl": "https://www.jamendo.com/list/a652938",
+   "zip_allowed": true
+  },
+  {
+   "id": "652937",
+   "name": "Go Into the World",
+   "releasedate": "2026-12-22",
+   "artist_id": "510926",
+   "artist_name": "Richard Shekari",
+   "image": "https://usercontent.jamendo.com?type=album&id=652937&width=300&trackid=2360321",
+   "zip": "https://storage.jamendo.com/download/a652937/mp32/",
+   "shorturl": "https://jamen.do/l/a652937",
+   "shareurl": "https://www.jamendo.com/list/a652937",
+   "zip_allowed": true
+  },
+  {
+   "id": "652936",
+   "name": "Moods",
+   "releasedate": "2026-12-22",
+   "artist_id": "537612",
+   "artist_name": "Gagmesharkoff",
+   "image": "https://usercontent.jamendo.com?type=album&id=652936&width=300&trackid=2360177",
+   "zip": "https://storage.jamendo.com/download/a652936/mp32/",
+   "shorturl": "https://jamen.do/l/a652936",
+   "shareurl": "https://www.jamendo.com/list/a652936",
+   "zip_allowed": true
+  },
+  {
+   "id": "652935",
+   "name": "The Resiliency of the Modern Consumer",
+   "releasedate": "2026-12-22",
+   "artist_id": "537612",
+   "artist_name": "Gagmesharkoff",
+   "image": "https://usercontent.jamendo.com?type=album&id=652935&width=300&trackid=2360178",
+   "zip": "https://storage.jamendo.com/download/a652935/mp32/",
+   "shorturl": "https://jamen.do/l/a652935",
+   "shareurl": "https://www.jamendo.com/list/a652935",
+   "zip_allowed": true
+  },
+  {
+   "id": "652934",
+   "name": "Jazz Of Approaching Spring",
+   "releasedate": "2026-12-22",
+   "artist_id": "478536",
+   "artist_name": "Nick Gordy",
+   "image": "https://usercontent.jamendo.com?type=album&id=652934&width=300&trackid=2360319",
+   "zip": "https://storage.jamendo.com/download/a652934/mp32/",
+   "shorturl": "https://jamen.do/l/a652934",
+   "shareurl": "https://www.jamendo.com/list/a652934",
+   "zip_allowed": true
+  }
+ ]
+}

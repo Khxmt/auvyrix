@@ -47,6 +47,7 @@ pub struct Meter {
     step_from: u64,
     step_to: u64,
     step_at: Instant,
+    play_point: u64,
 }
 
 impl Meter {
@@ -58,6 +59,7 @@ impl Meter {
             step_from: 0,
             step_to: 0,
             step_at: Instant::now(),
+            play_point: 0,
         }
     }
 
@@ -69,6 +71,12 @@ impl Meter {
         self.step_from = 0;
         self.step_to = 0;
         self.step_at = Instant::now();
+        self.play_point = 0;
+    }
+
+    /// The output frame being heard, as of the last call to [`heard`](Self::heard).
+    pub fn play_point(&self) -> u64 {
+        self.play_point
     }
 
     /// Measure a block of interleaved floats, before they are clamped, whose
@@ -114,6 +122,7 @@ impl Meter {
         let elapsed = now.saturating_duration_since(self.step_at).as_secs_f64();
         let walked = (elapsed * f64::from(self.rate)) as u64;
         let play_point = self.step_from.saturating_add(walked).min(self.step_to);
+        self.play_point = play_point;
 
         let mut loudest: Option<Peak> = None;
         while let Some(window) = self.waiting.front().copied() {

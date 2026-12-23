@@ -630,14 +630,120 @@ Limitations, stated rather than discovered:
   timeline tick conversion; SMTC registration, button delivery and installer registration are
   unchecked here.
 
+### Hotkeys, added after phase 6
+
+In-window keys for the transport, the pages, search and lists, in both windows; the table is in the
+[README](../README.md#hotkeys). None of it is global, for the reason `os/media.rs` gives: the media
+keys already reach the active player, and `RegisterHotKey` would take a combination from every other
+program.
+
+Holding Shift+→ moves the bar on every repeat and seeks once, when the key has been quiet for 200 ms.
+A seek reopens the output device, and thirty of those a second is not a fast-forward.
+
+Limitations: the keys cannot be rebound. The mini player has no shuffle or repeat key, because its
+window does not mirror the queue and could not say which way it was switching.
+
+### The visualiser, added after phase 6
+
+MilkDrop behind the full-screen player and the mini player, in no phase's plan. How it is put
+together, and why the CSP and the output callback are untouched by it, is in
+[architecture.md](architecture.md#the-visualiser).
+
+The suite tests that the waveform waits until its audio is heard and that watching it leaves the
+rendered output byte-identical. That every preset loads and draws under the app's own CSP was
+checked by running them in a release build, not by a test. The thirty were chosen from 158 rendered
+candidates, leaving out those that flashed more than three times a second across a quarter of the
+picture. That was measured on a synthetic beat at the default sensitivity, so it is a filter and not
+a guarantee, and the settings page says so.
+
+Not included: loading `.milk` files, which would need the run-time compilation the CSP rules out, a
+window of its own, and favourites.
+
+### First run, languages and a clock, added after phase 6
+
+A loading screen, a setup page that asks for a language, a country and an optional nickname, and six
+hints that point round the window. Everyone sees the setup page once, including people who already
+had Auvyrix; the choices are then under Settings → General. The interface and the tray menu are in
+English and Tagalog, and the clock is in the title bar and on Discover. How it is put together is in
+[architecture.md](architecture.md#the-first-run).
+
+Limitations: errors from Rust and Windows stay in English, and so do the installer and the names of
+audio things that are the same in both languages. The Tagalog has not been checked by a second
+reader. The type check catches a missing translation, not a wrong one.
+
+### Touch screens on Windows, added after phase 6
+
+- A tap plays, a long press or ⋮ opens the menu, and a mouse click still only selects
+- Rows and controls grow while a finger is in use, in every skin, and shrink back for the mouse
+- Controls drawn on hover are always drawn, and cannot be pressed while they are not
+- The title bar and the mini player are moved by finger
+
+**Not verified on a physical touch screen.** The taps, the long press, the scrolling and the sizes were
+checked with simulated touch in Chrome. Moving the window by finger has not been seen to work anywhere yet.
+
 ## Phase 7 — Streaming
 
-All sources behind one `StreamSource` trait, surfaced in the same library UI.
+**The first three of five stages are built, and Jamendo from the fifth.** The design, and what those
+turned out to be, is in [streaming.md](streaming.md). The sources are open catalogues, public feeds, and servers the listener
+runs. None needs a subscription, and only Jamendo needs a sign-up, for a free developer ID. All of them
+play through the same queue and engine as a file.
 
-- Internet radio — Radio Browser, keyless, mirror-aware
+Five stages, each ending with something that runs.
+
+### 7a — Stream an open catalogue ✅
+
+- Ranged transfer into a cache file that the decoder reads while it is still arriving
+- Opening, seeking and pre-opening moved to a worker, so the engine thread never waits on a network
+- Internet Archive: search, album pages, playback, gapless between tracks
+- The uploader's own recording details on the album page: what it was recorded from, and its history
+- A home page: a greeting for the time of day, a featured concert, shelves to browse, and a picture
+  for each album, artist and track where the source has one
+- Search answers remembered, a source's request to slow down honoured, and a setting to play the
+  smaller file on a limited connection
+
+*Done when:* a FLAC from the Archive plays, seeks past what has been fetched, and Pause and Stop
+answer while the connection is stalled.
+
+The first two were done in the running app against the Archive, 2026-12-22. The stall is a test: the
+engine is fed from a local server that goes silent, and Pause and Stop answer within 250 ms. Still to
+be seen by hand are an unplugged network and the bit-perfect badge on a streamed FLAC.
+
+### 7b — Save ✅
+
+- Save a track or an album from the transfer that is playing it
+- A Downloads page with pause, resume and cancel, kept across a restart
+- Checksum, tags, cover, and an entry in the library
+
+*Done when:* an album saved while it plays is in the library, with each file fetched once.
+
+### 7c — Convert ✅
+
+- Lossless sources to M4A lossless (ALAC), M4A (AAC) or MP3. A trial found Windows' AAC and MP3
+  encoders good enough and its ALAC encoder able to crash the app, so ALAC has an encoder of its own
+- The source's own file stays the default, and a lossy source is never converted
+- Each file compared with its source before it is kept, and no silence added between tracks
+
+*Done when:* a converted album plays in Auvyrix and in another player with its tags and cover, and an
+ALAC file decodes to exactly the samples of its source.
+
+### 7d — Radio and podcasts
+
+- Internet radio — Radio Browser, keyless, mirror-aware, with the station's live titles
 - Podcasts — RSS subscribe, offline download, resume position
+
+*Done when:* a station plays for an hour and shows its titles, and an episode saved for offline
+listening resumes where it stopped after a restart.
+
+### 7e — More sources
+
 - Subsonic / Navidrome / Jellyfin — the user's own server
 - DLNA / UPnP — SSDP discovery and ContentDirectory browse
+- Jamendo — Creative Commons music, with the listener's own free developer ID. To play and not to
+  save. **Built**, ahead of the others because it depends on none of them: [jamendo.md](jamendo.md) says
+  how, and [jamendo-client-id.md](jamendo-client-id.md) how a listener gets an ID. Not to be released
+  before Jamendo has answered whether an ID for each listener is right
+
+*Done when:* each one browses and plays.
 
 ## Phase 8 — Release
 
@@ -648,9 +754,18 @@ release. `npm run tauri build` already produces an NSIS and an MSI installer, be
 configured in `tauri.conf.json` — what phase 8 adds is the signing, the release notes, the
 screenshots and the user documentation that turn a build into something to hand to someone.
 
+## Android — planned
+
+An Android build with the same interface, engine, library and streaming. It is a design so far and nothing is
+built: [android/README.md](android/README.md). It has stages of its own, A0 to A6, in
+[android/roadmap.md](android/roadmap.md), and none of the phases above waits for it.
+
 ## Explicitly out of scope
 
 - **DSD/DSF, WavPack, APE, Musepack** — no decoder in the current backend. Revisit if a
   maintained Rust crate appears, or behind an optional FFmpeg feature.
 - **ASIO** — the SDK cannot be redistributed with an open-source build.
+- **Fetching music from Spotify, YouTube, Deezer, Tidal and other commercial services**, directly
+  or by matching their links to audio found elsewhere. It copies recordings without permission and
+  in some cases means removing encryption. See [streaming.md](streaming.md#what-counts-as-a-source).
 - **Anything derived from a proprietary player.** See [CONTRIBUTING.md](../CONTRIBUTING.md).

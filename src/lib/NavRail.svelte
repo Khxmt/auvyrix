@@ -1,45 +1,15 @@
 <script lang="ts">
+  import { t } from './i18n/index.svelte';
   import Icon from './icons/Icon.svelte';
   import { iconTint } from './icons/colors';
   import type { IconName } from './icons/paths';
+  import { libraryNav, navVisible, streamingNav } from './nav';
+  import { downloads } from './stores/downloads.svelte';
   import { settings } from './stores/settings.svelte';
-  import { ui, type ViewId } from './stores/ui.svelte';
+  import { ui } from './stores/ui.svelte';
 
-  interface NavItem {
-    id: ViewId;
-    label: string;
-    icon: IconName;
-  }
-
-  const library: NavItem[] = [
-    { id: 'songs', label: 'Songs', icon: 'track' },
-    { id: 'albums', label: 'Albums', icon: 'album' },
-    { id: 'artists', label: 'Artists', icon: 'artist' },
-    { id: 'genres', label: 'Genres', icon: 'genre' },
-    { id: 'folders', label: 'Folders', icon: 'folder' },
-    { id: 'playlists', label: 'Playlists', icon: 'playlist' },
-    { id: 'queue', label: 'Queue', icon: 'queue' }
-  ];
-
-  const streaming: NavItem[] = [
-    { id: 'radio', label: 'Radio', icon: 'radio' },
-    { id: 'podcasts', label: 'Podcasts', icon: 'podcast' },
-    { id: 'servers', label: 'Servers', icon: 'server' }
-  ];
-
-  /** The streaming pages the user has chosen to show. Streaming is phase 7
-   *  and unbuilt, so all three are hidden by default (Settings → Streaming);
-   *  showing one puts its placeholder page in the rail. The whole group,
-   *  heading included, goes away when nothing is left to show. */
-  const visibleStreaming = $derived(
-    streaming.filter((item) =>
-      item.id === 'radio'
-        ? settings.streamingShowRadio
-        : item.id === 'podcasts'
-          ? settings.streamingShowPodcasts
-          : settings.streamingShowServers
-    )
-  );
+  /** The whole group, heading included, goes away when nothing is left to show. */
+  const visibleStreaming = $derived(streamingNav.filter((item) => navVisible(item.id)));
 
   /** The icon's own colour, or null to follow the row's text.
    *
@@ -52,40 +22,48 @@
   }
 </script>
 
-<nav class="rail" class:collapsed={ui.railCompact} aria-label="Primary">
-  <div class="group">
-    {#if !ui.railCompact}<p class="heading">Library</p>{/if}
-    {#each library as item (item.id)}
+<nav class="rail" class:collapsed={ui.railCompact} aria-label={t('nav.primary')}>
+  <div class="group" data-hint="library">
+    {#if !ui.railCompact}<p class="heading">{t('nav.library')}</p>{/if}
+    {#each libraryNav as item (item.id)}
       <button
         class="item"
         class:active={ui.view === item.id}
         onclick={() => ui.go(item.id)}
-        title={ui.railCompact ? item.label : undefined}
+        title={ui.railCompact ? t(item.label) : undefined}
         aria-current={ui.view === item.id ? 'page' : undefined}
       >
         <span class="mark" style:--tint={tint(item.icon)}>
           <Icon name={item.icon} size={19} />
         </span>
-        {#if !ui.railCompact}<span class="truncate">{item.label}</span>{/if}
+        {#if !ui.railCompact}<span class="truncate">{t(item.label)}</span>{/if}
       </button>
     {/each}
   </div>
 
   {#if visibleStreaming.length > 0}
   <div class="group">
-    {#if !ui.railCompact}<p class="heading">Streaming</p>{/if}
+    {#if !ui.railCompact}<p class="heading">{t('nav.streaming')}</p>{/if}
     {#each visibleStreaming as item (item.id)}
       <button
         class="item"
         class:active={ui.view === item.id}
+        data-hint={item.id === 'discover' ? 'discover' : undefined}
         onclick={() => ui.go(item.id)}
-        title={ui.railCompact ? item.label : undefined}
+        title={ui.railCompact ? t(item.label) : undefined}
         aria-current={ui.view === item.id ? 'page' : undefined}
       >
         <span class="mark" style:--tint={tint(item.icon)}>
           <Icon name={item.icon} size={19} />
         </span>
-        {#if !ui.railCompact}<span class="truncate">{item.label}</span>{/if}
+        {#if !ui.railCompact}
+          <span class="truncate">{t(item.label)}</span>
+          {#if item.id === 'downloads' && downloads.state.unfinished > 0}
+            <span class="count" aria-label={t('downloads.unfinished', { count: downloads.state.unfinished })}>
+              {downloads.state.unfinished}
+            </span>
+          {/if}
+        {/if}
       </button>
     {/each}
   </div>
@@ -96,13 +74,14 @@
   <button
     class="item"
     class:active={ui.view === 'settings'}
+    data-hint="settings"
     onclick={() => ui.go('settings')}
-    title={ui.railCompact ? 'Settings' : undefined}
+    title={ui.railCompact ? t('nav.settings') : undefined}
   >
     <span class="mark" style:--tint={tint('settings')}>
       <Icon name="settings" size={19} />
     </span>
-    {#if !ui.railCompact}<span>Settings</span>{/if}
+    {#if !ui.railCompact}<span>{t('nav.settings')}</span>{/if}
   </button>
 
   <!-- Not offered while the window itself is what keeps the rail narrow: there
@@ -111,18 +90,25 @@
   <button
     class="item collapse"
     onclick={() => (ui.railCollapsed = !ui.railCollapsed)}
-    title={ui.railCompact ? 'Expand sidebar' : 'Collapse sidebar'}
-    aria-label={ui.railCompact ? 'Expand sidebar' : 'Collapse sidebar'}
+    title={ui.railCompact ? t('nav.expand') : t('nav.collapse')}
+    aria-label={ui.railCompact ? t('nav.expand') : t('nav.collapse')}
   >
     <span class="mark">
       <Icon name={ui.railCompact ? 'chevronRight' : 'chevronLeft'} size={19} />
     </span>
-    {#if !ui.railCompact}<span>Collapse</span>{/if}
+    {#if !ui.railCompact}<span>{t('nav.collapseShort')}</span>{/if}
   </button>
   {/if}
 </nav>
 
 <style>
+  .count {
+    margin-left: auto;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-faint);
+  }
+
   .rail {
     width: var(--rail-w);
     flex: none;

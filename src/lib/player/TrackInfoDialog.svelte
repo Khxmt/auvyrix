@@ -14,6 +14,7 @@
    *  The main title in the player strips the track number for display (see
    *  `display-title.ts`); this dialog edits the stored title, number and all. */
 
+  import { t, tn } from '../i18n/index.svelte';
   import { tick, untrack } from 'svelte';
   import Icon from '../icons/Icon.svelte';
   import Artwork from '../Artwork.svelte';
@@ -21,6 +22,7 @@
   import LyricsTab from './LyricsTab.svelte';
   import { ipc, IpcUnavailableError } from '../ipc';
   import type { TrackTagInfo } from '../ipc';
+  import { SOURCES, sourceOf } from '../sources';
 
   interface Props {
     /** Absolute path of the file to view and edit, frozen by the caller at
@@ -55,7 +57,18 @@
     lyricsVisited = true;
   }
 
-  const fileName = $derived(path.split(/[\\/]/).at(-1) ?? path);
+  /** Set for a streamed track, which has a page at its source and no file. */
+  const source = $derived(sourceOf(path));
+  const fileName = $derived(
+    source ? t('info.from', { source: t(SOURCES[source].name) }) : (path.split(/[\\/]/).at(-1) ?? path)
+  );
+
+  let pageError = $state(false);
+
+  function openPage() {
+    pageError = false;
+    ipc.streamOpenPage(path).catch(() => (pageError = true));
+  }
 
   let info = $state<TrackTagInfo | null>(null);
   let loading = $state(true);
@@ -156,7 +169,7 @@
         if (!current) return;
         loadError =
           e instanceof IpcUnavailableError
-            ? 'Tags need the desktop app; they are unavailable in a browser.'
+            ? t('info.needsApp')
             : String(e);
       })
       .finally(() => {
@@ -204,7 +217,7 @@
     } catch (e) {
       error =
         e instanceof IpcUnavailableError
-          ? 'The image picker needs the desktop app.'
+          ? t('info.pickerNeedsApp')
           : String(e);
     } finally {
       artPreviewing = false;
@@ -232,21 +245,27 @@
       if (out.confident && written > 0) {
         artAlreadyApplied = true;
         if (info) info.artwork_id = out.artwork_id;
-        autoNote =
-          `${out.candidate} (${out.source}) — applied to ${written} of ${out.album_tracks} track${out.album_tracks === 1 ? '' : 's'} in this album` +
-          `${out.deferred > 0 ? ` (${out.deferred} queued until unload)` : ''}` +
-          `${out.failed > 0 ? ` · ${out.failed} failed` : ''}.`;
+        const notes = [
+          tn('info.artApplied', out.album_tracks, {
+            candidate: out.candidate,
+            source: out.source,
+            written
+          })
+        ];
+        if (out.deferred > 0) notes.push(t('info.artDeferred', { count: out.deferred }));
+        if (out.failed > 0) notes.push(t('info.artFailed', { count: out.failed }));
+        autoNote = notes.join(' · ');
         onArtworkApplied?.(out.artwork_id);
       } else {
         artAlreadyApplied = false;
         autoNote = out.confident
-          ? `${out.candidate} (${out.source}) matched, but writing it failed — preview only. Save to use it for this song.`
-          : `Low-confidence match: ${out.candidate} (${out.source}) — preview only. Save to use it for this song.`;
+          ? t('info.artWriteFailed', { candidate: out.candidate, source: out.source })
+          : t('info.artLowConfidence', { candidate: out.candidate, source: out.source });
       }
     } catch (e) {
       error =
         e instanceof IpcUnavailableError
-          ? 'Album art search needs the desktop app.'
+          ? t('info.artNeedsApp')
           : String(e);
     } finally {
       autoSearching = false;
@@ -321,7 +340,7 @@
     } catch (e) {
       error =
         e instanceof IpcUnavailableError
-          ? 'Saving tags needs the desktop app.'
+          ? t('info.saveNeedsApp')
           : String(e);
     } finally {
       busy = false;
@@ -378,12 +397,12 @@
   >
     <div class="head">
       <div class="head-text">
-        <h2 id="track-info-title">Song information</h2>
+        <h2 id="track-info-title">{t('info.title')}</h2>
         <p id="track-info-sub" class="sub truncate" title={path}>{fileName}</p>
       </div>
       <button
         class="icon-btn"
-        aria-label="Close"
+        aria-label={t('common.close')}
         disabled={busy}
         onclick={requestClose}
       >
@@ -391,7 +410,7 @@
       </button>
     </div>
 
-    <div class="tabs" role="tablist" aria-label="Song information sections">
+    <div class="tabs" role="tablist" aria-label={t('info.sections')}>
       <button
         type="button"
         role="tab"
@@ -400,7 +419,7 @@
         aria-selected={tab === 'tags'}
         onclick={() => (tab = 'tags')}
       >
-        Tags
+        {t('info.tags')}
       </button>
       <button
         type="button"
@@ -410,15 +429,21 @@
         aria-selected={tab === 'lyrics'}
         onclick={showLyrics}
       >
-        Lyrics
+        {t('nav.lyrics')}
       </button>
     </div>
 
     {#if tab === 'tags'}
     {#if loading}
-      <p class="note">Reading the file’s tags…</p>
+      <p class="note">{t('info.reading')}</p>
     {:else if loadError}
-      <p class="error" role="alert">{loadError}</p>
+      <p class={source ? 'note' : 'error'} role="alert">{loadError}</p>
+      {#if source}
+        <div class="actions">
+          <button type="button" class="act" onclick={openPage}>{t(SOURCES[source].open)}</button>
+        </div>
+        {#if pageError}<p class="error" role="alert">{t('common.browserFailed')}</p>{/if}
+      {/if}
     {:else}
       <form
         class="form"
@@ -432,17 +457,17 @@
             <Artwork artworkId={shownArtworkId} size={72} radius="var(--r-md)" />
           </div>
           <div class="art-actions">
-            <span class="art-label">Album art</span>
+            <span class="art-label">{t('info.art')}</span>
             {#if chosenName}
-              <span class="art-name truncate" title={chosenArt ?? ''}>{chosenName} · previewing</span>
+              <span class="art-name truncate" title={chosenArt ?? ''}>{t('info.previewing', { name: chosenName })}</span>
             {:else if artPreviewing}
-              <span class="art-name">Preparing preview…</span>
+              <span class="art-name">{t('info.preparingPreview')}</span>
             {:else if artAction === 'remove'}
-              <span class="art-name">Will be removed (folder art may take its place)</span>
+              <span class="art-name">{t('info.willRemove')}</span>
             {:else if info?.has_art}
-              <span class="art-name">Embedded in the file</span>
+              <span class="art-name">{t('info.embedded')}</span>
             {:else}
-              <span class="art-name">None embedded</span>
+              <span class="art-name">{t('info.noneEmbedded')}</span>
             {/if}
             {#if autoNote}
               <span class="art-name">{autoNote}</span>
@@ -454,16 +479,16 @@
                 disabled={busy || artPreviewing || autoSearching}
                 onclick={() => void chooseArt()}
               >
-                {artPreviewing ? 'Preparing…' : 'Choose image…'}
+                {artPreviewing ? t('info.preparing') : t('info.chooseImage')}
               </button>
               <button
                 type="button"
                 class="act"
                 disabled={busy || artPreviewing || autoSearching}
-                title="Search iTunes (640×640), then MusicBrainz, for this album's cover and apply a confident match to the whole album"
+                title={t('info.autoSearchHint')}
                 onclick={() => void autoSearchArt()}
               >
-                {autoSearching ? 'Searching…' : 'Auto search'}
+                {autoSearching ? t('common.searching') : t('info.autoSearch')}
               </button>
               {#if artAction !== 'keep'}
                 <button
@@ -476,7 +501,7 @@
                     stagedArtworkKey = null;
                   }}
                 >
-                  Keep original
+                  {t('info.keepOriginal')}
                 </button>
               {:else}
                 <button
@@ -485,7 +510,7 @@
                   disabled={busy || artPreviewing || autoSearching || !info?.has_art}
                   onclick={() => (artAction = 'remove')}
                 >
-                  Remove art
+                  {t('info.removeArt')}
                 </button>
               {/if}
             </div>
@@ -494,32 +519,32 @@
 
         <div class="fields">
           <label class="field">
-            <span>Title</span>
+            <span>{t('field.title')}</span>
             <input bind:this={firstField} bind:value={title} disabled={busy} maxlength="512" />
           </label>
           <label class="field">
-            <span>Artist</span>
+            <span>{t('field.artist')}</span>
             <input bind:value={artist} disabled={busy} maxlength="512" />
           </label>
           <label class="field">
-            <span>Album</span>
+            <span>{t('field.album')}</span>
             <input bind:value={album} disabled={busy} maxlength="512" />
           </label>
           <label class="field">
-            <span>Album artist</span>
+            <span>{t('field.albumArtist')}</span>
             <input bind:value={albumArtist} disabled={busy} maxlength="512" />
           </label>
           <label class="field">
-            <span>Composer</span>
+            <span>{t('field.composer')}</span>
             <input bind:value={composer} disabled={busy} maxlength="512" />
           </label>
           <label class="field">
-            <span>Genre</span>
+            <span>{t('field.genre')}</span>
             <input bind:value={genre} disabled={busy} maxlength="512" />
           </label>
           <div class="numbers">
             <label class="field">
-              <span>Year</span>
+              <span>{t('field.year')}</span>
               <input
                 bind:value={year}
                 disabled={busy}
@@ -531,7 +556,7 @@
               />
             </label>
             <label class="field">
-              <span>Track number</span>
+              <span>{t('field.trackNumber')}</span>
               <input
                 bind:value={trackNo}
                 disabled={busy}
@@ -542,7 +567,7 @@
               />
             </label>
             <label class="field">
-              <span>Disc number</span>
+              <span>{t('field.discNumber')}</span>
               <input
                 bind:value={discNo}
                 disabled={busy}
@@ -554,11 +579,11 @@
             </label>
           </div>
           <label class="field">
-            <span>Comment</span>
+            <span>{t('field.comment')}</span>
             <textarea bind:value={comment} disabled={busy} rows="2" maxlength="512"></textarea>
           </label>
           <label class="field">
-            <span>Directory</span>
+            <span>{t('field.directory')}</span>
             <input
               value={info?.directory ?? ''}
               readonly
@@ -567,7 +592,7 @@
             />
           </label>
           <p id="directory-note" class="note">
-            The directory is where the file lives; moving it is done in Explorer, not here.
+            {t('info.directoryNote')}
           </p>
         </div>
 
@@ -577,10 +602,10 @@
 
         <div class="actions">
           <button type="button" class="act" disabled={busy} onclick={requestClose}>
-            Cancel
+            {t('common.cancel')}
           </button>
           <button type="submit" class="act primary" disabled={busy}>
-            {busy ? 'Saving…' : 'Save'}
+            {busy ? t('common.saving') : t('common.save')}
           </button>
         </div>
       </form>
@@ -596,10 +621,10 @@
 
   {#if discardPromptOpen}
     <ConfirmDialog
-      title="Discard changes?"
-      message={`You have unsaved edits in Song information${lyricsDirty ? ' — tags and lyrics' : ''}. Closing now will lose them.`}
-      confirmLabel="Discard changes"
-      cancelLabel="Keep editing"
+      title={t('info.discardAsk')}
+      message={t(lyricsDirty ? 'info.discardBoth' : 'info.discardTags')}
+      confirmLabel={t('info.discard')}
+      cancelLabel={t('info.keepEditing')}
       onConfirm={() => {
         discardPromptOpen = false;
         onClose();

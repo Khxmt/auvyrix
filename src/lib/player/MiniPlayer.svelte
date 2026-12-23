@@ -24,6 +24,7 @@
    *  room for the tooltip that explains it, and nothing here may infer it in
    *  any case — `player.bitPerfect` is written from the engine's event alone. */
 
+  import { t } from '../i18n/index.svelte';
   import Artwork from '../Artwork.svelte';
   import Icon from '../icons/Icon.svelte';
   import PulseMark from '../PulseMark.svelte';
@@ -33,6 +34,8 @@
   import { library } from '../stores/library.svelte';
   import { formatTime, player } from '../stores/player.svelte';
   import { settings } from '../stores/settings.svelte';
+  import { visualizer } from '../stores/visualizer.svelte';
+  import Visualizer from '../visualizer/Visualizer.svelte';
   import { inTauri } from '../tauri';
 
   interface Props {
@@ -60,10 +63,10 @@
    *  query per track rather than one per engine event. */
   const artworkId = $derived(library.nowPlaying?.artwork_id ?? null);
   const artist = $derived(
-    player.track?.artist || library.nowPlaying?.artist || 'Unknown artist'
+    player.streamNote || player.track?.artist || library.nowPlaying?.artist || t('common.unknownArtist')
   );
 
-  const seekable = $derived(player.hasTrack && player.duration > 0);
+  const seekable = $derived(player.hasTrack && player.seekable);
 
   function step(action: 'previous' | 'next') {
     const command = action === 'next' ? ipc.queueNext() : ipc.queuePrevious();
@@ -120,11 +123,17 @@
      handle. The controls keep working regardless: Tauri's walk stops at the
      first clickable element it meets, so a button, or the seek bar with its
      slider role, blocks the drag rather than swallowing the click. -->
-<div class="mini" data-mode={mode} data-tauri-drag-region="deep">
+<div class="mini" class:visual={visualizer.mini} data-mode={mode} data-tauri-drag-region="deep">
   {#if coverBehind}
     <div class="behind" aria-hidden="true">
       <Artwork {artworkId} size={320} fill radius="0" large={mode === 'square-md'} />
     </div>
+  {/if}
+
+  <!-- Over the cover rather than instead of it, so there is something there
+       until its first frame, and again if it stops. -->
+  {#if visualizer.mini}
+    <div class="behind"><Visualizer /></div>
   {/if}
 
   <!-- In the squares the cover fills the frame and the top-left corner of it is
@@ -143,14 +152,14 @@
   <!-- Window chrome, revealed on hover: at 72px tall a permanent pair of
        buttons is a quarter of the window spent on itself. -->
   <div class="chrome">
-    <button class="chip" onclick={expand} title="Back to the full window" aria-label="Back to the full window">
+    <button class="chip" onclick={expand} title={t('mini.backToFull')} aria-label={t('mini.backToFull')}>
       <Icon name="winExpand" size={13} weight={1.4} />
     </button>
     <button
       class="chip danger"
       onclick={close}
-      title={settings.closeAction === 'tray' ? 'Hide to the tray' : 'Quit Auvyrix'}
-      aria-label={settings.closeAction === 'tray' ? 'Hide to the tray' : 'Quit Auvyrix'}
+      title={settings.closeAction === 'tray' ? t('mini.hide') : t('mini.quit')}
+      aria-label={settings.closeAction === 'tray' ? t('mini.hide') : t('mini.quit')}
     >
       <Icon name="winClose" size={13} weight={1.4} />
     </button>
@@ -167,8 +176,8 @@
     <div class="stack">
       {#if showMeta}
         <div class="meta">
-          <span class="title truncate">{player.track?.title ?? 'Nothing playing'}</span>
-          <span class="sub truncate">{player.track ? artist : 'Open Auvyrix to play something'}</span>
+          <span class="title truncate">{player.track?.title ?? t('player.nothing')}</span>
+          <span class="sub truncate">{player.track ? artist : t('mini.openToPlay')}</span>
         </div>
       {/if}
 
@@ -180,7 +189,7 @@
             onInput={(r) => player.scrubTo(r)}
             onCommit={(r) => player.seekTo(r)}
             disabled={!seekable}
-            label="Seek"
+            label={t('player.seek')}
             size="sm"
             variant={settings.seekStyle}
             animated={player.isPlaying}
@@ -191,7 +200,7 @@
 
       <div class="transport">
         <TransportButton
-          label="Previous track"
+          label={t('player.previous')}
           size={keySize === 'lg' ? 'md' : 'sm'}
           disabled={!player.hasTrack}
           onclick={() => step('previous')}
@@ -199,7 +208,7 @@
           <Icon name="prev" size={16} />
         </TransportButton>
         <TransportButton
-          label={player.isPlaying ? 'Pause' : 'Play'}
+          label={player.isPlaying ? t('common.pause') : t('common.play')}
           size={keySize}
           tone="primary"
           disabled={!player.hasTrack}
@@ -208,7 +217,7 @@
           <Icon name={player.isPlaying ? 'pause' : 'play'} size={keySize === 'lg' ? 20 : 17} />
         </TransportButton>
         <TransportButton
-          label="Next track"
+          label={t('player.next')}
           size={keySize === 'lg' ? 'md' : 'sm'}
           disabled={!player.hasTrack}
           onclick={() => step('next')}
@@ -265,20 +274,26 @@
     display: flex;
     gap: 4px;
     opacity: 0;
+    /* Not there to be pressed while it is not drawn: a finger does not hover
+       first, and one of the two closes the window. */
+    pointer-events: none;
     /* Transform and opacity only. */
     transition: opacity var(--t-fast) var(--ease-out);
   }
 
-  .mini:hover .chrome,
-  .chrome:focus-within {
+  :global(:root:not([data-touched])) .mini:hover .chrome,
+  :global(:root:not([data-touched])) .chrome:focus-within,
+  :global([data-input='touch']) .chrome {
     opacity: 1;
+    pointer-events: auto;
   }
 
   .chip {
     display: grid;
     place-items: center;
-    width: 22px;
-    height: 22px;
+    /* 32 at most, not the whole `--hit-min`: the smallest strip is 64px tall. */
+    width: max(22px, min(32px, var(--hit-min)));
+    height: max(22px, min(32px, var(--hit-min)));
     border-radius: var(--r-sm);
     /* A backing of its own: these sit over artwork, which can be any colour. */
     background: color-mix(in oklab, var(--bg-base) 72%, transparent);
@@ -418,8 +433,9 @@
     transition: opacity var(--t-fast) var(--ease-out);
   }
 
-  .mini[data-mode='square-sm']:hover .panel,
-  .mini[data-mode='square-sm'] .panel:focus-within {
+  :global(:root:not([data-touched])) .mini[data-mode='square-sm']:hover .panel,
+  :global(:root:not([data-touched])) .mini[data-mode='square-sm'] .panel:focus-within,
+  :global([data-input='touch']) .mini[data-mode='square-sm'] .panel {
     opacity: 1;
     pointer-events: auto;
   }
@@ -428,6 +444,17 @@
 
   .mini[data-mode^='footer'] .panel {
     inset: 0;
+  }
+
+  /* The strips put their text straight on the window's own surface. With the
+     visualiser there instead, enough of that surface comes back for the text
+     to be read on. */
+  .mini.visual[data-mode^='footer'] .panel {
+    background: color-mix(in oklab, var(--bg-base) 58%, transparent);
+  }
+
+  .mini.visual[data-mode^='footer'] :is(.sub, .time) {
+    color: var(--text);
   }
 
   .mini[data-mode='footer'] {
@@ -462,5 +489,43 @@
      rather than a cluster pushed against its edge. */
   .mini[data-mode='footer-sm'] .transport {
     justify-content: center;
+  }
+
+  /* --- the strips under a finger ----------------------------------------- */
+
+  /* With a mouse the window buttons come and go over the Next key. Here they
+     stay, so they stand in a column of their own and everything else makes
+     room: slightly smaller keys, and no brand mark. */
+  :global([data-input='touch']) .mini[data-mode^='footer'] {
+    --ctl-size-sm: 36px;
+    --ctl-size: 40px;
+    --ctl-size-primary: 40px;
+  }
+
+  :global([data-input='touch']) .mini[data-mode^='footer'] .chrome {
+    inset: 0 4px 0 auto;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+  }
+
+  :global([data-input='touch']) .mini[data-mode='footer-sm'] .chip {
+    height: 29px;
+  }
+
+  :global([data-input='touch']) .mini[data-mode^='footer'] .panel {
+    padding-right: 42px;
+  }
+
+  :global([data-input='touch']) .mini[data-mode^='footer'] .panel > .brand {
+    display: none;
+  }
+
+  :global([data-input='touch']) .mini[data-mode='footer'] .transport {
+    right: 44px;
+  }
+
+  :global([data-input='touch']) .mini[data-mode='footer'] .stack {
+    padding-right: 138px;
   }
 </style>

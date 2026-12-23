@@ -1,0 +1,36 @@
+/* What changes under a finger and belongs to no one component.
+
+   The sizes are not here: each skin declares its own under
+   `[data-skin="x"][data-input="touch"]`. See docs/ui-skins.md, and
+   src/lib/stores/input.svelte.ts for who writes `data-input`. */
+
+:root[data-input="touch"] {
+  --hit-min: 40px;
+}
+
+/* --- moving the window ---
+   Tauri starts a window drag on `mousedown`, and for a finger that event is
+   made up after the finger has lifted, when there is nothing left to drag. So
+   where there is a finger the strip is a real title bar to Windows, which
+   handles the touch itself.
+
+   Not for everybody: such a region takes the right button too, and answers it
+   with the system menu. On the title bar that is what Windows does anyway, so
+   any machine with a touch screen gets it, and the first drag works. The mini
+   player is hover all over, which a region like this never sees, so it waits
+   until it has been touched. */
+
+:root[data-input="touch"] [data-tauri-drag-region="deep"] {
+  app-region: drag;
+}
+
+@media (any-pointer: coarse) {
+  .titlebar[data-tauri-drag-region="deep"] {
+    app-region: drag;
+  }
+}
+
+[data-tauri-drag-region="deep"]
+  :is(button, a, input, select, textarea, [role="slider"]) {
+  app-region: no-drag;
+}

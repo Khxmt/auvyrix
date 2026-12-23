@@ -22,6 +22,7 @@
    *  the player, which goes out by itself when anything here is engaged.
    */
 
+  import { t } from '../i18n/index.svelte';
   import Icon from '../icons/Icon.svelte';
   import EqCurve from './EqCurve.svelte';
   import BandSlider from './BandSlider.svelte';
@@ -52,6 +53,7 @@
     dsp,
     formatBandFreq,
     formatCrossfade,
+    presetLabel,
     formatDb
   } from '../stores/dsp.svelte';
 
@@ -117,23 +119,35 @@
 
   function bandLabel(index: number): string {
     const hz = dsp.effectiveBandFreqs[index] ?? BAND_FREQS[index] ?? 0;
-    return hz >= 1000 ? `${hz / 1000} kilohertz` : `${hz} hertz`;
+    return hz >= 1000 ? t('dsp.kilohertz', { n: hz / 1000 }) : t('dsp.hertz', { n: hz });
   }
+
+  /** The ReplayGain the playing file declares, for the note under the knobs. */
+  const declaredGains = $derived.by(() => {
+    const track = player.track?.replay_gain_track_db ?? null;
+    const album = player.track?.replay_gain_album_db ?? null;
+    return [
+      track === null ? null : t('dsp.rgTrackGain', { gain: formatDb(track) }),
+      album === null ? null : t('dsp.rgAlbumGain', { gain: formatDb(album) })
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  });
 
   function resetAll() {
     dsp.resetAll();
-    toast.success('Sound controls reset to defaults');
+    toast.success(t('dsp.resetDone'));
   }
 
   function applyPreset(name: string) {
     if (!name) return;
     dsp.applyPreset(name);
-    toast.success(`Applied preset “${name}”`);
+    toast.success(t('dsp.presetApplied', { name: presetLabel(name) }));
   }
 
   function flattenEq() {
     dsp.resetEq();
-    toast.info('Equaliser flattened');
+    toast.info(t('dsp.flattened'));
   }
 
   /** The band the parametric editor is placing. Panel-local selection, not a
@@ -165,20 +179,20 @@
   <header class="head">
     <div class="title">
       <Icon name={section === 'sound' ? 'dial' : 'equalizer'} size={17} />
-      <h2 id={titleId}>{section === 'eq' ? 'Equaliser' : 'Sound'}</h2>
+      <h2 id={titleId}>{section === 'eq' ? t('dsp.equaliser') : t('dsp.sound')}</h2>
     </div>
 
     <span class="state" class:on={dsp.active}>
-      {dsp.active ? 'In the signal path' : 'Nothing engaged'}
+      {dsp.active ? t('dsp.inPath') : t('dsp.nothingEngaged')}
     </span>
 
     <Switch
       checked={dsp.enabled}
       onChange={(on) => dsp.setEnabled(on)}
-      label="Sound processing"
+      label={t('dsp.processing')}
       hideLabel
       size="lg"
-      title="Switch the whole chain in or out, without losing a setting"
+      title={t('dsp.chainHint')}
     />
 
     <!-- Not on the equaliser alone, which has Flatten: a button there that also
@@ -189,14 +203,14 @@
         type="button"
         class="action"
         onclick={resetAll}
-        title="Put every sound control back to neutral, the equaliser included"
+        title={t('dsp.resetHint')}
       >
-        Reset all
+        {t('dsp.resetAll')}
       </button>
     {/if}
 
     {#if onClose}
-      <button type="button" class="close" aria-label="Close" onclick={onClose}>
+      <button type="button" class="close" aria-label={t('common.close')} onclick={onClose}>
         <Icon name="close" size={17} />
       </button>
     {/if}
@@ -214,22 +228,22 @@
         <Switch
           checked={dsp.eqEnabled}
           onChange={(on) => dsp.setEqEnabled(on)}
-          label="Equaliser"
+          label={t('dsp.equaliser')}
         />
-        <Led on={lamps.eq} color={settings.led.eq} size={ledSize} title="Equaliser" />
+        <Led on={lamps.eq} color={settings.led.eq} size={ledSize} title={t('dsp.equaliser')} />
       </span>
 
       <span class="preset">
         <select
-          aria-label="Equaliser preset"
+          aria-label={t('dsp.eqPreset')}
           value={dsp.preset ?? ''}
           onchange={(e) => applyPreset(e.currentTarget.value)}
         >
           {#if dsp.preset === null}
-            <option value="" disabled>Custom</option>
+            <option value="" disabled>{t('dsp.custom')}</option>
           {/if}
           {#each EQ_PRESETS as preset (preset.name)}
-            <option value={preset.name}>{preset.name}</option>
+            <option value={preset.name}>{t(preset.label)}</option>
           {/each}
         </select>
         <Icon name="chevronDown" size={14} />
@@ -238,18 +252,18 @@
       <SegmentedControl
         glide
         value={dsp.eqMode}
-        options={EQ_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
+        options={EQ_MODES.map((mode) => ({ value: mode.id, label: t(mode.label) }))}
         onChange={(mode) => dsp.setEqMode(mode)}
-        label="Equaliser mode"
+        label={t('dsp.eqMode')}
       />
 
       {#if peakWarning}
-        <span class="peak" title="The curve's loudest point. Pull the preamp down, or switch the limiter on, if it distorts.">
-          Peak {formatDb(dsp.peakDb)} dB
+        <span class="peak" title={t('dsp.peakHint')}>
+          {t('dsp.peak', { value: formatDb(dsp.peakDb) })}
         </span>
       {/if}
 
-      <button type="button" class="action" onclick={flattenEq}>Flatten</button>
+      <button type="button" class="action" onclick={flattenEq}>{t('dsp.flatten')}</button>
     </div>
 
     <div class="bench">
@@ -259,13 +273,13 @@
           onInput={(db) => dsp.setPreamp(db)}
           range={MAX_GAIN_DB}
           height={faderHeight}
-          label="Preamp"
-          description="Preamp"
+          label={t('dsp.preamp')}
+          description={t('dsp.preamp')}
           dimmed={!dsp.enabled || !dsp.eqEnabled}
         />
       </div>
 
-      <div class="bands" role="group" aria-label="Equaliser bands">
+      <div class="bands" role="group" aria-label={t('dsp.bands')}>
         {#each BAND_LABELS as label, i (label)}
           <EqFader
             value={dsp.bands[i] ?? 0}
@@ -294,15 +308,15 @@
             label: formatBandFreq(dsp.bandsFreqHz[i] ?? 0)
           }))}
           onChange={(band) => (selectedBand = band)}
-          label="Band to place"
+          label={t('dsp.bandToPlace')}
         />
 
         <div class="editor-row">
-          <span class="editor-label">Frequency · band {selectedBand + 1}</span>
+          <span class="editor-label">{t('dsp.freqOfBand', { n: selectedBand + 1 })}</span>
           <BandSlider
             value={freqRatio}
             onInput={(v) => dsp.setBandFreq(selectedBand, freqFromRatio(v))}
-            label="Band {selectedBand + 1} frequency"
+            label={t('dsp.bandFreq', { n: selectedBand + 1 })}
             valueText="{formatBandFreq(dsp.bandsFreqHz[selectedBand] ?? 0)} hertz"
             color={`var(--band-${selectedBand + 1})`}
             disabled={!dsp.enabled}
@@ -315,7 +329,7 @@
           <BandSlider
             value={qRatio}
             onInput={(v) => dsp.setBandQ(selectedBand, qFromRatio(v))}
-            label="Band {selectedBand + 1} Q"
+            label={t('dsp.bandQ', { n: selectedBand + 1 })}
             valueText="Q {(dsp.bandsQ[selectedBand] ?? BAND_Q).toFixed(2)}"
             color={`var(--band-${selectedBand + 1})`}
             disabled={!dsp.enabled}
@@ -348,9 +362,9 @@
           <span class="heading">ReplayGain</span>
           <span class="reading">
             {#if player.replayGainDb !== null}
-              {formatDb(player.replayGainDb)} dB applied
+              {t('dsp.rgApplied', { gain: formatDb(player.replayGainDb) })}
             {:else if dsp.replayGainMode !== 'off' && player.track}
-              Nothing applied
+              {t('dsp.rgNothing')}
             {/if}
           </span>
         </span>
@@ -358,16 +372,16 @@
         <SegmentedControl
           glide
           value={dsp.replayGainMode}
-          options={REPLAY_GAIN_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
+          options={REPLAY_GAIN_MODES.map((mode) => ({ value: mode.id, label: t(mode.label) }))}
           onChange={(mode) => dsp.setReplayGainMode(mode)}
-          label="ReplayGain mode"
+          label={t('dsp.rgMode')}
         />
 
         <Switch
           checked={dsp.replayGainPreventClipping}
           onChange={(on) => dsp.setReplayGainPreventClipping(on)}
-          label="Prevent clipping"
-          title="Cap the gain so the file's declared peak cannot be driven past full scale"
+          label={t('dsp.preventClipping')}
+          title={t('dsp.preventClippingHint')}
         />
       </div>
 
@@ -376,18 +390,18 @@
           <Switch
             checked={dsp.toneEnabled}
             onChange={(on) => dsp.setToneEnabled(on)}
-            label="Tone"
+            label={t('dsp.tone')}
           />
-          <Led on={lamps.tone} color={settings.led.tone} size={ledSize} title="Tone" />
+          <Led on={lamps.tone} color={settings.led.tone} size={ledSize} title={t('dsp.tone')} />
         </span>
         <span class="stage">
           <Switch
             checked={dsp.limiter}
             onChange={(on) => dsp.setLimiter(on)}
-            label="Limiter"
-            title="Hold the peaks under full scale. Worth switching on with a boosted curve or a widened image."
+            label={t('dsp.limiter')}
+            title={t('dsp.limiterHint')}
           />
-          <Led on={lamps.limiter} color={settings.led.limiter} size={ledSize} title="Limiter" />
+          <Led on={lamps.limiter} color={settings.led.limiter} size={ledSize} title={t('dsp.limiter')} />
         </span>
       </div>
     </div>
@@ -403,7 +417,7 @@
           bipolar
           step={0.5}
           size={bigKnob}
-          label="Bass"
+          label={t('dsp.bass')}
           format={(v) => `${formatDb(v)} dB`}
           disabled={!dsp.enabled}
         />
@@ -416,7 +430,7 @@
           bipolar
           step={0.5}
           size={bigKnob}
-          label="Treble"
+          label={t('dsp.treble')}
           format={(v) => `${formatDb(v)} dB`}
           disabled={!dsp.enabled}
         />
@@ -432,7 +446,7 @@
           bipolar
           step={0.5}
           size={SMALL_KNOB}
-          label="RG preamp"
+          label={t('dsp.rgPreamp')}
           format={(v) => `${formatDb(v)} dB`}
           disabled={!dsp.enabled || dsp.replayGainMode === 'off'}
         />
@@ -445,10 +459,10 @@
           bipolar
           step={0.02}
           size={SMALL_KNOB}
-          label="Balance"
+          label={t('dsp.balance')}
           format={(v) =>
             Math.abs(v) < 0.005
-              ? 'Centre'
+              ? t('dsp.centre')
               : `${v < 0 ? 'L' : 'R'} ${Math.round(Math.abs(v) * 100)}%`}
           disabled={!dsp.enabled}
         />
@@ -460,7 +474,7 @@
           center={0}
           step={0.02}
           size={SMALL_KNOB}
-          label="Width"
+          label={t('dsp.width')}
           format={(v) => `${Math.round(v * 100)}%`}
           disabled={!dsp.enabled}
         />
@@ -471,7 +485,7 @@
           <button
             type="button"
             class="step"
-            aria-label="Slower"
+            aria-label={t('dsp.slower')}
             disabled={!dsp.enabled}
             onclick={() => dsp.nudgeTempo(-0.05)}>−</button
           >
@@ -483,14 +497,14 @@
             center={1}
             step={0.01}
             size={SMALL_KNOB}
-            label="Tempo"
+            label={t('dsp.tempo')}
             format={(v) => `${v.toFixed(2)}x`}
             disabled={!dsp.enabled}
           />
           <button
             type="button"
             class="step"
-            aria-label="Faster"
+            aria-label={t('dsp.faster')}
             disabled={!dsp.enabled}
             onclick={() => dsp.nudgeTempo(0.05)}>+</button
           >
@@ -500,27 +514,15 @@
 
     <p class="note">
       {#if !player.track}
-        Nothing loaded. The ReplayGain a file declares — and the one the engine applies —
-        will be reported here.
+        {t('dsp.noteNoTrack')}
       {:else if player.track.replay_gain_track_db === null && player.track.replay_gain_album_db === null}
-        This file carries no ReplayGain tags, so it plays at unity whatever the mode.
+        {t('dsp.noteNoTags')}
       {:else}
-        This file declares
-        {#if player.track.replay_gain_track_db !== null}
-          track {formatDb(player.track.replay_gain_track_db)} dB
-        {/if}
-        {#if player.track.replay_gain_track_db !== null && player.track.replay_gain_album_db !== null}
-          ·
-        {/if}
-        {#if player.track.replay_gain_album_db !== null}
-          album {formatDb(player.track.replay_gain_album_db)} dB
-        {/if}
-        . Track evens every track out; Album keeps the balance inside a record.
+        {t('dsp.rgDeclares', { gains: declaredGains })}
       {/if}
     </p>
     <p class="note">
-      Tempo holds the pitch — the track is rebuilt out of its own fragments, not played
-      faster. Width leaves anything centred exactly where it is.
+      {t('dsp.noteTempo')}
     </p>
   </section>
 
@@ -533,13 +535,13 @@
            nothing here says plainly that it is on: a length of "Off" is the
            state, but it is one option among seven. -->
       <span class="stage">
-        <span class="heading">Crossfade</span>
+        <span class="heading">{t('dsp.crossfade')}</span>
         <Led
           on={lamps.crossfade}
           color={settings.led.crossfade}
           size={ledSize}
-          label="Crossfade"
-          title="Crossfade"
+          label={t('dsp.crossfade')}
+          title={t('dsp.crossfade')}
         />
       </span>
       <span class="reading">{formatCrossfade(dsp.crossfadeMs)}</span>
@@ -551,13 +553,11 @@
       value={dsp.crossfadeMs}
       options={CROSSFADE_OPTIONS.map((ms) => ({ value: ms, label: formatCrossfade(ms) }))}
       onChange={(ms) => dsp.setCrossfadeMs(ms)}
-      label="Crossfade length"
+      label={t('dsp.crossfadeLength')}
     />
 
     <p class="note">
-      The outgoing track fades under the incoming one on an equal-power curve, so the
-      loudness holds steady across the join. Needs both tracks at one sample rate; a
-      track at another rate changes over the way it does with crossfade off.
+      {t('dsp.noteCrossfade')}
     </p>
   </section>
 
@@ -568,12 +568,12 @@
        switch nor "Reset all" touches it. -->
   <section class="block">
     <div class="block-head meter-row">
-      <span class="heading">Level meter</span>
-      <span class="reading">L and R lights on the player. Red means clipping.</span>
+      <span class="heading">{t('dsp.meter')}</span>
+      <span class="reading">{t('dsp.meterHint')}</span>
       <Switch
         checked={!settings.sideMeterOff}
         onChange={(on) => settings.setSideMeter(on)}
-        label="Level meter"
+        label={t('dsp.meter')}
         hideLabel
       />
     </div>

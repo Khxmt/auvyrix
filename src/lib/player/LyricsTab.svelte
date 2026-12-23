@@ -20,6 +20,7 @@
    *  prop would change on every engine tick and churn this subtree — the
    *  flicker the dialog’s frozen-path contract exists to prevent. */
 
+  import { t, tn } from '../i18n/index.svelte';
   import { untrack } from 'svelte';
   import Icon from '../icons/Icon.svelte';
   import { ipc, IpcUnavailableError } from '../ipc';
@@ -86,7 +87,7 @@
         if (!current) return;
         loadError =
           e instanceof IpcUnavailableError
-            ? 'Lyrics need the desktop app; they are unavailable in a browser.'
+            ? t('lyrics.needsApp')
             : String(e);
       })
       .finally(() => {
@@ -157,7 +158,7 @@
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
       if (line && line.time.trim() !== '' && parseLrcTime(line.time) === null) {
-        return `Line ${i + 1}: “${line.time.trim()}” is not a time — use mm:ss.xx, or clear it.`;
+        return t('lyrics.badTime', { line: i + 1, text: line.time.trim() });
       }
     }
     return null;
@@ -168,13 +169,13 @@
    *  already there — an import never silently discards typed lines. */
   function mergeImported(imported: LyricsEditorLine[], label: string) {
     if (imported.length === 0) {
-      error = `No lyric lines were found in ${label}.`;
+      error = t('lyrics.noLines', { source: label });
       return;
     }
     const blank = lines.every((line) => line.time === '' && line.text.trim() === '');
     lines = blank ? imported : [...lines, ...imported];
     error = null;
-    note = `Imported ${imported.length} line${imported.length === 1 ? '' : 's'} from ${label}.`;
+    note = tn('lyrics.imported', imported.length, { source: label });
   }
 
   /** Paste → rows. Plain multiline text (the case with no timed lyrics to
@@ -182,10 +183,10 @@
    *  import, so timed LRC and SRT pastes work too. */
   function importPasted() {
     if (!pasteText.trim()) {
-      error = 'Paste some lyrics first — one line per row, timestamps optional.';
+      error = t('lyrics.pasteFirst');
       return;
     }
-    mergeImported(parseImportedLyrics(pasteText), 'the paste');
+    mergeImported(parseImportedLyrics(pasteText), t('lyrics.thePaste'));
     pasteText = '';
   }
 
@@ -206,12 +207,12 @@
       const detected = detectLyricsFormat(text, picked);
       mergeImported(
         parseImportedLyrics(text, picked),
-        `${picked.split(/[\\/]/).at(-1) ?? picked} (${detected.toUpperCase()} detected)`
+        t('lyrics.detected', { file: picked.split(/[\\/]/).at(-1) ?? picked, format: detected.toUpperCase() })
       );
     } catch (e) {
       error =
         e instanceof IpcUnavailableError
-          ? 'Importing lyrics needs the desktop app.'
+          ? t('lyrics.importNeedsApp')
           : String(e);
     } finally {
       busy = false;
@@ -228,7 +229,7 @@
   async function exportLyrics() {
     if (busy) return;
     if (!hasLyrics) {
-      error = 'There are no lyrics to export yet.';
+      error = t('lyrics.nothingToExport');
       return;
     }
     const invalid = validateTimes();
@@ -245,11 +246,11 @@
       const chosen = picked.split(/[\\/]/).at(-1)?.split('.').at(-1)?.toLowerCase() ?? '';
       const format = chosen === 'krc' || chosen === 'lrc' ? chosen : exportFormat;
       await ipc.writeLyricsFile(picked, buildLyricsText(lines, format));
-      note = `Exported ${format.toUpperCase()} to ${picked.split(/[\\/]/).at(-1) ?? picked}.`;
+      note = t('lyrics.exported', { format: format.toUpperCase(), file: picked.split(/[\\/]/).at(-1) ?? picked });
     } catch (e) {
       error =
         e instanceof IpcUnavailableError
-          ? 'Exporting lyrics needs the desktop app.'
+          ? t('lyrics.exportNeedsApp')
           : String(e);
     } finally {
       busy = false;
@@ -275,12 +276,12 @@
       source = 'embedded';
       mode = 'view';
       note = outcome.deferred
-        ? 'Saved — it will be written to the file when this track unloads.'
-        : 'Embedded lyrics saved.';
+        ? t('lyrics.savedLater')
+        : t('lyrics.savedNow');
     } catch (e) {
       error =
         e instanceof IpcUnavailableError
-          ? 'Saving lyrics needs the desktop app.'
+          ? t('lyrics.saveNeedsApp')
           : String(e);
     } finally {
       busy = false;
@@ -292,13 +293,13 @@
   <div class="tab-head">
     <span class="source-note">
       {#if loading}
-        Reading the file’s lyrics…
+        {t('lyrics.reading')}
       {:else if source === 'embedded'}
-        Embedded in the file{synced ? ' · synced' : ''}
+        {t(synced ? 'lyrics.embeddedSynced' : 'lyrics.embeddedInFile')}
       {:else if source === 'sidecar'}
-        From the .lrc sidecar — saving embeds it in the file
+        {t('lyrics.fromSidecar')}
       {:else}
-        No lyrics in this file yet
+        {t('lyrics.noneYet')}
       {/if}
     </span>
     <button
@@ -306,13 +307,13 @@
       class="act head-act"
       disabled={loading || busy || !hasLyrics}
       title={exportFormat === 'krc'
-        ? 'Export these lyrics as .krc — karaoke word timings detected'
-        : 'Export these lyrics as .lrc'}
+        ? t('lyrics.exportKrc')
+        : t('lyrics.exportLrc')}
       onclick={() => void exportLyrics()}
     >
-      Export…
+      {t('common.export')}
     </button>
-    <div class="mode-toggle" role="group" aria-label="Lyrics mode">
+    <div class="mode-toggle" role="group" aria-label={t('lyrics.mode')}>
       <button
         type="button"
         class="mode-btn"
@@ -321,7 +322,7 @@
         disabled={loading || busy}
         onclick={() => (mode = 'view')}
       >
-        View
+        {t('common.view')}
       </button>
       <button
         type="button"
@@ -331,23 +332,22 @@
         disabled={loading || busy}
         onclick={showEdit}
       >
-        Edit
+        {t('common.edit')}
       </button>
     </div>
   </div>
 
   {#if loading}
-    <p class="note">Reading the file’s lyrics…</p>
+    <p class="note">{t('lyrics.reading')}</p>
   {:else if loadError}
     <p class="error" role="alert">{loadError}</p>
   {:else if mode === 'view'}
     {#if !hasLyrics}
       <p class="note empty">
-        No embedded lyrics in this file. Switch to Edit to write some — times like
-        <code>00:12.34</code> make them follow the playback in the lyrics viewer.
+        {t('lyrics.writeHint', { example: '00:12.34' })}
       </p>
     {:else}
-      <div class="viewer" aria-label="Embedded lyrics">
+      <div class="viewer" aria-label={t('lyrics.embedded')}>
         {#each lines as line, i (i)}
           <p class="viewer-line" class:blank={line.time === '' && line.text === ''}>
             {#if line.time}
@@ -358,13 +358,12 @@
       </div>
       {#if wordTimed}
         <p class="note">
-          Word-by-word karaoke timings are in this text — the editor keeps them; the viewer
-          just doesn’t print them.
+          {t('lyrics.karaokeNote')}
         </p>
       {/if}
     {/if}
   {:else}
-    <div class="editor" aria-label="Edit embedded lyrics">
+    <div class="editor" aria-label={t('lyrics.editEmbedded')}>
       {#each lines as line, i (i)}
         <div class="edit-row">
           <input
@@ -373,33 +372,33 @@
             disabled={busy}
             placeholder="mm:ss.xx"
             inputmode="numeric"
-            aria-label={`Time for line ${i + 1}`}
-            title="Timestamp (mm:ss.xx), empty for a plain line"
+            aria-label={t('lyrics.timeForLine', { line: i + 1 })}
+            title={t('lyrics.timeHint')}
           />
           <input
             class="text-input"
             bind:value={line.text}
             disabled={busy}
-            placeholder="Lyric line"
-            aria-label={`Text for line ${i + 1}`}
+            placeholder={t('lyrics.lineHint')}
+            aria-label={t('lyrics.textForLine', { line: i + 1 })}
           />
           {#if getPosition}
             <button
               type="button"
               class="row-btn"
               disabled={busy}
-              title="Stamp with the current playback position"
-              aria-label={`Stamp line ${i + 1} with the current position`}
+              title={t('lyrics.stampHint')}
+              aria-label={t('lyrics.stampLine', { line: i + 1 })}
               onclick={() => stampNow(i)}
             >
-              Now
+              {t('lyrics.now')}
             </button>
           {/if}
           <button
             type="button"
             class="row-btn icon-row-btn"
             disabled={busy}
-            aria-label={`Delete line ${i + 1}`}
+            aria-label={t('lyrics.deleteLine', { line: i + 1 })}
             onclick={() => removeLine(i)}
           >
             <Icon name="close" size={15} />
@@ -407,26 +406,26 @@
         </div>
       {/each}
       <div class="edit-actions">
-        <button type="button" class="act" disabled={busy} onclick={addLine}>Add line</button>
+        <button type="button" class="act" disabled={busy} onclick={addLine}>{t('lyrics.addLine')}</button>
         <button
           type="button"
           class="act"
           disabled={busy || !synced}
           onclick={() => (lines = sortLyricsLines(lines))}
         >
-          Sort by time
+          {t('lyrics.sortByTime')}
         </button>
       </div>
     </div>
 
     <div class="paste-box">
       <label class="paste-field">
-        <span>Paste lyrics</span>
+        <span>{t('lyrics.paste')}</span>
         <textarea
           bind:value={pasteText}
           disabled={busy}
           rows="4"
-          placeholder="One lyric per line — timestamps optional. Plain lines work too."
+          placeholder={t('lyrics.pasteHint')}
         ></textarea>
       </label>
       <div class="paste-actions">
@@ -436,15 +435,14 @@
           disabled={busy || !pasteText.trim()}
           onclick={importPasted}
         >
-          Add pasted lines
+          {t('lyrics.addPasted')}
         </button>
         <button type="button" class="act" disabled={busy} onclick={() => void importLyricsFile()}>
-          Import lyrics file…
+          {t('lyrics.importFile')}
         </button>
       </div>
       <p class="note">
-        Timed LRC, karaoke (.krc / word-timed .lrc), .srt and plain text all import. Imported
-        lines append below yours, and word timings are kept.
+        {t('lyrics.importHint')}
       </p>
     </div>
   {/if}
@@ -459,10 +457,10 @@
   {#if mode === 'edit' && !loading && !loadError}
     <div class="actions">
       <button type="button" class="act" disabled={busy} onclick={() => (mode = 'view')}>
-        Cancel
+        {t('common.cancel')}
       </button>
       <button type="button" class="act primary" disabled={busy} onclick={() => void save()}>
-        {busy ? 'Saving…' : 'Save lyrics'}
+        {busy ? t('common.saving') : t('lyrics.save')}
       </button>
     </div>
   {/if}
@@ -535,11 +533,6 @@
     border: 1px dashed var(--border-strong);
     border-radius: var(--r-md);
     text-align: center;
-  }
-
-  .note code {
-    font-family: ui-monospace, monospace;
-    font-size: 12px;
   }
 
   .note.saved {
