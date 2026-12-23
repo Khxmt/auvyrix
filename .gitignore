@@ -22,6 +22,11 @@ Poweramp-build-1039-uni-src/
 .env.*
 !.env.example
 
+# Downloaded tools and installers — binaries stay out of the repository
+*.exe
+*.msi
+*.dll
+
 # Editor / OS temporary files
 .vscode/
 .idea/
