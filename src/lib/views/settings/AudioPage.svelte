@@ -94,12 +94,28 @@
   </SettingRow>
 
   <SettingRow
+    label={t('audio.bitPerfect')}
+    description={t('audio.bitPerfectNote')}
+  >
+    <SegmentedControl
+      label={t('audio.bitPerfect')}
+      value={settings.bitPerfect ? 'on' : 'off'}
+      options={[
+        { value: 'off', label: t('common.off') },
+        { value: 'on', label: t('common.on') }
+      ]}
+      onChange={(v) => settings.setBitPerfect(v === 'on')}
+    />
+  </SettingRow>
+
+  <SettingRow
     label={t('audio.exclusive')}
-    description={t('audio.exclusiveNote')}
+    description={settings.bitPerfect ? t('audio.exclusiveForced') : t('audio.exclusiveNote')}
   >
     <SegmentedControl
       label={t('audio.exclusive')}
-      value={settings.exclusive ? 'on' : 'off'}
+      disabled={settings.bitPerfect}
+      value={settings.exclusive || settings.bitPerfect ? 'on' : 'off'}
       options={[
         { value: 'off', label: t('common.off') },
         { value: 'on', label: t('common.on') }
@@ -120,7 +136,12 @@
     />
   </SettingRow>
 
-  <SettingRow label={t('audio.status')} description={t('audio.statusNote')}>
+  <SettingRow
+    label={t('audio.status')}
+    description={player.blockersLabel
+      ? t('badge.why', { reasons: player.blockersLabel })
+      : t('audio.statusNote')}
+  >
     <span class="readout" class:bitperfect={player.bitPerfect}>{outputStatus}</span>
   </SettingRow>
 </SettingsPage>

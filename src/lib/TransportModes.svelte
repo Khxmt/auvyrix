@@ -36,9 +36,9 @@
   let { show = 'both', size = 17 }: Props = $props();
 
   /** Shuffle is two scopes plus off, so it is a mode here even though the
-   *  store holds a boolean plus an action: picking `category` replaces the
+   *  store holds a boolean plus an action: picking `library` replaces the
    *  list, picking `songs` reorders the one already playing. */
-  type ShuffleChoice = 'off' | 'songs' | 'category';
+  type ShuffleChoice = 'off' | 'songs' | 'library';
 
   let open = $state<'repeat' | 'shuffle' | null>(null);
   let repeatButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -53,12 +53,12 @@
   const shuffleItems: MenuItem<ShuffleChoice>[] = $derived([
     { value: 'off', label: t('shuffle.offLong') },
     { value: 'songs', label: t('shuffle.songsLong') },
-    { value: 'category', label: t('shuffle.categoryLong') }
+    { value: 'library', label: t('shuffle.libraryLong') }
   ]);
 
   /** What the shuffle menu shows as current. A library shuffle is still
    *  shuffle-on over a list, so it reads as `songs` once it is playing —
-   *  `category` is the action, not a state the list remembers. */
+   *  `library` is the action, not a state the list remembers. */
   const shuffleValue = $derived<ShuffleChoice>(playlist.shuffle ? 'songs' : 'off');
 
   function chooseRepeat(mode: RepeatMode) {
@@ -69,7 +69,7 @@
 
   async function chooseShuffle(choice: ShuffleChoice) {
     close();
-    if (choice === 'category') {
+    if (choice === 'library') {
       const result = await playlist.shuffleLibrary();
       if (result === 'ok') toast.success(t('shuffle.libraryDone'));
       else if (result === 'empty') toast.warning(t('shuffle.libraryEmpty'));

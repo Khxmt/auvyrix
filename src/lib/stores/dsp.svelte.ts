@@ -23,6 +23,7 @@ import {
   type EqMode,
   type ReplayGainMode
 } from '../ipc';
+import { settings } from './settings.svelte';
 
 export type { DspSettings, EqMode, ReplayGainMode };
 
@@ -285,13 +286,21 @@ class DspState {
     return found?.name ?? null;
   });
 
+  /** Whether bit-perfect mode is holding all of this out of the path. The
+   *  settings stay as they are, can still be changed, and come back into force
+   *  when the mode goes off. */
+  readonly bypassed = $derived(settings.bitPerfect);
+
+  /** Whether the chain is switched in, as far as its switches go. */
+  readonly live = $derived(this.enabled && !this.bypassed);
+
   /** Whether anything in the chain is actually doing something.
    *
    *  What the UI badges, and deliberately not what it *claims*: the engine's
    *  `bit_perfect` is the honest account of the consequences, and this is
    *  only whether the panel has something switched on. */
   readonly active = $derived.by(() => {
-    if (!this.enabled) return false;
+    if (!this.live) return false;
     const eq = this.eqEnabled && (this.preampDb !== 0 || this.bands.some((g) => g !== 0));
     const tone = this.toneEnabled && (this.bassDb !== 0 || this.trebleDb !== 0);
     return (
@@ -317,8 +326,8 @@ class DspState {
    *  happens between two decoders rather than in the chain, and a lamp that
    *  went dark while it carried on would be wrong. */
   readonly soundEngaged = $derived(
-    this.crossfadeMs > 0 ||
-      (this.enabled &&
+    (this.crossfadeMs > 0 && !this.bypassed) ||
+      (this.live &&
         (this.replayGainMode !== 'off' ||
           this.toneEnabled ||
           this.limiter ||

@@ -33,10 +33,12 @@
         : player.exclusive
           ? t('badge.exclusive', { rate: player.deviceRate, bits: player.deviceBits })
           : null;
+    const why = player.blockersLabel;
     return [
       source ? t('badge.source', { source }) : null,
       device ? (rate ? t('badge.outputAt', { device, rate }) : t('badge.output', { device })) : null,
-      chain
+      chain,
+      why ? t('badge.why', { reasons: why }) : null
     ]
       .filter(Boolean)
       .join('\n');

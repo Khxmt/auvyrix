@@ -217,7 +217,8 @@ Two of the Archive's mirrors may tag one file differently. If either changes the
 what was fetched is thrown away: two halves of different files would play as one.
 
 The cache has a size limit and drops the least recently played file first, never one that is open. A
-file without its note, which is what a crash leaves, is deleted.
+file without its note, which is what a crash leaves, is deleted. Clear, under Settings → Streaming,
+empties it at once and leaves the limit alone. It spares what is open and what is still to be saved.
 
 **Save does not start a second download.** It asks the first one for the whole file, and goes on when
 the listener moves to another track. The transfer then ignores the 16 MB limit, runs to the end, and

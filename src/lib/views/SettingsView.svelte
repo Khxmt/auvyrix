@@ -22,6 +22,7 @@
   import StreamingPage from './settings/StreamingPage.svelte';
   import DspPage from './settings/DspPage.svelte';
   import VisualizerPage from './settings/VisualizerPage.svelte';
+  import CreditsPage from './settings/CreditsPage.svelte';
   import { scanStatusText } from '../ScanStatus.svelte';
   import { regionName } from '../region';
   import { clock } from '../stores/clock.svelte';
@@ -117,7 +118,7 @@
   const audioSummary = $derived.by(() => {
     const rate = player.deviceRate;
     if (rate === 0) {
-      return settings.exclusive ? t('settings.sum.exclusiveNone') : t('settings.sum.nothingOpen');
+      return settings.exclusive || settings.bitPerfect ? t('settings.sum.exclusiveNone') : t('settings.sum.nothingOpen');
     }
     const khz = rate % 1000 === 0 ? rate / 1000 : (rate / 1000).toFixed(1);
     const mode = player.exclusive ? 'exclusive' : 'shared';
@@ -127,6 +128,7 @@
   /** What the chain is set to, not what it is doing — the player's badge is
    *  the honest account of the consequences. */
   const dspSummary = $derived.by(() => {
+    if (dsp.bypassed) return t('dsp.bypassed');
     if (!dsp.enabled) return t('settings.sum.chainOut');
     const parts: string[] = [];
     if (dsp.eqEnabled) parts.push(dsp.preset ? `EQ · ${presetLabel(dsp.preset)}` : t('settings.sum.eqCustom'));
@@ -165,9 +167,18 @@
   // is, and `watchScan` hands back a per-caller timer: two of them would poll
   // twice and invalidate the browse caches twice when a scan finished.
   $effect(() => library.watchScan());
+
+  /** Every page opens at its top. The scroller is the shell's and outlives the
+   *  page, so a row far down one page would open the next part way through. */
+  let root = $state<HTMLElement | null>(null);
+
+  $effect(() => {
+    void ui.settingsPage;
+    root?.scrollIntoView({ block: 'start' });
+  });
 </script>
 
-<div class="settings">
+<div class="settings" bind:this={root}>
   <!-- Keyed on the page so navigating replays `rise`: without the key the
        container persists across the branch and the drill-in has no motion
        at all. One keyed wrapper rather than an animation per page. -->
@@ -276,6 +287,8 @@
         <LibraryPage />
       {:else if ui.settingsPage === 'streaming'}
         <StreamingPage />
+      {:else if ui.settingsPage === 'credits'}
+        <CreditsPage />
       {:else}
         <DspPage />
       {/if}
@@ -331,7 +344,7 @@
     gap: 8px;
   }
 
-  /* Three across at full width, which nine of them fill. */
+  /* Three across at full width. */
   .categories.grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr));

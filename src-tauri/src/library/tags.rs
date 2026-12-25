@@ -14,14 +14,17 @@
 //!   leaves artist and album empty, rather than inventing them from the path.
 //!   The same rule the phase 1 folder listing follows.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
-use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::mp4::{Mp4Codec, Mp4File};
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
+use parking_lot::Mutex;
 
 use crate::audio::dsp::replaygain::ReplayGainTags;
 
@@ -221,67 +224,162 @@ pub(crate) fn embedded_lyrics(path: &Path) -> Option<String> {
 ///
 /// A file with no primary tag gets one of its container's primary type,
 /// provided that type is writable; a container that takes no tag at all
-/// errors, and the caller falls back to a sidecar. Saving goes through
-/// lofty's own rewrite, which streams through a temporary file rather than
-/// truncating in place.
+/// errors, and the caller falls back to a sidecar.
 ///
-/// Callers must not use this on a file that is loaded for playback: even a
-/// temp-file rewrite replaced over a streaming decoder's open handle risks
-/// the decoder reading shifted bytes. `library::lyrics` defers the write
-/// until the file has unloaded; this stays a plain "write it now".
-pub(crate) fn write_embedded_lyrics(path: &Path, text: &str) -> Result<(), String> {
+/// The file is replaced whole (see [`rewrite_file`]), but callers still hold
+/// this back for a file that is loaded for playback: not every filesystem lets
+/// an open file be replaced. `library::lyrics` defers the write until the file
+/// has unloaded; this stays a plain "write it now".
+pub(crate) fn write_embedded_lyrics(path: &Path, text: &str) -> Result<(), TagWriteError> {
+    rewrite_file(path, |file| {
+        let tag = writable_primary(file)?;
+        tag.remove_key(ItemKey::Lyrics);
+        tag.remove_key(ItemKey::UnsyncLyrics);
+        let inserted = tag.insert_text(ItemKey::Lyrics, text.to_string())
+            || tag.insert_text(ItemKey::UnsyncLyrics, text.to_string());
+        if inserted {
+            Ok(())
+        } else {
+            Err("this format cannot hold a lyrics tag".into())
+        }
+    })
+}
+
+/// Why a file's tags were not written.
+#[derive(Debug, thiserror::Error)]
+pub enum TagWriteError {
+    /// Another handle — the player's own, or another program's — is keeping
+    /// the file from being replaced. Worth trying again once it is closed.
+    #[error("the file is in use: {0}")]
+    InUse(std::io::Error),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for TagWriteError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// A working copy that is deleted unless it was renamed into place.
+struct WorkingCopy(PathBuf);
+
+impl Drop for WorkingCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Change a file's tags by building the new file beside it and renaming that
+/// over the original.
+///
+/// lofty rewrites in place: it reads the file into memory, truncates it to
+/// nothing and writes it back. A crash or a full disk between those two steps
+/// destroys the song, and a decoder that has the file open finds other bytes
+/// under it. Done on a copy, the original is whole until the rename, and a
+/// decoder already reading it keeps the old file.
+///
+/// One write at a time, app-wide. Lyrics and tag edits for the same file are
+/// flushed by the same track change on separate threads; two read-modify-write
+/// passes at once would each undo the other.
+fn rewrite_file(
+    path: &Path,
+    change: impl FnOnce(&mut TaggedFile) -> Result<(), String>,
+) -> Result<(), TagWriteError> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let failed = |e: &dyn std::fmt::Display| TagWriteError::Failed(e.to_string());
+
+    let _one_at_a_time = WRITING.lock();
+    // Renaming over a link would replace the link, not the song it points to.
+    let target = std::fs::canonicalize(path).map_err(|e| failed(&e))?;
+    let before = std::fs::metadata(&target).map_err(|e| failed(&e))?;
+    if before.permissions().readonly() {
+        return Err(TagWriteError::Failed("the file is read-only".into()));
+    }
+
     let options = ParseOptions::new()
         .read_properties(false)
         .parsing_mode(ParsingMode::Relaxed)
         .max_junk_bytes(1024);
-    let mut file = probe_file(path, options).map_err(|e| e.to_string())?;
+    let mut file = probe_file(&target, options).map_err(|e| failed(&e))?;
+    change(&mut file)?;
 
-    if file.primary_tag_mut().is_none() {
-        let tag_type = file.primary_tag_type();
-        if !file.tag_support(tag_type).is_writable() {
-            return Err(format!("{} cannot hold a lyrics tag", path.display()));
-        }
-        file.insert_tag(lofty::tag::Tag::new(tag_type));
+    // In the same directory, because a rename across volumes is a copy. The
+    // extension is one neither the scanner nor the watcher looks at.
+    let name =
+        format!(".auvyrix-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let copy = WorkingCopy(target.with_file_name(name));
+    std::fs::copy(&target, &copy.0).map_err(|e| failed(&e))?;
+    file.save_to_path(&copy.0, WriteOptions::default()).map_err(|e| failed(&e))?;
+    {
+        let written =
+            std::fs::OpenOptions::new().write(true).open(&copy.0).map_err(|e| failed(&e))?;
+        keep_creation_time(&written, &before);
+        // On disk before it takes the name, or a power cut could leave the name
+        // pointing at a file whose contents never arrived.
+        written.sync_all().map_err(|e| failed(&e))?;
     }
-
-    let tag = file.primary_tag_mut().ok_or_else(|| "no writable tag".to_string())?;
-    tag.remove_key(ItemKey::Lyrics);
-    tag.remove_key(ItemKey::UnsyncLyrics);
-    let inserted = tag.insert_text(ItemKey::Lyrics, text.to_string())
-        || tag.insert_text(ItemKey::UnsyncLyrics, text.to_string());
-    if !inserted {
-        return Err(format!("{} cannot hold a lyrics tag", path.display()));
-    }
-
-    file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
+    std::fs::rename(&copy.0, &target).map_err(|e| match e.raw_os_error() {
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION:
+        // what Windows answers when the file being replaced is open.
+        Some(5 | 32 | 33) if cfg!(windows) => TagWriteError::InUse(e),
+        _ => failed(&e),
+    })
 }
 
-/// What the player’s tag editor (the main player’s ⋯ menu) overwrites in one
-/// file. Text fields are the whole new value: an empty string clears the tag
-/// rather than leaving the old one behind. `track_total`/`disc_total` are not
-/// edited in the UI; they ride along from the library row so writing a track
-/// number does not silently drop a declared “of 12” in containers that store
-/// the pair together (ID3’s `TRCK`).
-#[derive(Debug, Clone)]
-pub struct EditedTags {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub album_artist: String,
-    pub genre: String,
-    pub composer: String,
-    pub comment: String,
-    pub year: Option<i64>,
-    pub track_no: Option<i64>,
-    pub track_total: Option<i64>,
-    pub disc_no: Option<i64>,
-    pub disc_total: Option<i64>,
+/// "Date created" is when the listener got the song, not when they fixed its
+/// genre. Best effort: a filesystem without one loses nothing.
+#[cfg(windows)]
+fn keep_creation_time(file: &std::fs::File, before: &std::fs::Metadata) {
+    use std::os::windows::fs::FileTimesExt;
+    if let Ok(created) = before.created() {
+        let _ = file.set_times(std::fs::FileTimes::new().set_created(created));
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_creation_time(_file: &std::fs::File, _before: &std::fs::Metadata) {}
+
+/// The file's primary tag, created when the container has none but takes one.
+fn writable_primary(file: &mut TaggedFile) -> Result<&mut lofty::tag::Tag, String> {
+    let tag_type = file.primary_tag_type();
+    if !file.tag_support(tag_type).is_writable() {
+        return Err("this format cannot hold tags".into());
+    }
+    if file.primary_tag_mut().is_none() {
+        file.insert_tag(lofty::tag::Tag::new(tag_type));
+    }
+    file.primary_tag_mut().ok_or_else(|| "no writable tag".to_string())
+}
+
+/// What the tag editors change in one file, and nothing else.
+///
+/// `None` leaves a field exactly as the file has it; an empty string, or
+/// `Some(None)` for a number, clears it. The distinction is the point: what the
+/// editor *shows* is a reading of the file — a year out of a full date, several
+/// artists joined into one line, a file name standing in for a title — and
+/// writing the reading back over fields nobody touched would destroy what it
+/// was read from.
+#[derive(Debug, Clone, Default)]
+pub struct TagPatch {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub genre: Option<String>,
+    pub composer: Option<String>,
+    pub comment: Option<String>,
+    pub year: Option<Option<i64>>,
+    pub track_no: Option<Option<i64>>,
+    pub disc_no: Option<Option<i64>>,
     pub art: ArtEdit,
 }
 
 /// What happens to the embedded cover. `Replace` carries the chosen picture’s
-/// bytes, already size-checked by the caller, so a deferred write (see
-/// [`PendingTagWrites`]) does not depend on that file still existing.
+/// bytes, so a deferred write (see [`PendingTagWrites`]) does not depend on
+/// that file still existing.
 #[derive(Debug, Clone, Default)]
 pub enum ArtEdit {
     #[default]
@@ -290,29 +388,43 @@ pub enum ArtEdit {
     Replace(Vec<u8>),
 }
 
-impl EditedTags {
+impl TagPatch {
+    /// A patch that only replaces the cover.
+    pub fn cover(bytes: Vec<u8>) -> Self {
+        Self { art: ArtEdit::Replace(bytes), ..Self::default() }
+    }
+
+    fn texts(&mut self) -> [&mut Option<String>; 7] {
+        [
+            &mut self.title,
+            &mut self.artist,
+            &mut self.album,
+            &mut self.album_artist,
+            &mut self.genre,
+            &mut self.composer,
+            &mut self.comment,
+        ]
+    }
+
     /// Trim, strip control characters and bound every text field, the same
     /// treatment [`read`] gives a file written by other software. The editor’s
     /// values crossed the IPC bridge, so they are untrusted in exactly the
     /// same way.
     pub fn sanitized(mut self) -> Self {
-        self.title = clean(Some(&self.title)).unwrap_or_default();
-        self.artist = clean(Some(&self.artist)).unwrap_or_default();
-        self.album = clean(Some(&self.album)).unwrap_or_default();
-        self.album_artist = clean(Some(&self.album_artist)).unwrap_or_default();
-        self.genre = clean(Some(&self.genre)).unwrap_or_default();
-        self.composer = clean(Some(&self.composer)).unwrap_or_default();
-        self.comment = clean(Some(&self.comment)).unwrap_or_default();
-        // A cleared numeric field arrives as None; a typed zero is the same
-        // answer, not track/disc/year zero, which no container means.
-        if self.year == Some(0) {
-            self.year = None;
+        // The comment box takes line breaks and the reader drops them, which
+        // would weld the words on either side together.
+        if let Some(comment) = &mut self.comment {
+            *comment = comment.split_whitespace().collect::<Vec<_>>().join(" ");
         }
-        if self.track_no == Some(0) {
-            self.track_no = None;
+        for value in self.texts().into_iter().flatten() {
+            *value = clean(Some(value)).unwrap_or_default();
         }
-        if self.disc_no == Some(0) {
-            self.disc_no = None;
+        // A typed zero is the same answer as a cleared field, not track, disc
+        // or year zero, which no container means.
+        for number in [&mut self.year, &mut self.track_no, &mut self.disc_no] {
+            if *number == Some(Some(0)) {
+                *number = Some(None);
+            }
         }
         self
     }
@@ -320,13 +432,13 @@ impl EditedTags {
     /// Reject numbers no container can mean, before anything is written to
     /// the file or the database — a save must not half-land.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(year) = self.year {
+        if let Some(Some(year)) = self.year {
             if !(1000..=2999).contains(&year) {
                 return Err(format!("year {year} is not a plausible release year"));
             }
         }
         for (label, value) in [("track number", self.track_no), ("disc number", self.disc_no)] {
-            if let Some(n) = value {
+            if let Some(Some(n)) = value {
                 if !(1..=99_999).contains(&n) {
                     return Err(format!("{label} {n} is out of range"));
                 }
@@ -334,87 +446,139 @@ impl EditedTags {
         }
         Ok(())
     }
-}
 
-/// Write `edits` into `path`’s primary tag and save the file.
-///
-/// Mirrors [`write_embedded_lyrics`]: the primary tag is created when the
-/// container has none but accepts one, every field is removed before it is
-/// re-inserted so a stale secondary spelling cannot outrank the new value on
-/// the next read, and an empty value clears the field. A field the container
-/// cannot hold at all is an error rather than a silent drop — the editor
-/// reports it instead of claiming a save that did not happen.
-///
-/// Callers must not use this on a file loaded for playback; queue it in
-/// [`PendingTagWrites`] instead, for the same reason lyrics writes defer.
-pub fn write_tags(path: &Path, edits: &EditedTags) -> Result<(), String> {
-    edits.validate()?;
-    let options = ParseOptions::new()
-        .read_properties(false)
-        .parsing_mode(ParsingMode::Relaxed)
-        .max_junk_bytes(1024);
-    let mut file = probe_file(path, options).map_err(|e| e.to_string())?;
-
-    if file.primary_tag_mut().is_none() {
-        let tag_type = file.primary_tag_type();
-        if !file.tag_support(tag_type).is_writable() {
-            return Err(format!("{} cannot hold tags", path.display()));
+    /// Lay a later edit of the same file over this one.
+    fn merge(&mut self, mut later: TagPatch) {
+        for (mine, theirs) in self.texts().into_iter().zip(later.texts()) {
+            if theirs.is_some() {
+                *mine = theirs.take();
+            }
         }
-        file.insert_tag(lofty::tag::Tag::new(tag_type));
+        self.year = later.year.or(self.year);
+        self.track_no = later.track_no.or(self.track_no);
+        self.disc_no = later.disc_no.or(self.disc_no);
+        if !matches!(later.art, ArtEdit::Keep) {
+            self.art = later.art;
+        }
     }
 
-    // The picture is validated before the tag is touched, so an unusable
-    // image fails the save without rewriting the file minus its cover.
-    let picture = match &edits.art {
+    /// Show `tags`, as read from the file, the way they will be once this has
+    /// been written.
+    fn overlay(&self, tags: &mut TrackTags) {
+        let mut patch = self.clone();
+        let shown = [
+            &mut tags.title,
+            &mut tags.artist,
+            &mut tags.album,
+            &mut tags.album_artist,
+            &mut tags.genre,
+            &mut tags.composer,
+            &mut tags.comment,
+        ];
+        for (shown, edited) in shown.into_iter().zip(patch.texts()) {
+            if let Some(value) = edited.take() {
+                *shown = Some(value).filter(|v| !v.is_empty());
+            }
+        }
+        if let Some(year) = self.year {
+            tags.year = year;
+        }
+        if let Some(number) = self.track_no {
+            tags.track_no = number;
+        }
+        if let Some(number) = self.disc_no {
+            tags.disc_no = number;
+        }
+        match patch.art {
+            ArtEdit::Keep => {}
+            ArtEdit::Remove => tags.art = None,
+            ArtEdit::Replace(bytes) => tags.art = Some(bytes),
+        }
+    }
+}
+
+/// Write `patch` into `path`’s tags and save the file.
+///
+/// Each changed field is set in the primary tag and taken out of every other
+/// one. [`read`] falls back from tag to tag, so a comment cleared in ID3v2 and
+/// left in ID3v1 would be back on the next scan. The one tag that cannot be
+/// edited is an ID3v2 block in front of a FLAC, which lofty only reads.
+///
+/// A field the container cannot hold at all is an error rather than a silent
+/// drop — the editor reports it instead of claiming a save that did not happen.
+///
+/// Go through [`PendingTagWrites::submit`] for a file that may be loaded.
+pub fn write_tags(path: &Path, patch: &TagPatch) -> Result<(), TagWriteError> {
+    patch.validate()?;
+    // Checked before the file is opened, so an unusable image fails the save.
+    let picture = match &patch.art {
         ArtEdit::Replace(bytes) => Some(picture_from_bytes(bytes)?),
         ArtEdit::Keep | ArtEdit::Remove => None,
     };
 
-    let tag = file.primary_tag_mut().ok_or_else(|| "no writable tag".to_string())?;
-    set_text(tag, ItemKey::TrackTitle, &edits.title)?;
-    set_text(tag, ItemKey::TrackArtist, &edits.artist)?;
-    set_text(tag, ItemKey::AlbumTitle, &edits.album)?;
-    set_text(tag, ItemKey::AlbumArtist, &edits.album_artist)?;
-    set_text(tag, ItemKey::Genre, &edits.genre)?;
-    set_text(tag, ItemKey::Composer, &edits.composer)?;
-    set_text(tag, ItemKey::Comment, &edits.comment)?;
+    rewrite_file(path, |file| {
+        let tag = writable_primary(file)?;
+        let mut changed: Vec<ItemKey> = Vec::new();
 
-    // Year is read back from `Year` first and `RecordingDate` second (see
-    // `read_inner`), so both spellings go before the new one is written.
-    tag.remove_key(ItemKey::Year);
-    tag.remove_key(ItemKey::RecordingDate);
-    if let Some(year) = edits.year {
-        if !tag.insert_text(ItemKey::RecordingDate, year.to_string()) {
-            return Err(format!("{} cannot hold a year tag", path.display()));
+        for (key, value) in [
+            (ItemKey::TrackTitle, &patch.title),
+            (ItemKey::TrackArtist, &patch.artist),
+            (ItemKey::AlbumTitle, &patch.album),
+            (ItemKey::AlbumArtist, &patch.album_artist),
+            (ItemKey::Genre, &patch.genre),
+            (ItemKey::Composer, &patch.composer),
+            (ItemKey::Comment, &patch.comment),
+        ] {
+            if let Some(value) = value {
+                set_text(tag, key, value)?;
+                changed.push(key);
+            }
         }
-    }
 
-    match edits.track_no {
-        Some(n) => tag.set_track(u32::try_from(n).map_err(|_| "track number out of range")?),
-        None => tag.remove_track(),
-    }
-    match edits.track_total {
-        Some(n) if n > 0 => {
-            tag.set_track_total(u32::try_from(n).map_err(|_| "track total out of range")?)
+        if let Some(year) = patch.year {
+            // Read back from `Year` first and `RecordingDate` second (see
+            // `read_inner`), so both spellings go before the new one is written.
+            tag.remove_key(ItemKey::Year);
+            let text = year.map(|y| y.to_string()).unwrap_or_default();
+            set_text(tag, ItemKey::RecordingDate, &text)?;
+            changed.extend([ItemKey::Year, ItemKey::RecordingDate]);
         }
-        _ => {}
-    }
-    match edits.disc_no {
-        Some(n) => tag.set_disk(u32::try_from(n).map_err(|_| "disc number out of range")?),
-        None => tag.remove_disk(),
-    }
-    match edits.disc_total {
-        Some(n) if n > 0 => {
-            tag.set_disk_total(u32::try_from(n).map_err(|_| "disc total out of range")?)
+
+        for (value, number, total) in [
+            (patch.track_no, ItemKey::TrackNumber, ItemKey::TrackTotal),
+            (patch.disc_no, ItemKey::DiscNumber, ItemKey::DiscTotal),
+        ] {
+            let Some(value) = value else { continue };
+            let text = value.map(|n| n.to_string()).unwrap_or_default();
+            set_text(tag, number, &text)?;
+            changed.push(number);
+            if value.is_none() {
+                // ID3 keeps the pair in one frame, so a total on its own is
+                // written as "0/12" and read back as track zero.
+                tag.remove_key(total);
+                changed.push(total);
+            }
         }
-        _ => {}
-    }
 
-    if !matches!(edits.art, ArtEdit::Keep) {
-        set_tag_picture(tag, picture);
-    }
+        let new_cover = !matches!(patch.art, ArtEdit::Keep);
+        if new_cover {
+            set_tag_picture(tag, picture);
+        }
 
-    file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
+        let primary = file.primary_tag_type();
+        let others: Vec<_> =
+            file.tags().iter().map(|tag| tag.tag_type()).filter(|kind| *kind != primary).collect();
+        for kind in others {
+            let Some(other) = file.tag_mut(kind) else { continue };
+            for key in &changed {
+                other.remove_key(*key);
+            }
+            if new_cover {
+                set_tag_picture(other, None);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// What is known about a file saved from a stream.
@@ -535,7 +699,7 @@ pub fn write_saved(
 }
 
 /// Validate raw picture bytes and build the front-cover [`lofty::picture::Picture`]
-/// for them. Shared by [`write_tags`] and [`write_artwork`] so both fail the
+/// for them. Used by [`write_tags`] and [`write_saved`], so both fail the
 /// same way on an unusable image, before any file is touched.
 fn picture_from_bytes(bytes: &[u8]) -> Result<lofty::picture::Picture, String> {
     let mut cursor = std::io::Cursor::new(bytes);
@@ -557,42 +721,6 @@ fn set_tag_picture(tag: &mut lofty::tag::Tag, picture: Option<lofty::picture::Pi
     }
 }
 
-/// Write only the cover art into `path`’s primary tag, leaving every text
-/// field exactly as the file declares it.
-///
-/// The album-wide half of an auto art search: applying a matched cover to
-/// every track of an album must not rewrite those files’ other tags from a
-/// read-back snapshot (joined multi-values and a filename-stem title would
-/// otherwise be baked in as if declared). `Keep` is a no-op. Callers must
-/// not use this on a file loaded for playback; queue a full
-/// [`EditedTags`] edit for that one instead (see [`PendingTagWrites`]).
-pub fn write_artwork(path: &Path, art: &ArtEdit) -> Result<(), String> {
-    if matches!(art, ArtEdit::Keep) {
-        return Ok(());
-    }
-    let picture = match art {
-        ArtEdit::Replace(bytes) => Some(picture_from_bytes(bytes)?),
-        ArtEdit::Keep | ArtEdit::Remove => None,
-    };
-    let options = ParseOptions::new()
-        .read_properties(false)
-        .parsing_mode(ParsingMode::Relaxed)
-        .max_junk_bytes(1024);
-    let mut file = probe_file(path, options).map_err(|e| e.to_string())?;
-
-    if file.primary_tag_mut().is_none() {
-        let tag_type = file.primary_tag_type();
-        if !file.tag_support(tag_type).is_writable() {
-            return Err(format!("{} cannot hold tags", path.display()));
-        }
-        file.insert_tag(lofty::tag::Tag::new(tag_type));
-    }
-
-    let tag = file.primary_tag_mut().ok_or_else(|| "no writable tag".to_string())?;
-    set_tag_picture(tag, picture);
-    file.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
-}
-
 /// Remove `key` and re-insert `value` when non-empty; an error when the
 /// container has no spelling for the key at all.
 fn set_text(tag: &mut lofty::tag::Tag, key: ItemKey, value: &str) -> Result<(), String> {
@@ -611,84 +739,182 @@ fn set_text(tag: &mut lofty::tag::Tag, key: ItemKey, value: &str) -> Result<(), 
 /// unload — the tag-editor twin of `library::lyrics::PendingEmbeds`.
 ///
 /// The command applies the edit to the library database immediately, so the
-/// UI reflects it at once; only the file rewrite defers, because rewriting a
-/// tag header under the streaming decoder would shift the audio bytes under
-/// it. The state pump calls [`flush_ready`](Self::flush_ready) when the
-/// engine’s track changes; entries for unloaded files are written on their
-/// own threads, with bounded retries like the lyrics queue.
+/// UI reflects it at once; only the file rewrite defers. The state pump calls
+/// [`flush_ready`](Self::flush_ready) when the engine’s track changes, and the
+/// app calls [`flush_all`](Self::flush_all) as it closes.
+///
+/// An entry stays in the queue while it is being written, and leaves when the
+/// write has landed. That way the editor never finds a moment where the edit is
+/// in neither the queue nor the file, and an app that closes mid-write knows
+/// there is something left to do. Writing one twice is harmless.
 #[derive(Debug, Default, Clone)]
 pub struct PendingTagWrites {
-    entries: std::sync::Arc<std::sync::Mutex<Vec<PendingTagWrite>>>,
+    entries: Arc<Mutex<Vec<PendingTagWrite>>>,
+    /// Held from looking an entry up until it is written. Without it a save
+    /// made while an older edit is on its way to the file could land first, and
+    /// be undone.
+    turn: Arc<Mutex<()>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PendingTagWrite {
-    path: std::path::PathBuf,
-    edits: EditedTags,
+    path: PathBuf,
+    patch: TagPatch,
+    /// Goes up with every edit merged in, so a finished write can tell whether
+    /// it wrote all there is.
+    revision: u64,
     attempts: u8,
+    writing: bool,
+}
+
+/// Writes tried before an edit is given up on.
+const MAX_ATTEMPTS: u8 = 3;
+
+/// Whether two paths name the same file: Windows ignores case, and the library
+/// and the engine need not agree on it.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 impl PendingTagWrites {
-    /// Queue (or replace) the pending edit for one file.
-    pub fn queue(&self, path: std::path::PathBuf, edits: EditedTags) {
-        let mut queue = self.entries.lock().expect("pending tag writes lock");
-        queue.retain(|entry| entry.path != path);
-        queue.push(PendingTagWrite { path, edits, attempts: 0 });
+    /// Save `patch` into `path`: now if it can be, later if the file is
+    /// `loaded` or turns out to be in use. Returns whether it was put off.
+    ///
+    /// The one way in for an edit. An earlier edit of the file still waiting
+    /// here is written along with it; written later, it would undo this one.
+    pub fn submit(&self, path: &Path, patch: TagPatch, loaded: bool) -> Result<bool, String> {
+        patch.validate()?;
+        if loaded {
+            self.queue(path.to_path_buf(), patch);
+            return Ok(true);
+        }
+        let _turn = self.turn.lock();
+        let waiting = self.find(path);
+        let revision = waiting.as_ref().map(|entry| entry.revision);
+        let mut whole = waiting.map(|entry| entry.patch).unwrap_or_default();
+        whole.merge(patch.clone());
+        match write_tags(path, &whole) {
+            Ok(()) => {
+                if let Some(revision) = revision {
+                    self.done(path, revision);
+                }
+                Ok(false)
+            }
+            Err(TagWriteError::InUse(e)) => {
+                tracing::debug!(path = %path.display(), error = %e, "file in use; edit put off");
+                self.queue(path.to_path_buf(), patch);
+                Ok(true)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Show what the file will say once the edits waiting for it are written.
+    pub fn overlay(&self, path: &Path, tags: &mut TrackTags) {
+        if let Some(entry) = self.find(path) {
+            entry.patch.overlay(tags);
+        }
+    }
+
+    fn queue(&self, path: PathBuf, patch: TagPatch) {
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|entry| same_file(&entry.path, &path)) {
+            entry.patch.merge(patch);
+            entry.revision += 1;
+            entry.attempts = 0;
+        } else {
+            entries.push(PendingTagWrite { path, patch, revision: 0, attempts: 0, writing: false });
+        }
+    }
+
+    fn find(&self, path: &Path) -> Option<PendingTagWrite> {
+        self.entries.lock().iter().find(|entry| same_file(&entry.path, path)).cloned()
+    }
+
+    /// Forget an entry whose `revision` is in the file. One edited since stays,
+    /// for the next flush.
+    fn done(&self, path: &Path, revision: u64) {
+        let mut entries = self.entries.lock();
+        entries.retain(|entry| !(same_file(&entry.path, path) && entry.revision == revision));
+        for entry in entries.iter_mut().filter(|entry| same_file(&entry.path, path)) {
+            entry.writing = false;
+        }
+    }
+
+    /// Write what is waiting for `path`, as it is by now: a save may have
+    /// added to it since, or have written it already.
+    fn write_waiting(&self, path: &Path) -> Result<(), TagWriteError> {
+        let _turn = self.turn.lock();
+        let Some(entry) = self.find(path) else { return Ok(()) };
+        write_tags(&entry.path, &entry.patch)?;
+        self.done(&entry.path, entry.revision);
+        tracing::info!(path = %entry.path.display(), "edited tags written into file");
+        Ok(())
+    }
+
+    /// Note a failed write: tried again on the next flush, up to a limit.
+    fn not_written(&self, path: &Path, error: &dyn std::fmt::Display) {
+        self.entries.lock().retain_mut(|entry| {
+            if !same_file(&entry.path, path) {
+                return true;
+            }
+            entry.writing = false;
+            entry.attempts += 1;
+            if entry.attempts >= MAX_ATTEMPTS {
+                tracing::warn!(path = %path.display(), %error, "giving up on writing edited tags");
+            }
+            entry.attempts < MAX_ATTEMPTS
+        });
     }
 
     /// Write every queued file the engine has unloaded, each on its own
     /// thread so one large FLAC rewrite cannot stall the state pump.
     pub fn flush_ready(&self, current_path: Option<&str>, stopped: bool) {
-        let ready: Vec<PendingTagWrite> = {
-            let mut queue = self.entries.lock().expect("pending tag writes lock");
-            let mut taken = Vec::new();
-            let mut kept = Vec::new();
-            for entry in queue.drain(..) {
-                let unloaded = stopped
-                    || current_path.is_none_or(|current| {
-                        !entry.path.to_string_lossy().eq_ignore_ascii_case(current)
-                    });
-                if unloaded {
-                    taken.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            *queue = kept;
-            taken
-        };
+        let loaded = current_path.filter(|_| !stopped).map(Path::new);
+        let ready: Vec<PendingTagWrite> = self
+            .entries
+            .lock()
+            .iter_mut()
+            .filter(|entry| {
+                !entry.writing && !loaded.is_some_and(|path| same_file(&entry.path, path))
+            })
+            .map(|entry| {
+                entry.writing = true;
+                entry.clone()
+            })
+            .collect();
 
-        for mut entry in ready {
-            let entries = std::sync::Arc::clone(&self.entries);
-            let write_path = entry.path.clone();
-            let write_edits = entry.edits.clone();
-            let attempts = entry.attempts;
-            let spawned = std::thread::Builder::new()
-                .name("auvyrix-tag-write".into())
-                .spawn(move || match write_tags(&write_path, &write_edits) {
-                    Ok(()) => {
-                        tracing::info!(path = %write_path.display(), "edited tags written into file");
-                    }
-                    Err(e) => {
-                        if attempts + 1 < 3 {
-                            entries
-                                .lock()
-                                .expect("pending tag writes lock")
-                                .push(PendingTagWrite {
-                                    path: write_path.clone(),
-                                    edits: write_edits,
-                                    attempts: attempts + 1,
-                                });
-                        } else {
-                            tracing::warn!(path = %write_path.display(), error = %e, "giving up on writing edited tags");
-                        }
+        for entry in ready {
+            let path = entry.path.clone();
+            let queue = self.clone();
+            let spawned =
+                std::thread::Builder::new().name("auvyrix-tag-write".into()).spawn(move || {
+                    if let Err(e) = queue.write_waiting(&entry.path) {
+                        queue.not_written(&entry.path, &e);
                     }
                 });
-            if spawned.is_err() {
-                entry.attempts += 1;
-                if entry.attempts < 3 {
-                    self.entries.lock().expect("pending tag writes lock").push(entry);
+            if let Err(e) = spawned {
+                self.not_written(&path, &e);
+            }
+        }
+    }
+
+    /// Write everything that is left, on this thread: the app is closing, and
+    /// this queue is the only place these edits are. A file still being let go
+    /// of is given a moment.
+    pub fn flush_all(&self) {
+        let entries = self.entries.lock().clone();
+        for entry in entries {
+            let mut result = self.write_waiting(&entry.path);
+            for _ in 0..5 {
+                if !matches!(result, Err(TagWriteError::InUse(_))) {
+                    break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                result = self.write_waiting(&entry.path);
+            }
+            if let Err(e) = result {
+                tracing::warn!(path = %entry.path.display(), error = %e, "an edit was lost on exit");
             }
         }
     }
@@ -1388,19 +1614,17 @@ mod tests {
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .expect("encoding the fixture cover");
 
-        let edits = EditedTags {
-            title: "Temptation".into(),
-            artist: "New Order".into(),
-            album: "Power, Corruption & Lies".into(),
-            album_artist: "New Order".into(),
-            genre: "Synth-pop".into(),
-            composer: "Bernard Sumner".into(),
-            comment: "edited in a test".into(),
-            year: Some(1983),
-            track_no: Some(3),
-            track_total: Some(8),
-            disc_no: Some(1),
-            disc_total: None,
+        let edits = TagPatch {
+            title: Some("Temptation".into()),
+            artist: Some("New Order".into()),
+            album: Some("Power, Corruption & Lies".into()),
+            album_artist: Some("New Order".into()),
+            genre: Some("Synth-pop".into()),
+            composer: Some("Bernard Sumner".into()),
+            comment: Some("edited in a test".into()),
+            year: Some(Some(1983)),
+            track_no: Some(Some(3)),
+            disc_no: Some(Some(1)),
             art: ArtEdit::Replace(png),
         };
         write_tags(&path, &edits).expect("writing the edits");
@@ -1415,11 +1639,11 @@ mod tests {
         assert_eq!(read_back.comment.as_deref(), Some("edited in a test"));
         assert_eq!(read_back.year, Some(1983));
         assert_eq!(read_back.track_no, Some(3));
-        assert_eq!(read_back.track_total, Some(8), "the declared total survives the write");
         assert_eq!(read_back.disc_no, Some(1));
         assert!(read_back.art.is_some(), "the replacement cover is embedded");
 
-        let cleared = EditedTags { comment: String::new(), art: ArtEdit::Remove, ..edits.clone() };
+        let cleared =
+            TagPatch { comment: Some(String::new()), art: ArtEdit::Remove, ..TagPatch::default() };
         write_tags(&path, &cleared).expect("clearing the comment and cover");
         let read_back = read(&path);
         assert_eq!(read_back.comment, None, "an emptied field clears the tag");
@@ -1436,5 +1660,239 @@ mod tests {
         let path = dir.path().join("lying.m4a");
         std::fs::write(&path, b"not really an MP4").expect("writing");
         assert_eq!(mp4_codec_name(&path), "m4a");
+    }
+
+    fn png(edge: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(edge, edge, image::Rgb([9; 3])))
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encoding the fixture cover");
+        out
+    }
+
+    fn flac_with(dir: &Path, items: &[(ItemKey, &str)]) -> PathBuf {
+        let path = dir.join("song.flac");
+        let samples: Vec<i16> = (0..20_000).map(|i| i as i16).collect();
+        std::fs::write(&path, crate::stream::testing::flac(&samples)).expect("writing");
+        let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::VorbisComments);
+        for (key, value) in items {
+            tag.push(lofty::tag::TagItem::new(*key, lofty::tag::ItemValue::Text((*value).into())));
+        }
+        let mut file = probe_file(&path, ParseOptions::new()).expect("reading");
+        file.insert_tag(tag);
+        file.save_to_path(&path, WriteOptions::default()).expect("tagging");
+        path
+    }
+
+    fn genre(value: &str) -> TagPatch {
+        TagPatch { genre: Some(value.into()), ..TagPatch::default() }
+    }
+
+    fn leftovers(dir: &Path) -> usize {
+        let names = std::fs::read_dir(dir).expect("listing").flatten().map(|e| e.file_name());
+        names.filter(|name| name.to_string_lossy().ends_with(".tmp")).count()
+    }
+
+    /// What the editor shows is a reading of the file. Saving one field used to
+    /// write the reading of all the others back over them.
+    #[test]
+    fn changing_one_field_leaves_the_others_as_the_file_has_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = flac_with(
+            dir.path(),
+            &[
+                (ItemKey::RecordingDate, "1989-06-12"),
+                (ItemKey::Comment, "one\ntwo"),
+                (ItemKey::TrackArtist, "Artist A"),
+                (ItemKey::TrackArtist, "Artist B"),
+            ],
+        );
+        write_tags(&path, &genre("Rock")).expect("writing");
+
+        let file = probe_file(&path, ParseOptions::new()).expect("reading");
+        let tag = file.primary_tag().expect("a tag");
+        assert_eq!(tag.get_string(ItemKey::Genre), Some("Rock"));
+        assert_eq!(tag.get_string(ItemKey::RecordingDate), Some("1989-06-12"));
+        assert_eq!(tag.get_string(ItemKey::Comment), Some("one\ntwo"));
+        assert_eq!(tag.get_strings(ItemKey::TrackArtist).count(), 2);
+        assert_eq!(tag.get_string(ItemKey::TrackTitle), None, "no title was made up");
+    }
+
+    /// The ID3v1 trailer of this fixture holds a title and a year that the
+    /// reader falls back to.
+    #[test]
+    fn a_cleared_field_does_not_come_back_from_another_tag() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+        assert_eq!(read(&path).year, Some(1989));
+        let patch =
+            TagPatch { title: Some(String::new()), year: Some(None), ..TagPatch::default() };
+        write_tags(&path, &patch).expect("writing");
+        let tags = read(&path);
+        assert_eq!((tags.title, tags.year), (None, None));
+        assert_eq!(tags.artist.as_deref(), Some("Unit"));
+    }
+
+    #[test]
+    fn a_cleared_track_number_takes_its_total_along_and_a_new_one_keeps_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+        rewrite_file(&path, |file| {
+            writable_primary(file)?.set_track_total(12);
+            Ok(())
+        })
+        .expect("a total");
+        let number = |n| TagPatch { track_no: Some(n), ..TagPatch::default() };
+
+        write_tags(&path, &number(Some(3))).expect("numbering");
+        assert_eq!((read(&path).track_no, read(&path).track_total), (Some(3), Some(12)));
+        write_tags(&path, &number(None)).expect("clearing");
+        assert_eq!((read(&path).track_no, read(&path).track_total), (None, None), "not 0/12");
+    }
+
+    /// The engine opens the next track ahead of time, so an album edited while
+    /// it plays includes a file with a decoder on it.
+    #[test]
+    fn a_reader_that_has_the_file_open_keeps_the_bytes_it_opened() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = flac_with(dir.path(), &[]);
+        let before = std::fs::read(&path).expect("reading");
+        let mut open = std::fs::File::open(&path).expect("opening");
+
+        write_tags(&path, &genre(&"x".repeat(400))).expect("writing");
+
+        let mut seen = Vec::new();
+        open.read_to_end(&mut seen).expect("reading on");
+        assert!(seen == before, "the bytes under an open reader changed");
+        assert_eq!(read(&path).genre.map(|g| g.len()), Some(400), "and the file has the edit");
+        assert_eq!(leftovers(dir.path()), 0);
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_file_as_it_was() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+        let before = std::fs::read(&path).expect("reading");
+
+        let bad_cover = TagPatch { art: ArtEdit::Replace(b"no picture".to_vec()), ..genre("Rock") };
+        assert!(write_tags(&path, &bad_cover).is_err());
+        let bad_year = TagPatch { year: Some(Some(12)), ..genre("Rock") };
+        assert!(write_tags(&path, &bad_year).is_err());
+
+        assert!(std::fs::read(&path).expect("reading") == before);
+        assert_eq!(leftovers(dir.path()), 0);
+    }
+
+    /// A program that shares a file for reading only keeps it from being
+    /// replaced. That is a reason to wait, not to fail.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_holds_is_written_once_it_lets_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .expect("holding");
+
+        let pending = PendingTagWrites::default();
+        assert_eq!(pending.submit(&path, genre("Rock"), false), Ok(true), "put off");
+        assert_eq!(read(&path).genre, None);
+        drop(held);
+        pending.flush_all();
+        assert_eq!(read(&path).genre.as_deref(), Some("Rock"));
+        assert!(pending.entries.lock().is_empty());
+    }
+
+    #[test]
+    fn edits_waiting_for_one_file_add_up() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+        let pending = PendingTagWrites::default();
+        let titled = TagPatch { title: Some("Edited".into()), ..genre("Rock") };
+        assert_eq!(pending.submit(&path, titled, true), Ok(true));
+        assert_eq!(pending.submit(&path, TagPatch::cover(png(8)), true), Ok(true));
+        let shouted = PathBuf::from(path.to_string_lossy().to_uppercase());
+        assert_eq!(pending.submit(&shouted, genre("Pop"), true), Ok(true));
+
+        assert_eq!(read(&path).title.as_deref(), Some("Title"), "nothing is written yet");
+        let mut shown = read(&path);
+        pending.overlay(&path, &mut shown);
+        assert_eq!(shown.title.as_deref(), Some("Edited"), "but the editor shows it");
+        assert_eq!((shown.genre.as_deref(), shown.art.is_some()), (Some("Pop"), true));
+
+        // Closing the app writes what is left.
+        pending.flush_all();
+        let written = read(&path);
+        assert_eq!(written.title.as_deref(), Some("Edited"));
+        assert_eq!((written.genre.as_deref(), written.art.is_some()), (Some("Pop"), true));
+        assert_eq!(written.artist.as_deref(), Some("Unit"));
+        assert!(pending.entries.lock().is_empty());
+    }
+
+    #[test]
+    fn a_direct_save_takes_the_waiting_edit_with_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+        let pending = PendingTagWrites::default();
+        let first = TagPatch { title: Some("Edited".into()), ..genre("Rock") };
+        pending.submit(&path, first, true).expect("queueing");
+        assert_eq!(pending.submit(&path, genre("Pop"), false), Ok(false));
+        assert!(pending.entries.lock().is_empty(), "nothing is left to undo it later");
+        let tags = read(&path);
+        assert_eq!((tags.title.as_deref(), tags.genre.as_deref()), (Some("Edited"), Some("Pop")));
+    }
+
+    /// The write thread was started for the first edit, and gets its turn after
+    /// the second has been saved.
+    #[test]
+    fn a_late_write_does_not_undo_a_newer_save() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+        let pending = PendingTagWrites::default();
+        pending.submit(&path, genre("Rock"), true).expect("queueing");
+        let turn = pending.turn.lock();
+        pending.flush_ready(None, true);
+        let saving = {
+            let (pending, path) = (pending.clone(), path.clone());
+            std::thread::spawn(move || pending.submit(&path, genre("Pop"), false))
+        };
+        drop(turn);
+        assert_eq!(saving.join().expect("the save"), Ok(false));
+        // Whichever went first, the write thread is done once it has had a turn.
+        for _ in 0..20 {
+            drop(pending.turn.lock());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(read(&path).genre.as_deref(), Some("Pop"));
+        assert!(pending.entries.lock().is_empty());
+    }
+
+    #[test]
+    fn a_queued_edit_lands_when_the_file_unloads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = mp3_with_two_tags(dir.path(), "Unit", "1989");
+        let pending = PendingTagWrites::default();
+        pending.submit(&path, genre("Rock"), true).expect("queueing");
+        pending.flush_ready(path.to_str(), false);
+        assert_eq!(read(&path).genre, None, "still loaded");
+
+        pending.flush_ready(Some("C:\\another.mp3"), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !pending.entries.lock().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the edit never landed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(read(&path).genre.as_deref(), Some("Rock"));
+    }
+
+    #[test]
+    fn a_comment_typed_on_two_lines_keeps_its_words_apart() {
+        let patch = TagPatch { comment: Some("one\ntwo".into()), ..TagPatch::default() };
+        assert_eq!(patch.sanitized().comment.as_deref(), Some("one two"));
     }
 }

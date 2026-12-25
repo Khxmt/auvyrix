@@ -788,6 +788,9 @@ fn choose_best(candidates: &[LrcLibRecord], signature: &TrackSignature) -> Optio
 fn embed_into_file(path: &Path, text: &str) -> Result<&'static str, String> {
     match tags::write_embedded_lyrics(path, text) {
         Ok(()) => return Ok("embedded"),
+        // The format takes lyrics and will again in a moment; a sidecar would
+        // be the wrong place for them.
+        Err(e @ tags::TagWriteError::InUse(_)) => return Err(e.to_string()),
         Err(tag_error) => {
             tracing::debug!(path = %path.display(), error = %tag_error, "tag embed unavailable; trying sidecar");
         }
@@ -811,19 +814,22 @@ fn embed_into_file(path: &Path, text: &str) -> Result<&'static str, String> {
 /// a fetch during playback queues here instead. The state pump calls
 /// [`flush_ready`](PendingEmbeds::flush_ready) whenever the engine's track
 /// or state changes; entries for files no longer loaded are written on
-/// their own threads. Managed by Tauri and reached from the fetch command.
+/// their own threads, and [`flush_all`](PendingEmbeds::flush_all) writes the
+/// rest as the app closes. An entry stays until its write has landed. Managed
+/// by Tauri and reached from the fetch command.
 #[derive(Debug, Default, Clone)]
 pub struct PendingEmbeds {
     entries: std::sync::Arc<Mutex<Vec<PendingEmbed>>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PendingEmbed {
     path: PathBuf,
     text: String,
     /// Writes already attempted. Bounded so a permanently locked file does
     /// not retry on every track change for the life of the session.
     attempts: u8,
+    writing: bool,
 }
 
 impl PendingEmbeds {
@@ -831,62 +837,75 @@ impl PendingEmbeds {
     pub fn queue(&self, path: PathBuf, text: String) {
         let mut queue = self.entries.lock();
         queue.retain(|entry| entry.path != path);
-        queue.push(PendingEmbed { path, text, attempts: 0 });
+        queue.push(PendingEmbed { path, text, attempts: 0, writing: false });
+    }
+
+    /// Write one entry, and forget it once it has landed or failed too often.
+    /// Newer lyrics queued for the file meanwhile are another entry, and stay.
+    fn write_entry(&self, entry: &PendingEmbed) {
+        let result = embed_into_file(&entry.path, &entry.text);
+        let path = entry.path.display();
+        match &result {
+            Ok(place) => {
+                tracing::info!(%path, saved = place, "fetched lyrics written into file");
+            }
+            Err(e) if entry.attempts + 1 >= 3 => {
+                tracing::warn!(%path, error = %e, "giving up on writing fetched lyrics");
+            }
+            Err(e) => tracing::debug!(%path, error = %e, "lyrics not written yet"),
+        }
+        self.entries.lock().retain_mut(|waiting| {
+            if waiting.path != entry.path || waiting.text != entry.text {
+                return true;
+            }
+            waiting.writing = false;
+            waiting.attempts += 1;
+            result.is_err() && waiting.attempts < 3
+        });
     }
 
     /// Write every queued file the engine has unloaded, each on its own
     /// thread so one large FLAC rewrite cannot stall the state pump that
     /// called this. A file still loaded — playing, paused, or the current
-    /// track — stays queued. Failed writes requeue up to two retries.
+    /// track — stays queued. Failed writes get up to two retries.
     pub fn flush_ready(&self, current_path: Option<&str>, stopped: bool) {
-        let ready: Vec<PendingEmbed> = {
-            let mut queue = self.entries.lock();
-            let mut taken = Vec::new();
-            let mut kept = Vec::new();
-            for entry in queue.drain(..) {
-                let unloaded = stopped
-                    || current_path.is_none_or(|current| {
-                        !entry.path.to_string_lossy().eq_ignore_ascii_case(current)
-                    });
-                if unloaded {
-                    taken.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            *queue = kept;
-            taken
-        };
+        let loaded = current_path.filter(|_| !stopped);
+        let ready: Vec<PendingEmbed> = self
+            .entries
+            .lock()
+            .iter_mut()
+            .filter(|entry| {
+                let path = entry.path.to_string_lossy();
+                !entry.writing && !loaded.is_some_and(|current| path.eq_ignore_ascii_case(current))
+            })
+            .map(|entry| {
+                entry.writing = true;
+                entry.clone()
+            })
+            .collect();
 
-        for mut entry in ready {
-            let entries = std::sync::Arc::clone(&self.entries);
-            let write_path = entry.path.clone();
-            let write_text = entry.text.clone();
-            let attempts = entry.attempts;
+        for entry in ready {
+            let queue = self.clone();
+            let started = entry.clone();
             let spawned = std::thread::Builder::new()
                 .name("auvyrix-lyrics-embed".into())
-                .spawn(move || match embed_into_file(&write_path, &write_text) {
-                    Ok(where_) => {
-                        tracing::info!(path = %write_path.display(), saved = where_, "fetched lyrics written into file");
-                    }
-                    Err(e) => {
-                        if attempts + 1 < 3 {
-                            entries.lock().push(PendingEmbed {
-                                path: write_path.clone(),
-                                text: write_text,
-                                attempts: attempts + 1,
-                            });
-                        } else {
-                            tracing::warn!(path = %write_path.display(), error = %e, "giving up on writing fetched lyrics");
-                        }
-                    }
-                });
+                .spawn(move || queue.write_entry(&entry));
             if spawned.is_err() {
-                entry.attempts += 1;
-                if entry.attempts < 3 {
-                    self.entries.lock().push(entry);
+                for waiting in self.entries.lock().iter_mut() {
+                    if waiting.path == started.path {
+                        waiting.writing = false;
+                    }
                 }
             }
+        }
+    }
+
+    /// Write everything that is left, on this thread: the app is closing, and
+    /// this queue is the only place these lyrics are.
+    pub fn flush_all(&self) {
+        let entries = self.entries.lock().clone();
+        for entry in &entries {
+            self.write_entry(entry);
         }
     }
 }
@@ -1241,5 +1260,16 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "queued embed never landed");
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    #[test]
+    fn closing_the_app_writes_the_lyrics_still_waiting() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let song = mp3_with_uslt(dir.path(), "old words");
+        let pending = PendingEmbeds::default();
+        pending.queue(song.clone(), "[00:03.00]queued in".to_string());
+        pending.flush_all();
+        assert_eq!(scan(&song, &LyricsScanOptions::default()).lines[0].text, "queued in");
+        assert!(pending.entries.lock().is_empty());
     }
 }

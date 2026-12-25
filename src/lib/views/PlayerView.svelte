@@ -166,37 +166,12 @@
     return player.displayPosition;
   }
 
-  function onTagsSaved(info: {
-    path: string;
-    deferred: boolean;
-    title: string;
-    artist: string;
-    artwork_id: string | null;
-  }) {
-    library.reloadNowPlaying(info.path);
-    // The queue rows copied this file's old title and cover when the list
-    // was played; refresh them in Rust so what the player paints — cover
-    // above all — is the edited file, not the copy.
-    playlist.retitle(info.path, info.title, info.artist, info.artwork_id);
+  function onTagsSaved(info: { path: string; deferred: boolean }) {
+    void library.tagsChanged([info.path]);
     toast.info(
       info.deferred
         ? t('player.tagsSavedLater')
         : t('player.tagsSaved')
-    );
-  }
-
-  /** An auto art search already wrote its match into this file and its
-   *  album mates, so there is no Save to funnel through: refresh the same
-   *  two copies `onTagsSaved` does — the library row and the queue rows the
-   *  deck paints its covers from. */
-  function onAutoArtworkApplied(artworkId: string) {
-    if (!tagEditorPath) return;
-    library.reloadNowPlaying(tagEditorPath);
-    playlist.retitle(
-      tagEditorPath,
-      library.nowPlaying?.title || player.track?.title || '',
-      artist,
-      artworkId
     );
   }
 
@@ -471,7 +446,7 @@
     // more than a few seconds in, which is right for a button and wrong for a
     // gesture that has already moved the cover off screen.
     if (move === 'next') playlist.next();
-    else playlist.playAt(playlist.index - 1);
+    else playlist.playAt(playlist.step(-1));
 
     // Two frames: one for the snapped-back transform to paint, one before
     // transitions are allowed to matter again.
@@ -494,7 +469,7 @@
     } else if (e.key === 'ArrowRight' && playlist.hasNext) {
       playlist.next();
     } else if (e.key === 'ArrowLeft' && playlist.hasPrevious) {
-      playlist.playAt(playlist.index - 1);
+      playlist.playAt(playlist.step(-1));
     } else {
       return;
     }
@@ -703,7 +678,7 @@
       </TransportButton>
       <span class="lamp">
         <Led
-          on={dsp.enabled && dsp.eqEnabled}
+          on={dsp.live && dsp.eqEnabled}
           color={settings.led.eq}
           size={12}
           label={t('dsp.equaliser')}
@@ -934,7 +909,7 @@
       onClose={closeTagEditor}
       onSaved={onTagsSaved}
       getPosition={tagEditorPosition}
-      onArtworkApplied={onAutoArtworkApplied}
+      onArtworkApplied={(paths) => void library.tagsChanged(paths)}
     />
   {/if}
 

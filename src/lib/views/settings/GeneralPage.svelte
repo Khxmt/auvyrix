@@ -1,5 +1,6 @@
 <script lang="ts">
-  /** General: the answers from the setup page, to change afterwards. */
+  /** General: the answers from the setup page, to change afterwards, the way to
+   *  the credits, and the ways to support Auvyrix. */
 
   import { t } from '../../i18n/index.svelte';
   import LanguagePicker from '../../settings/LanguagePicker.svelte';
@@ -9,6 +10,7 @@
   import { clock } from '../../stores/clock.svelte';
   import { MAX_NICKNAME, settings } from '../../stores/settings.svelte';
   import { ui } from '../../stores/ui.svelte';
+  import SupportRow from '../../support/SupportRow.svelte';
 
   function showHints() {
     // They start on the page the first of them is about.
@@ -46,6 +48,14 @@
   <SettingRow label={t('general.hints')} description={t('general.hintsNote')}>
     <button type="button" onclick={showHints}>{t('general.hintsShow')}</button>
   </SettingRow>
+
+  <SettingRow label={t('credits.title')} description={t('general.creditsNote')}>
+    <button type="button" onclick={() => ui.openSettingsPage('credits')}>
+      {t('common.open', { title: t('credits.title') })}
+    </button>
+  </SettingRow>
+
+  <SupportRow />
 </SettingsPage>
 
 <style>

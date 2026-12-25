@@ -7,9 +7,12 @@
    *  are identical, and are handled once here so the three views cannot drift
    *  into saying different things about the same condition.
    *
-   *  Search is deliberately global rather than per-view: the index covers
-   *  titles, artists, albums and genres together, so filtering it down to
-   *  "albums only" would hide the track the user is typing the name of. */
+   *  Search is global by default: the index covers titles, artists, albums
+   *  and genres together, so filtering it down to one field would hide the
+   *  track the user is typing the name of. A screen may opt out with
+   *  `scopedSearch` — Albums does: it is a grid of album tiles, so a query
+   *  there narrows the albums themselves, and the tracks stay one click away
+   *  in the album's detail screen rather than burying the tile under rows. */
 
   import { t, tn, type CountKey } from '../i18n/index.svelte';
   import type { Snippet } from 'svelte';
@@ -36,9 +39,23 @@
      *  Null falls back to the shell's own reading of an empty list. */
     emptyNote?: string | null;
     browse: Snippet;
+    /** Narrow this screen's own browse list by the query instead of showing
+     *  global track hits. The caller filters its rows and passes the filtered
+     *  length as `count`; this shell then renders `browse` under a query and
+     *  does not run the FTS search at all. */
+    scopedSearch?: boolean;
   }
 
-  let { title, list, count, noun, controls, emptyNote = null, browse }: Props = $props();
+  let {
+    title,
+    list,
+    count,
+    noun,
+    controls,
+    emptyNote = null,
+    scopedSearch = false,
+    browse
+  }: Props = $props();
 
   const loading = $derived(library.isLoading(list));
   const error = $derived(library.errorOf(list));
@@ -79,15 +96,22 @@
   // keeps the timer to the life of a running scan.
   $effect(() => library.watchScan());
 
-  // The search box drives the backend's FTS index, debounced in the store.
+  // The search box drives the backend's FTS index, debounced in the store —
+  // unless this screen filters its own list, in which case there is no track
+  // search to run and the caller narrows the rows it hands to `browse`.
   $effect(() => {
-    library.search(ui.query);
+    if (!scopedSearch) library.search(ui.query);
   });
 
   /** One line under the heading: what the view holds. A running scan gets
    * its own line below (`ScanStatus`) rather than replacing this one, so a
    * search made during a scan still reads as a search. */
   const summary = $derived.by(() => {
+    if (query && scopedSearch) {
+      // `count` is the filtered browse length here, so the line counts the
+      // rows actually on screen rather than FTS track hits never fetched.
+      return t('library.resultsFor', { results: tn(noun, count), query });
+    }
     if (query) {
       const hits = library.hits.length;
       // "2000 results" with nothing else said reads as "all of them".
@@ -143,7 +167,7 @@
       <p class="error" role="alert">{error}</p>
     {/if}
 
-    {#if query}
+    {#if query && !scopedSearch}
       {#if library.hits.length > 0}
         <TrackList
           tracks={library.hits}
@@ -170,6 +194,11 @@
       <div class="empty">
         <Icon name="waveform" size={36} weight={1.4} />
         <p>{t('common.loading')}</p>
+      </div>
+    {:else if query && scopedSearch && count === 0}
+      <div class="empty">
+        <Icon name="search" size={36} weight={1.4} />
+        <p>{t('common.nothingMatches', { query })}</p>
       </div>
     {:else if count === 0 && emptyMessage !== null}
       <div class="empty">

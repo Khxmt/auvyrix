@@ -220,6 +220,26 @@ fn a_stall_loses_nothing_and_adds_nothing() {
 }
 
 #[test]
+fn seeking_near_the_end_stays_in_the_stream_being_heard() {
+    let tracks = [samples(0, 2.0), samples(1, 1.0)];
+    let mut rig = rig(&tracks);
+    rig.line_up(0, 1);
+    for to in [1.7, 0.5] {
+        rig.send(EngineCommand::Seek(to));
+        let there =
+            rig.until("the seek", Duration::from_secs(5), |s| (s.position - to).abs() < 0.15);
+        assert_eq!(there.track.map(|t| t.path), Some(key(0).display().to_string()));
+    }
+    // The next stream is opened again; as in `line_up`, a render would not wait.
+    std::thread::sleep(Duration::from_millis(400));
+    let rendered = rig.play_out();
+    let whole = tracks.concat();
+    let skipped = whole.len() - rendered.len();
+    assert!(skipped.abs_diff(44_100) < 13_230, "from about half a second in: {skipped}");
+    assert_same(&rendered, &whole[skipped..]);
+}
+
+#[test]
 fn seeking_past_what_has_arrived_plays_from_there_and_back_again() {
     let source = samples(0, 40.0);
     let mut rig = rig(std::slice::from_ref(&source));

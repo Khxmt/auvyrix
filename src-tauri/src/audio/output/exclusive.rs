@@ -41,6 +41,9 @@ use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
 use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+};
 
 use super::{exclusive_candidates, AudioSink, SampleFormat, SinkError, StreamFormat};
 use crate::audio::ring::Consumer;
@@ -199,7 +202,7 @@ impl Drop for ExclusiveSink {
 /// calls marshal) are both usable; anything else is logged at debug and the
 /// caller proceeds best-effort — the COM call that follows will fail
 /// properly if the apartment really is unusable.
-fn ensure_com() {
+pub(super) fn ensure_com() {
     let hr = wasapi::initialize_mta();
     const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
     if hr.0 != 0 && hr.0 != 1 && hr.0 != RPC_E_CHANGED_MODE {
@@ -259,13 +262,15 @@ pub fn resolve_friendly_name(id: &str) -> Option<String> {
 
 /// Map one of our formats onto a WASAPI wave format.
 ///
-/// `I24` is 24 valid bits in a 32-bit container — the layout almost every
-/// driver lists for "24-bit" — never packed 3-byte samples, which many
-/// drivers reject and whose WAVEFORMATEX form is ambiguous.
+/// "24-bit" is two formats to a driver: 24 valid bits in a 32-bit container
+/// (`I24`), which HD Audio drivers list, and three packed bytes (`I24Packed`),
+/// which is all that many USB ones do. Neither implies the other, so each is
+/// its own candidate.
 fn wave_format_for(format: StreamFormat) -> WaveFormat {
     let (store_bits, valid_bits) = match format.format {
         SampleFormat::I16 => (16, 16),
         SampleFormat::I24 => (32, 24),
+        SampleFormat::I24Packed => (24, 24),
         SampleFormat::I32 | SampleFormat::F32 => (32, 32),
     };
     WaveFormat::new(
@@ -276,6 +281,35 @@ fn wave_format_for(format: StreamFormat) -> WaveFormat {
         format.channels as usize,
         None,
     )
+}
+
+/// The calling thread's place in the multimedia scheduler, given back on drop.
+///
+/// Without it the render thread competes with every other thread on the
+/// machine at normal priority, and a busy moment longer than the device period
+/// is heard as a dropout.
+struct ProAudioPriority(windows::Win32::Foundation::HANDLE);
+
+impl ProAudioPriority {
+    /// `None` when Windows refuses, which costs headroom and not the stream.
+    fn claim() -> Option<Self> {
+        let mut task = 0u32;
+        // SAFETY: a static, terminated string and a local the call writes to.
+        let claimed =
+            unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &raw mut task) };
+        claimed
+            .map(Self)
+            .map_err(|e| tracing::warn!(error = %e, "no real-time priority for the render thread"))
+            .ok()
+    }
+}
+
+impl Drop for ProAudioPriority {
+    fn drop(&mut self) {
+        // SAFETY: the handle is from the claim above, on this same thread: the
+        // guard is a local of the thread's main function.
+        let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
+    }
 }
 
 /// Everything the render loop needs, created on the render thread.
@@ -348,6 +382,8 @@ fn render_main(
     let StartedStream { client, render, event, .. } = started;
     let mut consumer = source;
     let mut playing = false;
+    // Claimed before the loop, which must not make calls like this one.
+    let _priority = ProAudioPriority::claim();
 
     loop {
         match ctrl_rx.try_recv() {
@@ -510,6 +546,11 @@ mod tests {
         assert_eq!(i24.get_validbitspersample(), 24);
         assert_eq!(i24.get_blockalign(), 8, "2 channels x 4 bytes");
 
+        let packed = wave_format_for(StreamFormat::new(96_000, 2, SampleFormat::I24Packed));
+        assert_eq!(packed.get_bitspersample(), 24);
+        assert_eq!(packed.get_validbitspersample(), 24);
+        assert_eq!(packed.get_blockalign(), 6, "2 channels x 3 bytes");
+
         let i32 = wave_format_for(StreamFormat::new(48_000, 2, SampleFormat::I32));
         assert_eq!(i32.get_validbitspersample(), 32);
         assert!(matches!(i32.get_subformat(), Ok(SampleType::Int)));
@@ -544,7 +585,9 @@ mod tests {
         let device = enumerator.get_default_device(Direction::Render).expect("default device");
         let client = device.get_iaudioclient().expect("audio client");
         for rate in [44_100, 48_000, 96_000, 192_000] {
-            for format in [SampleFormat::I16, SampleFormat::I24, SampleFormat::I32] {
+            for format in
+                [SampleFormat::I16, SampleFormat::I24, SampleFormat::I24Packed, SampleFormat::I32]
+            {
                 let candidate = StreamFormat::new(rate, 2, format);
                 let ok =
                     client.is_supported_exclusive_with_quirks(&wave_format_for(candidate)).is_ok();

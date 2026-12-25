@@ -29,9 +29,20 @@
     /** With `glide`: take the full width on offer rather than the least the
      *  labels need. */
     fill?: boolean;
+    /** Shows the choice without offering it, for one that something else has
+     *  made for now. */
+    disabled?: boolean;
   }
 
-  let { value, options, onChange, label, glide = false, fill = false }: Props = $props();
+  let {
+    value,
+    options,
+    onChange,
+    label,
+    glide = false,
+    fill = false,
+    disabled = false
+  }: Props = $props();
 
   let group: HTMLDivElement;
 
@@ -67,6 +78,7 @@
   class:fill
   role="radiogroup"
   aria-label={label}
+  aria-disabled={disabled}
   style:--n={options.length}
   style:--i={index}
 >
@@ -80,6 +92,7 @@
       class="segment"
       class:on={option.value === value}
       aria-checked={option.value === value}
+      {disabled}
       tabindex={option.value === value || (index < 0 && i === 0) ? 0 : -1}
       onclick={() => onChange(option.value)}
       onkeydown={onKeyDown}
@@ -116,6 +129,11 @@
       background var(--t-fast) var(--ease-out),
       color var(--t-fast) var(--ease-out),
       scale var(--t-fast) var(--ease-spring);
+  }
+
+  .segment:disabled {
+    opacity: 0.5;
+    pointer-events: none;
   }
 
   .segment:hover:not(.on) {

@@ -36,13 +36,14 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 use super::decoder::{DecodeError, DecodedBlock, Decoder, SourceSpec};
+use super::dither::Dither;
 use super::dsp::crossfade::Fade;
 use super::dsp::replaygain::ReplayGain;
 use super::dsp::{DspChain, DspConfig};
 use super::meter::{Meter, Peak};
 use super::output::{
-    encode_f32_into, encode_i32_into, i32_to_f32, smallest_format_for_bits, AudioSink,
-    SampleFormat, StreamFormat,
+    device_level, encode_f32_into, encode_i32_into, i32_to_f32, smallest_format_for_bits,
+    AudioSink, DeviceLevel, LevelSource, SampleFormat, StreamFormat,
 };
 use super::resample::WindowedSincResampler;
 use super::ring::{self, Producer};
@@ -69,6 +70,10 @@ const IDLE_TICK: Duration = Duration::from_millis(100);
 
 /// How often a stream's progress is published. It is a bar filling up.
 const STREAM_STATUS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often the device's own volume is read in bit-perfect mode, so that the
+/// slider follows the volume keys.
+const LEVEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// How long the engine goes on keeping waveform history after the last request
 /// for one. Requests come once a frame while a visualiser is on screen, and
@@ -165,6 +170,9 @@ pub struct EngineSnapshot {
     /// Set by the engine only, never inferred by the UI. Always false in
     /// shared mode; the exclusive backend is what can set it true.
     pub bit_perfect: bool,
+    /// Everything that keeps `bit_perfect` from being true, by the names in
+    /// [`Blockers`]. Empty when it is true, and when nothing is loaded.
+    pub bit_perfect_blockers: Vec<&'static str>,
     /// Rate the device was actually opened at, 0 when nothing is open.
     pub device_rate: u32,
     /// Significant bits the device was opened at, 0 when nothing is open.
@@ -202,6 +210,14 @@ pub struct EngineSnapshot {
     /// Set while the track is a stream, `None` for a file.
     pub stream: Option<StreamStatus>,
     pub track: Option<TrackSnapshot>,
+    /// How many times the engine has moved on to the track it was told comes
+    /// next, since launch. Wraps. The path cannot say this when a song
+    /// follows itself, and a position that jumped back may be a seek.
+    pub advances: u32,
+    /// Stopped because [`EngineCommand::Stop`] said so, not because the track
+    /// ran out. For the state pump: the two look the same otherwise.
+    #[serde(skip)]
+    pub stopped_by_request: bool,
 }
 
 /// Which output device/mode to open on the next stream start.
@@ -218,9 +234,18 @@ pub struct OutputConfig {
     /// Exclusive-mode device period in milliseconds. Clamped to the range
     /// the settings UI offers.
     pub buffer_ms: u32,
+    /// Meet every condition of the bit-perfect claim that is the player's to
+    /// meet: exclusive output, a bypassed chain, no crossfade, and the level
+    /// set on the device instead of in the samples.
+    pub bit_perfect: bool,
 }
 
 impl OutputConfig {
+    /// Whether exclusive output is to be tried first.
+    fn wants_exclusive(&self) -> bool {
+        self.exclusive || self.bit_perfect
+    }
+
     /// Clamp the buffer period to the offered range (`5..=1000` ms, the
     /// same bounds the exclusive backend enforces).
     pub fn sanitized(mut self) -> Self {
@@ -231,7 +256,7 @@ impl OutputConfig {
 
 impl Default for OutputConfig {
     fn default() -> Self {
-        Self { device_id: None, exclusive: false, buffer_ms: 20 }
+        Self { device_id: None, exclusive: false, buffer_ms: 20, bit_perfect: false }
     }
 }
 
@@ -278,18 +303,80 @@ pub enum EngineCommand {
     Shutdown,
 }
 
+/// What stands between the current stream and the bit-perfect claim.
+///
+/// A set of reasons rather than a verdict, and the claim is that the set is
+/// empty: the badge and its explanation are one value and cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Blockers(u32);
+
+impl Blockers {
+    /// Lossy, or lossless in floating point: no integers to pass through.
+    const LOSSY_SOURCE: Self = Self(1);
+    /// Shared output, because nobody asked for exclusive.
+    const EXCLUSIVE_OFF: Self = Self(1 << 1);
+    /// Shared output, because the device refused exclusive for this track.
+    const EXCLUSIVE_REFUSED: Self = Self(1 << 2);
+    /// The level is applied to the samples.
+    const VOLUME: Self = Self(1 << 3);
+    const DSP: Self = Self(1 << 4);
+    const REPLAY_GAIN: Self = Self(1 << 5);
+    const CROSSFADE: Self = Self(1 << 6);
+    const RATE: Self = Self(1 << 7);
+    const DEPTH: Self = Self(1 << 8);
+    const CHANNELS: Self = Self(1 << 9);
+
+    /// Not a reason: there is no stream to have reasons about.
+    const NOTHING_LOADED: Self = Self(1 << 31);
+
+    const NAMES: [(Self, &'static str); 10] = [
+        (Self::LOSSY_SOURCE, "lossy_source"),
+        (Self::EXCLUSIVE_OFF, "exclusive_off"),
+        (Self::EXCLUSIVE_REFUSED, "exclusive_refused"),
+        (Self::VOLUME, "volume"),
+        (Self::DSP, "dsp"),
+        (Self::REPLAY_GAIN, "replay_gain"),
+        (Self::CROSSFADE, "crossfade"),
+        (Self::RATE, "rate"),
+        (Self::DEPTH, "depth"),
+        (Self::CHANNELS, "channels"),
+    ];
+
+    fn add_if(&mut self, blocked: bool, reason: Self) {
+        if blocked {
+            self.0 |= reason.0;
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn names(self) -> Vec<&'static str> {
+        let present = Self::NAMES.iter().filter(|(reason, _)| self.0 & reason.0 != 0);
+        present.map(|(_, name)| *name).collect()
+    }
+}
+
 /// State the engine thread publishes and the sampler reads.
 ///
 /// Scalars are atomics so the sampler never blocks the engine. `track` is
 /// behind a mutex because it is a few `String`s that change once per track —
 /// and it is read on the command thread, never on the output callback, where a
 /// lock would be a defect.
+/// See [`SharedState::state`].
+const BY_REQUEST: u8 = 0x80;
+
 struct SharedState {
+    /// A [`PlayState`], with [`BY_REQUEST`] set on a stop that was asked for.
+    /// One byte for both, so a stop is never seen without its reason, and any
+    /// later state replaces the reason along with the stop.
     state: AtomicU8,
     position_ms: AtomicU64,
     duration_ms: AtomicU64,
     volume_milli: AtomicU32,
-    bit_perfect: AtomicBool,
+    /// The [`Blockers`] of the current stream.
+    blockers: AtomicU32,
     device_rate: AtomicU32,
     device_bits: AtomicU32,
     exclusive: AtomicBool,
@@ -311,6 +398,10 @@ struct SharedState {
     waveform: Mutex<WaveformSlot>,
     stream: Mutex<Option<StreamStatus>>,
     track: Mutex<Option<TrackSnapshot>>,
+    /// See [`EngineSnapshot::advances`]. Raised before the new track is
+    /// published and read after it, so no snapshot shows a track the engine
+    /// advanced to without also counting the advance.
+    advances: AtomicU32,
 }
 
 #[derive(Default)]
@@ -330,9 +421,9 @@ impl SharedState {
             // Three quarters, matching the engine's own starting level
             // below. Note that this alone means playback is not bit-perfect
             // until the user turns it up: scaling samples is scaling samples,
-            // and `bit_perfect_active` says so.
+            // and `bit_perfect_blockers` says so.
             volume_milli: AtomicU32::new(750),
-            bit_perfect: AtomicBool::new(false),
+            blockers: AtomicU32::new(Blockers::NOTHING_LOADED.0),
             device_rate: AtomicU32::new(0),
             device_bits: AtomicU32::new(0),
             exclusive: AtomicBool::new(false),
@@ -342,6 +433,7 @@ impl SharedState {
             waveform: Mutex::new(WaveformSlot::default()),
             stream: Mutex::new(None),
             track: Mutex::new(None),
+            advances: AtomicU32::new(0),
         }
     }
 
@@ -357,12 +449,18 @@ impl SharedState {
     }
 
     fn snapshot(&self) -> EngineSnapshot {
+        // Before `advances`; the order is the guarantee its field describes.
+        let track = self.track.lock().clone();
+        let state = self.state.load(Ordering::Relaxed);
+        let blockers = Blockers(self.blockers.load(Ordering::Relaxed));
         EngineSnapshot {
-            state: PlayState::from_u8(self.state.load(Ordering::Relaxed)),
+            state: PlayState::from_u8(state & !BY_REQUEST),
+            stopped_by_request: state & BY_REQUEST != 0,
             position: self.position_ms.load(Ordering::Relaxed) as f64 / 1000.0,
             duration: self.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0,
             volume: self.volume_milli.load(Ordering::Relaxed) as f32 / 1000.0,
-            bit_perfect: self.bit_perfect.load(Ordering::Relaxed),
+            bit_perfect: blockers.is_empty(),
+            bit_perfect_blockers: blockers.names(),
             device_rate: self.device_rate.load(Ordering::Relaxed),
             device_bits: self.device_bits.load(Ordering::Relaxed),
             exclusive: self.exclusive.load(Ordering::Relaxed),
@@ -377,7 +475,8 @@ impl SharedState {
             },
             peak: [0, 1].map(|side| f32::from_bits(self.peak[side].load(Ordering::Relaxed))),
             stream: self.stream.lock().clone(),
-            track: self.track.lock().clone(),
+            track,
+            advances: self.advances.load(Ordering::Acquire),
         }
     }
 }
@@ -395,13 +494,14 @@ impl Engine {
     /// The output device is opened lazily, on the first `Load`, so launching
     /// with no audio hardware is not an error.
     pub fn spawn(device_id: Option<String>) -> Self {
-        Self::spawn_inner(OutputConfig { device_id, ..OutputConfig::default() }, None, None)
+        let config = OutputConfig { device_id, ..OutputConfig::default() };
+        Self::spawn_inner(config, None, None, device_level)
     }
 
     /// Start the engine thread with an explicit output configuration, and the
     /// way to open the streams it will be asked to play.
     pub fn spawn_with_output(config: OutputConfig, streams: Arc<dyn StreamOpener>) -> Self {
-        Self::spawn_inner(config.sanitized(), None, Some(streams))
+        Self::spawn_inner(config.sanitized(), None, Some(streams), device_level)
     }
 
     /// Test-only: start an engine whose sink is a [`FileSink`](super::output::file::FileSink)
@@ -409,7 +509,7 @@ impl Engine {
     /// compare the samples — the null test.
     #[cfg(test)]
     pub(crate) fn spawn_with_file_sink(path: PathBuf) -> Self {
-        Self::spawn_inner(OutputConfig::default(), Some(path), None)
+        Self::spawn_rendering(OutputConfig::default(), path, false, |_| None)
     }
 
     /// [`spawn_with_file_sink`](Self::spawn_with_file_sink) that can also play
@@ -419,13 +519,27 @@ impl Engine {
         path: PathBuf,
         streams: Arc<dyn StreamOpener>,
     ) -> Self {
-        Self::spawn_inner(OutputConfig::default(), Some(path), Some(streams))
+        let sink = FileSinkSetup { path, packed: false };
+        Self::spawn_inner(OutputConfig::default(), Some(sink), Some(streams), |_| None)
+    }
+
+    /// [`spawn_with_file_sink`](Self::spawn_with_file_sink) with a say in the
+    /// configuration, the 24-bit layout and the device's volume control.
+    #[cfg(test)]
+    fn spawn_rendering(
+        config: OutputConfig,
+        path: PathBuf,
+        packed: bool,
+        levels: LevelSource,
+    ) -> Self {
+        Self::spawn_inner(config, Some(FileSinkSetup { path, packed }), None, levels)
     }
 
     fn spawn_inner(
         config: OutputConfig,
-        file_sink_path: Option<PathBuf>,
+        file_sink: Option<FileSinkSetup>,
         streams: Option<Arc<dyn StreamOpener>>,
+        levels: LevelSource,
     ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let shared = Arc::new(SharedState::new());
@@ -433,8 +547,9 @@ impl Engine {
         let worker = WorkerSetup {
             shared: Arc::clone(&shared),
             config,
-            file_sink_path,
+            file_sink,
             streams,
+            levels,
             tx: tx.clone(),
         };
         let thread = std::thread::Builder::new()
@@ -488,12 +603,19 @@ impl Drop for Engine {
     }
 }
 
+/// Render to a file instead of a device. Tests only; `None` in production.
+struct FileSinkSetup {
+    path: PathBuf,
+    packed: bool,
+}
+
 /// What the engine thread is started with.
 struct WorkerSetup {
     shared: Arc<SharedState>,
     config: OutputConfig,
-    file_sink_path: Option<PathBuf>,
+    file_sink: Option<FileSinkSetup>,
     streams: Option<Arc<dyn StreamOpener>>,
+    levels: LevelSource,
     /// For the engine's own workers to answer on.
     tx: Sender<EngineCommand>,
 }
@@ -521,8 +643,9 @@ struct Worker {
     shared: Arc<SharedState>,
     config: OutputConfig,
     /// Test-only sink override; `None` in production.
-    file_sink_path: Option<PathBuf>,
+    file_sink: Option<FileSinkSetup>,
     streams: Option<Arc<dyn StreamOpener>>,
+    levels: LevelSource,
     tx: Sender<EngineCommand>,
 
     /// Number of the last request handed to a worker thread.
@@ -553,6 +676,13 @@ struct Worker {
     current_path: PathBuf,
     resampler: Option<WindowedSincResampler>,
     device_format: Option<StreamFormat>,
+    /// What was asked for when the stream was opened. The device may have
+    /// answered with something else, and will again for the same request.
+    opened_for: Option<StreamFormat>,
+    /// Exclusive output was tried for this stream and the device said no.
+    exclusive_refused: bool,
+    /// Streams opened since launch, to tell whether a call opened one.
+    streams_opened: u64,
     /// Spec of the track being *decoded* (may be ahead of the shown track
     /// for the ring-tail's worth of audio after a gapless swap).
     source_spec: Option<SourceSpec>,
@@ -561,6 +691,9 @@ struct Worker {
     /// device. Neutral by default, and a genuine bypass while it is — see
     /// [`DspChain::is_bypass`], which the bit-perfect claim reads.
     dsp: DspChain,
+    /// The listener's settings for it, which are not always the ones in
+    /// force: see [`Worker::apply_dsp`].
+    wanted_dsp: DspConfig,
     /// The current track's ReplayGain stage: applied to this path's decoded
     /// floats immediately before `dsp`, so the chain works on the levelled
     /// signal. Owned here rather than by the chain because a crossfade's
@@ -596,6 +729,7 @@ struct Worker {
     /// stage's tail and then the next track's first block — and the
     /// encoders each clear what they are given.
     encoded: Vec<u8>,
+    dither: Dither,
     /// Frames of the track's own time that `pending` carries. Equal to its
     /// frame count unless the tempo stage is engaged, which is the whole
     /// reason it is counted separately: at 1.5x an output frame is 1.5
@@ -607,7 +741,13 @@ struct Worker {
     /// The samples themselves, kept only while a visualiser is asking.
     scope: Scope,
 
+    /// The level applied to the samples, unless the device has it: see
+    /// [`Worker::gain`].
     volume: f32,
+    /// The device's own volume control, held for as long as bit-perfect mode
+    /// is on and the device has one.
+    level: Option<Box<dyn DeviceLevel>>,
+    level_polled: Instant,
     state: PlayState,
     eof: bool,
     /// The current decoder has reached the end of its track.
@@ -634,6 +774,18 @@ struct Worker {
     boundary_pushed: Option<u64>,
     boundary_source: f64,
     pending_shown: Option<TrackSnapshot>,
+    /// The track still being heard, once decoding has moved on from it and
+    /// until the listener reaches the boundary. A seek in that time is in
+    /// this track: it is the one the seek bar on screen belongs to.
+    outgoing: Option<Outgoing>,
+}
+
+/// A track that has been decoded to its end but not heard to it.
+struct Outgoing {
+    decoder: Decoder,
+    path: PathBuf,
+    spec: SourceSpec,
+    facts: PlaybackFacts,
 }
 
 /// A stream a worker is opening.
@@ -709,12 +861,16 @@ struct Crossfade {
 
 impl Worker {
     fn new(setup: WorkerSetup) -> Self {
-        let WorkerSetup { shared, config, file_sink_path, streams, tx } = setup;
-        Self {
+        let WorkerSetup { shared, config, file_sink, streams, levels, tx } = setup;
+        // Only read, not lowered to match a digital level as it is when the
+        // mode is switched on: it stands where this mode last left it.
+        let level = if config.bit_perfect { levels(config.device_id.as_deref()) } else { None };
+        let mut worker = Self {
             shared,
             config,
-            file_sink_path,
+            file_sink,
             streams,
+            levels,
             tx,
             ticket: 0,
             opening: None,
@@ -733,8 +889,12 @@ impl Worker {
             current_path: PathBuf::new(),
             resampler: None,
             device_format: None,
+            opened_for: None,
+            exclusive_refused: false,
+            streams_opened: 0,
             source_spec: None,
             dsp: DspChain::new(),
+            wanted_dsp: DspConfig::default(),
             replay_gain: ReplayGain::new(),
             facts: PlaybackFacts::default(),
             next_facts: PlaybackFacts::default(),
@@ -746,10 +906,13 @@ impl Worker {
             pending: Vec::new(),
             pending_at: 0,
             encoded: Vec::new(),
+            dither: Dither::default(),
             pending_source_frames: 0.0,
             meter: Meter::new(),
             scope: Scope::default(),
             volume: 0.75,
+            level,
+            level_polled: Instant::now(),
             state: PlayState::Stopped,
             eof: false,
             decoder_eof: false,
@@ -760,7 +923,11 @@ impl Worker {
             boundary_pushed: None,
             boundary_source: 0.0,
             pending_shown: None,
-        }
+            outgoing: None,
+        };
+        worker.apply_dsp();
+        worker.publish_volume();
+        worker
     }
 
     fn is_active(&self) -> bool {
@@ -784,7 +951,9 @@ impl Worker {
             },
             EngineCommand::Stop => {
                 self.unload();
-                self.set_state(PlayState::Stopped);
+                self.state = PlayState::Stopped;
+                let stopped = PlayState::Stopped.as_u8() | BY_REQUEST;
+                self.shared.state.store(stopped, Ordering::Relaxed);
             }
             EngineCommand::Seek(seconds) => self.seek(seconds),
             EngineCommand::SetOutput(config) => self.set_output(config),
@@ -795,8 +964,12 @@ impl Worker {
                 self.sought(ticket, *decoder, result);
             }
             EngineCommand::SetVolume(v) => {
-                self.volume = v.clamp(0.0, 1.0);
-                self.shared.volume_milli.store((self.volume * 1000.0) as u32, Ordering::Relaxed);
+                let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { return };
+                match self.level.as_mut() {
+                    Some(level) => level.set_level(v),
+                    None => self.volume = v,
+                }
+                self.store_volume(v);
                 self.publish_bit_perfect();
             }
             EngineCommand::Shutdown => {}
@@ -847,7 +1020,7 @@ impl Worker {
             device_rate = negotiated.sample_rate,
             device_channels = negotiated.channels,
             device_bits = negotiated.format.bits(),
-            exclusive = self.config.exclusive,
+            exclusive = self.sink.as_ref().is_some_and(|s| s.is_exclusive()),
             "opened output"
         );
 
@@ -1089,11 +1262,14 @@ impl Worker {
         self.sink = None;
         self.producer = None;
         self.decoder = None;
+        self.outgoing = None;
         self.next_decoder = None;
         self.next_path = None;
         self.current_path.clear();
         self.resampler = None;
         self.device_format = None;
+        self.opened_for = None;
+        self.exclusive_refused = false;
         self.source_spec = None;
         self.pending.clear();
         self.pending_at = 0;
@@ -1124,7 +1300,7 @@ impl Worker {
         self.shared.device_bits.store(0, Ordering::Relaxed);
         self.shared.exclusive.store(false, Ordering::Relaxed);
         *self.shared.device_name.lock() = None;
-        self.shared.bit_perfect.store(false, Ordering::Relaxed);
+        self.publish_bit_perfect();
     }
 
     fn resume(&mut self) {
@@ -1170,6 +1346,33 @@ impl Worker {
     }
 
     fn seek(&mut self, seconds: f64) {
+        if let Some(mut outgoing) = self.outgoing.take() {
+            let feed = outgoing.decoder.feed().filter(|feed| !feed.is_complete());
+            let arriving = feed.is_some();
+            if feed.is_some_and(|feed| !feed.can_seek()) {
+                tracing::debug!("this stream cannot be sought in until all of it is here");
+                self.outgoing = Some(outgoing);
+                return;
+            }
+            // Sought before anything is given up: if it fails, the next track
+            // is still there to be played.
+            if !arriving {
+                match outgoing.decoder.seek(seconds) {
+                    Ok(reached) => {
+                        self.step_back_to(outgoing);
+                        self.land(reached);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "seek failed");
+                        self.outgoing = Some(outgoing);
+                    }
+                }
+                return;
+            }
+            // Still arriving: a worker seeks it, below, like any other stream.
+            self.step_back_to(outgoing);
+        }
+
         if let Some(away) = self.away.as_mut() {
             // One worker has the decoder. It is told to give up, and this is
             // where the decoder goes when it is back.
@@ -1210,6 +1413,47 @@ impl Worker {
         }
     }
 
+    /// Hold on to the current track, whose decoder is about to be replaced by
+    /// the next one's, until the listener has heard the end of it.
+    fn keep_outgoing(&mut self) {
+        if self.outgoing.is_some() {
+            // Two boundaries inside one ring: the older track is the one
+            // being heard.
+            return;
+        }
+        let (Some(decoder), Some(spec)) = (self.decoder.take(), self.source_spec.clone()) else {
+            return;
+        };
+        let path = self.current_path.clone();
+        self.outgoing = Some(Outgoing { decoder, path, spec, facts: self.facts });
+    }
+
+    /// Make the track still being heard the current one again, and name the
+    /// one decoding had moved on to as what follows it. What is buffered is
+    /// the caller's to drop.
+    fn step_back_to(&mut self, outgoing: Outgoing) {
+        let incoming = std::mem::replace(&mut self.current_path, outgoing.path);
+        self.decoder = Some(outgoing.decoder);
+        self.source_spec = Some(outgoing.spec);
+        self.facts = outgoing.facts;
+        if let Some(away) = self.away.take() {
+            away.cancel.store(true, Ordering::Relaxed);
+        }
+        self.starved = false;
+        self.holding = false;
+        self.boundary_pushed = None;
+        self.pending_shown = None;
+        self.crossfade = None;
+        self.carry.clear();
+        // A hint that came in the meantime was given for the track on screen,
+        // so it already says what follows this one.
+        let named =
+            self.next_path.is_some() || self.next_wanted.is_some() || self.opening_next.is_some();
+        if !named {
+            self.set_next(Some(incoming));
+        }
+    }
+
     /// Carry on from `reached`, where the decoder has just been put.
     fn land(&mut self, reached: f64) {
         // Everything buffered is from before the jump, and the ring has no
@@ -1240,7 +1484,11 @@ impl Worker {
         self.shown_track_start_source = 0.0;
         self.boundary_pushed = None;
         self.boundary_source = 0.0;
-        self.pending_shown = None;
+        if self.pending_shown.take().is_some() {
+            // The decoder had already moved on, and the listener has now
+            // been taken to the next track without hearing the boundary.
+            self.shared.advances.fetch_add(1, Ordering::Release);
+        }
         self.crossfade = None;
         self.carry.clear();
         self.decoder_eof = false;
@@ -1278,6 +1526,7 @@ impl Worker {
             return;
         }
 
+        self.poll_level();
         self.renew_waveform();
         if self.stream_published.elapsed() >= STREAM_STATUS_INTERVAL {
             self.publish_stream();
@@ -1289,6 +1538,12 @@ impl Worker {
         self.fill_ring();
         self.publish_shown_track();
         self.publish_position();
+        // A filter switched off is in the path until it has ramped to flat,
+        // which is after the command that switched it off. Not while the
+        // listener is still in the track before the one being decoded.
+        if self.boundary_pushed.is_none() {
+            self.publish_bit_perfect();
+        }
         if let Some(peak) = self.meter.heard(self.heard_total_frames(), Instant::now()) {
             self.shared.raise_peak(peak);
         }
@@ -1319,6 +1574,7 @@ impl Worker {
             // like any other, and what its worker has fetched is still there.
             let late = self.opening_next.as_ref().map(|next| next.path.clone());
             if let Some(path) = late.or_else(|| self.next_wanted.take()) {
+                self.shared.advances.fetch_add(1, Ordering::Release);
                 self.unload();
                 self.open_stream(&path, true, 0.0);
                 return;
@@ -1465,11 +1721,17 @@ impl Worker {
             // Drain whatever is already staged before decoding more.
             if self.pending_at < self.pending.len() {
                 let Some(producer) = self.producer.as_mut() else { return };
-                let written = producer.write(&self.pending[self.pending_at..]);
+                // Whole frames only. The ring's size is a power of two, which
+                // packed 24-bit frames do not divide: filled to the brim it
+                // would end inside one, and an underrun there would leave every
+                // sample after it out of step, which is loud noise.
+                let frame_bytes = self.device_format.map_or(1, |f| f.frame_bytes().max(1));
+                let room = producer.free() / frame_bytes * frame_bytes;
+                let end = self.pending.len().min(self.pending_at + room);
+                let written = producer.write(&self.pending[self.pending_at..end]);
                 self.pending_at += written;
 
-                if let Some(fmt) = self.device_format {
-                    let frame_bytes = fmt.frame_bytes().max(1);
+                if self.device_format.is_some() {
                     self.pushed += (written / frame_bytes) as u64;
                     // The track's own time moves with it, in proportion to
                     // how much of the staged block went in: `pending` is
@@ -1570,6 +1832,7 @@ impl Worker {
                 return false;
             }
 
+            let gain = self.gain();
             let Some(decoder) = self.decoder.as_mut() else { return false };
 
             let block = match decoder.next_block() {
@@ -1606,7 +1869,7 @@ impl Worker {
                 && fmt.format.is_integer()
                 && fmt.sample_rate == spec.sample_rate
                 && fmt.channels == spec.channels
-                && self.volume == 1.0
+                && gain == 1.0
                 && self.dsp.is_bypass()
                 && self.replay_gain.is_bypass()
                 && self.crossfade.is_none()
@@ -1707,14 +1970,15 @@ impl Worker {
         self.scope.record_f32(self.staged_frames(fmt), floats);
 
         // Level last, so it applies to exactly what reaches the device.
-        if self.volume != 1.0 {
+        let gain = self.gain();
+        if gain != 1.0 {
             for sample in floats.iter_mut() {
-                *sample *= self.volume;
+                *sample *= gain;
             }
         }
 
         self.meter.measure_f32(self.staged_frames(fmt), floats);
-        encode_f32_into(floats, fmt.format, &mut self.encoded);
+        encode_f32_into(floats, fmt.format, &mut self.dither, &mut self.encoded);
         self.pending.extend_from_slice(&self.encoded);
     }
 
@@ -1739,13 +2003,14 @@ impl Worker {
             // every stage after it, the tempo tail's own walk included.
             self.replay_gain.process(&mut tail);
             self.scope.record_f32(self.staged_frames(fmt), &tail);
-            if self.volume != 1.0 {
+            let gain = self.gain();
+            if gain != 1.0 {
                 for sample in tail.iter_mut() {
-                    *sample *= self.volume;
+                    *sample *= gain;
                 }
             }
             self.meter.measure_f32(self.staged_frames(fmt), &tail);
-            encode_f32_into(&tail, fmt.format, &mut self.encoded);
+            encode_f32_into(&tail, fmt.format, &mut self.dither, &mut self.encoded);
             self.pending.extend_from_slice(&self.encoded);
         }
         tail.clear();
@@ -1795,13 +2060,12 @@ impl Worker {
             return;
         }
 
-        // A crossfade needs both tracks on one device clock, for the same
-        // reason the gapless swap does: an exclusive stream cannot change
-        // rate under a playing buffer, and these two have to be added
-        // together inside one. A next track at another rate takes the
-        // format-switch path instead — a gap, but the right audio.
-        let next_rate = self.next_decoder.as_ref().map_or(0, |d| d.spec().sample_rate);
-        if !can_continue_same_stream(fmt, next_rate) {
+        // A crossfade needs both tracks on one stream, for the same reason
+        // the gapless swap does: an exclusive stream cannot change its format
+        // under a playing buffer, and these two have to be added together
+        // inside one. A next track that needs another takes the format-switch
+        // path instead — a gap, but the right audio.
+        if !self.next_decoder.as_ref().is_some_and(|next| self.stream_suits(next.spec())) {
             return;
         }
 
@@ -1920,6 +2184,7 @@ impl Worker {
 
         tracing::debug!(path = %crossfade.path.display(), "crossfade finished");
 
+        self.keep_outgoing();
         self.current_path = crossfade.path;
         self.source_spec = Some(crossfade.spec);
         self.decoder = Some(crossfade.decoder);
@@ -2033,7 +2298,9 @@ impl Worker {
             self.shown_track_start_source = self.boundary_source;
             self.base_seconds = 0.0;
             self.boundary_pushed = None;
+            self.outgoing = None;
             self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
+            self.shared.advances.fetch_add(1, Ordering::Release);
             *self.shared.track.lock() = Some(track);
             self.publish_bit_perfect();
         } else {
@@ -2041,33 +2308,125 @@ impl Worker {
         }
     }
 
-    /// Recompute the bit-perfect claim from the three conditions (see
-    /// [`bit_perfect_active`]). Shared mode fails the first unconditionally.
+    /// Work out again what stands between this stream and the bit-perfect
+    /// claim (see [`bit_perfect_blockers`]).
     fn publish_bit_perfect(&self) {
-        let capable = self.sink.as_ref().is_some_and(|s| s.can_be_bit_perfect());
-        let resampler_bypass = self.resampler.as_ref().is_some_and(|r| r.is_bypass());
-        // A crossfade is two tracks added together, which is processing by
-        // any definition — so the claim comes off for the length of the
-        // transition and goes back on by itself when it ends.
-        // ReplayGain's bypass joins the chain's: a settled-at-unity stage over
-        // an untagged file is a genuine bypass, but a stage walking towards a
-        // tagged gain — or settled on one — is scaling samples, and the claim
-        // must wait for it either way.
-        let dsp_bypass =
-            self.dsp.is_bypass() && self.replay_gain.is_bypass() && self.crossfade.is_none();
-        let active = match &self.source_spec {
-            Some(spec) => bit_perfect_active(
-                capable,
+        let blockers = match (&self.source_spec, self.device_format) {
+            (Some(spec), Some(device)) => bit_perfect_blockers(&StreamFacts {
                 spec,
-                self.device_format,
-                self.volume,
-                resampler_bypass,
-                dsp_bypass,
-            ),
-            None => false,
+                device,
+                capable: self.sink.as_ref().is_some_and(|s| s.can_be_bit_perfect()),
+                exclusive_refused: self.exclusive_refused,
+                gain: self.gain(),
+                dsp_bypass: self.dsp.is_bypass(),
+                // Settled at unity over an untagged file is a genuine bypass.
+                // Walking towards a tagged gain, or settled on one, is not.
+                replay_gain_bypass: self.replay_gain.is_bypass(),
+                // Two tracks added together, for the length of the transition.
+                crossfading: self.crossfade.is_some(),
+            }),
+            _ => Blockers::NOTHING_LOADED,
         };
+        self.shared.blockers.store(blockers.0, Ordering::Relaxed);
+    }
 
-        self.shared.bit_perfect.store(active, Ordering::Relaxed);
+    /// What the samples are multiplied by: nothing, while the device's own
+    /// control has the level.
+    fn gain(&self) -> f32 {
+        if self.config.bit_perfect && self.level.is_some() {
+            1.0
+        } else {
+            self.volume
+        }
+    }
+
+    fn store_volume(&self, volume: f32) {
+        self.shared.volume_milli.store((volume * 1000.0).round() as u32, Ordering::Relaxed);
+    }
+
+    /// Report the level in force, wherever it is applied.
+    fn publish_volume(&self) {
+        let device = self.level.as_ref().and_then(|level| level.level());
+        self.store_volume(device.unwrap_or(self.volume));
+    }
+
+    /// Follow the volume keys, which turn the same control as the slider.
+    fn poll_level(&mut self) {
+        if self.level.is_none() || self.level_polled.elapsed() < LEVEL_POLL_INTERVAL {
+            return;
+        }
+        self.level_polled = Instant::now();
+        if self.level.as_ref().is_some_and(|level| level.level().is_none()) {
+            tracing::info!("the output device's volume control has gone");
+            self.level = None;
+            self.publish_bit_perfect();
+        }
+        self.publish_volume();
+    }
+
+    /// Hand the level over to the device that is being played on, in
+    /// bit-perfect mode.
+    ///
+    /// Whatever the samples were being turned down by, the device is turned
+    /// down by instead. Without that, full-level samples would arrive at a
+    /// device that was set for quieter ones.
+    fn hand_level_to(&mut self, device_id: Option<&str>) {
+        let found = (self.levels)(device_id);
+        let held = self.level.as_ref().map(|level| level.id());
+        if found.is_some() && held == found.as_ref().map(|level| level.id()) {
+            return;
+        }
+        if let Some(mut old) = self.level.take() {
+            if self.volume > 0.0 {
+                old.shift_db(-gain_db(self.volume));
+            }
+        }
+        if let Some(mut new) = found {
+            if self.volume > 0.0 {
+                new.shift_db(gain_db(self.volume));
+            } else {
+                new.set_level(0.0);
+            }
+            self.level = Some(new);
+        }
+        self.publish_volume();
+    }
+
+    /// Take the level back from the device, at the end of bit-perfect mode.
+    ///
+    /// `raise` turns the device back up by what the samples are now turned
+    /// down by. It is false while full-level samples may still be on their way
+    /// there, and then the samples stay at full level and the device where it
+    /// is: the same loudness, and never a moment of both.
+    fn take_level_back(&mut self, raise: bool) {
+        let Some(mut level) = self.level.take() else { return };
+        if raise && self.volume > 0.0 {
+            level.shift_db(-gain_db(self.volume));
+        } else {
+            self.volume = 1.0;
+        }
+    }
+
+    /// Put the listener's DSP settings in force, or none of them in
+    /// bit-perfect mode.
+    fn apply_dsp(&mut self) {
+        let mut config = self.wanted_dsp;
+        if self.config.bit_perfect {
+            config.enabled = false;
+            // Not in the chain, so its switch does not reach this one.
+            config.crossfade_ms = 0;
+        }
+        self.dsp.set_config(config);
+    }
+
+    /// Whether `next` can follow on the stream that is open.
+    fn stream_suits(&self, next: &SourceSpec) -> bool {
+        match (self.device_format, self.opened_for) {
+            (Some(device), Some(opened_for)) => {
+                can_continue_same_stream(device, opened_for, next, &self.config)
+            }
+            _ => false,
+        }
     }
 
     /// Apply new DSP settings.
@@ -2075,10 +2434,11 @@ impl Worker {
     /// No reopen and no flush: the chain lives inside the stream, and its
     /// filters ramp onto the new coefficients over about 20 ms, so a slider
     /// being dragged is heard moving rather than clicking its way across. The
-    /// bit-perfect claim is republished because the chain is one of the three
+    /// bit-perfect claim is republished because the chain is one of the
     /// things it rests on.
     fn set_dsp(&mut self, config: DspConfig) {
-        self.dsp.set_config(config);
+        self.wanted_dsp = config;
+        self.apply_dsp();
         // The ReplayGain target is derived from the chain's settings plus the
         // playing file's tags, so it is re-derived here rather than stored in
         // the config: the same settings mean a different gain on every track.
@@ -2115,12 +2475,31 @@ impl Worker {
     /// at the heard position (a seek to here, which now opens with the new
     /// configuration); without one, the settings apply on the next load.
     fn set_output(&mut self, config: OutputConfig) {
-        self.config = config.sanitized();
-        if self.decoder.is_none() && self.away.is_none() {
-            return;
-        }
+        // Before the settings change: the tempo is part of the answer.
         let heard = self.heard_position_seconds();
-        self.seek(heard);
+        let was_on = std::mem::replace(&mut self.config, config.sanitized()).bit_perfect;
+        let is_on = self.config.bit_perfect;
+        if is_on && !was_on {
+            let device_id = self.config.device_id.clone();
+            self.hand_level_to(device_id.as_deref());
+        }
+        if is_on != was_on {
+            self.apply_dsp();
+            self.refresh_replay_gain(false);
+        }
+
+        let opened_before = self.streams_opened;
+        if self.decoder.is_some() || self.away.is_some() {
+            self.seek(heard);
+        }
+
+        if was_on && !is_on {
+            // A stream that cannot be sought in yet has not been reopened, and
+            // what is buffered for it is still at full level.
+            self.take_level_back(!self.is_active() || self.streams_opened != opened_before);
+        }
+        self.publish_volume();
+        self.publish_bit_perfect();
     }
 
     /// Pre-open the next track's decoder so its transition — gapless or
@@ -2191,13 +2570,13 @@ impl Worker {
 
     /// Swap the pre-opened next decoder in at the current track's EOF, on
     /// the same device stream. Returns false when there is no next track
-    /// or it needs a different device clock (the format-switch path in
+    /// or it needs a different device format (the format-switch path in
     /// `pump` handles that one once the ring has drained).
     fn try_swap_to_next_same_stream(&mut self) -> bool {
         let (Some(next), Some(devfmt)) = (self.next_decoder.as_ref(), self.device_format) else {
             return false;
         };
-        if !can_continue_same_stream(devfmt, next.spec().sample_rate) {
+        if !self.stream_suits(next.spec()) {
             return false;
         }
 
@@ -2218,6 +2597,7 @@ impl Worker {
         // `pushed`, so it is added here.
         self.boundary_pushed = Some(self.staged_frames(devfmt));
         self.boundary_source = self.source_pushed;
+        self.keep_outgoing();
         // The incoming track's tags become the current ones, and its gain is
         // walked to over the usual ramp: the outgoing tail may still be
         // sounding from the ring when the new track's first block encodes.
@@ -2248,6 +2628,7 @@ impl Worker {
         let path = self.next_path.take().unwrap_or_default();
         let was_playing = matches!(self.state, PlayState::Playing | PlayState::Buffering);
 
+        self.outgoing = None;
         self.current_path = path.clone();
         self.source_spec = Some(spec.clone());
         self.decoder = Some(next);
@@ -2279,6 +2660,7 @@ impl Worker {
 
         let track = track_snapshot(&path, &spec, &self.facts, self.labels());
         self.shared.duration_ms.store((track.duration * 1000.0) as u64, Ordering::Relaxed);
+        self.shared.advances.fetch_add(1, Ordering::Release);
         *self.shared.track.lock() = Some(track);
 
         self.publish_bit_perfect();
@@ -2302,6 +2684,9 @@ impl Worker {
         }
         self.producer = None;
         self.device_format = None;
+        self.opened_for = None;
+        self.exclusive_refused = false;
+        self.dither = Dither::default();
         self.meter.reset(0, 0);
         self.scope.reset(0, 0);
         self.shared.take_peak();
@@ -2325,13 +2710,13 @@ impl Worker {
         //    and retrying shared mode against that same missing ID -- what
         //    this chain did before -- fails the load outright. The default
         //    device exists precisely for "the named one is not here".
-        let exclusive_first = self.config.exclusive && self.file_sink_path.is_none();
+        let exclusive_first = self.config.wants_exclusive() && self.file_sink.is_none();
         let mut attempts: Vec<(bool, Option<String>)> =
             vec![(exclusive_first, self.config.device_id.clone())];
         if exclusive_first {
             attempts.push((false, self.config.device_id.clone()));
         }
-        if self.config.device_id.is_some() && self.file_sink_path.is_none() {
+        if self.config.device_id.is_some() && self.file_sink.is_none() {
             attempts.push((false, None));
         }
         let attempt_count = attempts.len();
@@ -2343,10 +2728,8 @@ impl Worker {
         // failed start -- record it, fall through to the next attempt.
         let make_sink =
             |exclusive: bool, device_id: &Option<String>| -> Result<Box<dyn AudioSink>, String> {
-                if self.file_sink_path.is_some() {
-                    return Ok(Box::new(super::output::file::FileSink::new(
-                        self.file_sink_path.as_deref().expect("checked above"),
-                    )));
+                if let Some(FileSinkSetup { path, packed }) = &self.file_sink {
+                    return Ok(Box::new(super::output::file::FileSink::new(path, *packed)));
                 }
                 if exclusive {
                     #[cfg(windows)]
@@ -2406,6 +2789,12 @@ impl Worker {
                     self.sink = Some(sink);
                     self.producer = Some(producer);
                     self.device_format = Some(negotiated);
+                    self.opened_for = Some(requested);
+                    self.exclusive_refused = exclusive_first && !exclusive;
+                    self.streams_opened += 1;
+                    if self.config.bit_perfect {
+                        self.hand_level_to(device_id.as_deref());
+                    }
                     self.resampler = Some(WindowedSincResampler::new(
                         negotiated.channels,
                         spec.sample_rate,
@@ -2533,30 +2922,73 @@ impl Crossfade {
 ///
 /// An integer-native source asks for its exact depth (the exclusive backend
 /// may widen it if the device refuses, and the engine will then not call
-/// it bit-perfect). A float source asks for I32, which exclusive tries
-/// first and shared ignores (its stream is always float).
+/// it bit-perfect). A float source asks for F32, which no exclusive device is
+/// opened at: it means "no depth of its own", and is offered every integer
+/// width there is. Shared ignores all of this; its stream is always float.
 fn requested_format(spec: &SourceSpec) -> StreamFormat {
     let format = if spec.integer_native && spec.bit_depth > 0 {
         smallest_format_for_bits(spec.bit_depth)
     } else {
-        SampleFormat::I32
+        SampleFormat::F32
     };
     StreamFormat::new(spec.sample_rate, spec.channels, format)
 }
 
-/// Whether the next track can continue on the already-open device stream.
-///
-/// The device clock is the hard constraint: an exclusive stream cannot
-/// change rate mid-buffer. A float (shared) device has no such constraint
-/// because the resampler bridges rates — and it is rebuilt for the new
-/// source at the swap.
-fn can_continue_same_stream(device_format: StreamFormat, next_rate: u32) -> bool {
-    device_format.format == SampleFormat::F32 || next_rate == device_format.sample_rate
+/// A level as decibels. Only for one above zero.
+fn gain_db(gain: f32) -> f32 {
+    20.0 * gain.log10()
 }
 
-/// The bit-perfect claim, as a pure function of the engine's facts.
+/// Whether the next track can continue on the already-open device stream.
 ///
-/// Active only when **all** of these hold:
+/// An exclusive stream cannot change its rate mid-buffer, nor its depth, and a
+/// stream narrower than the track would drop the low bits of every sample. A
+/// wider one is only turned down in bit-perfect mode, which wants the track's
+/// own depth and accepts the short gap of opening another.
+///
+/// A shared stream has none of these limits: it is float, and the resampler
+/// bridges rates. But when it is only a fallback, for a track the device
+/// refused, the next track gets its own chance at exclusive output.
+fn can_continue_same_stream(
+    device: StreamFormat,
+    opened_for: StreamFormat,
+    next: &SourceSpec,
+    config: &OutputConfig,
+) -> bool {
+    let wanted = requested_format(next);
+    if wanted == opened_for {
+        return true;
+    }
+    if device.format == SampleFormat::F32 {
+        return !config.wants_exclusive();
+    }
+    if wanted.sample_rate != device.sample_rate {
+        return false;
+    }
+    let (has, needs) = (device.format.bits(), wanted.format.bits());
+    let fits = if config.bit_perfect { has == needs } else { has >= needs };
+    // A lossy track has no low bits to lose. The second is the device that
+    // answered this same request with another depth, and would again.
+    !wanted.format.is_integer() || wanted.format == opened_for.format || fits
+}
+
+/// What the bit-perfect claim is judged on.
+struct StreamFacts<'a> {
+    spec: &'a SourceSpec,
+    device: StreamFormat,
+    /// The backend hands samples over untouched. Never true of shared output.
+    capable: bool,
+    exclusive_refused: bool,
+    gain: f32,
+    dsp_bypass: bool,
+    replay_gain_bypass: bool,
+    crossfading: bool,
+}
+
+/// Everything that keeps a stream from being bit-perfect, as a pure function
+/// of the engine's facts. The claim is that there is nothing.
+///
+/// Nothing only when **all** of these hold:
 ///
 /// 1. The backend can be bit-perfect and exclusive is engaged (shared mode
 ///    traverses the Windows mixer and fails here unconditionally).
@@ -2571,25 +3003,24 @@ fn can_continue_same_stream(device_format: StreamFormat, next_rate: u32) -> bool
 /// widened depth (16-bit source on a 24-bit-only device) plays perfectly
 /// and is *not* claimed: the samples are preserved, but condition 3 is
 /// about the exact format, and the badge must not light on a technicality.
-fn bit_perfect_active(
-    capable: bool,
-    spec: &SourceSpec,
-    negotiated: Option<StreamFormat>,
-    volume: f32,
-    resampler_bypass: bool,
-    dsp_bypass: bool,
-) -> bool {
-    capable
-        && spec.integer_native
-        && volume == 1.0
-        && resampler_bypass
-        && dsp_bypass
-        && negotiated.is_some_and(|f| {
-            f.format.is_integer()
-                && f.format.bits() == spec.bit_depth
-                && f.sample_rate == spec.sample_rate
-                && f.channels == spec.channels
-        })
+fn bit_perfect_blockers(facts: &StreamFacts<'_>) -> Blockers {
+    let StreamFacts { spec, device, .. } = facts;
+    let mut blockers = Blockers::default();
+    blockers.add_if(!spec.integer_native, Blockers::LOSSY_SOURCE);
+    blockers.add_if(!facts.capable && facts.exclusive_refused, Blockers::EXCLUSIVE_REFUSED);
+    blockers.add_if(!facts.capable && !facts.exclusive_refused, Blockers::EXCLUSIVE_OFF);
+    blockers.add_if(facts.gain != 1.0, Blockers::VOLUME);
+    blockers.add_if(!facts.dsp_bypass, Blockers::DSP);
+    blockers.add_if(!facts.replay_gain_bypass, Blockers::REPLAY_GAIN);
+    blockers.add_if(facts.crossfading, Blockers::CROSSFADE);
+    blockers.add_if(device.sample_rate != spec.sample_rate, Blockers::RATE);
+    // Left out where one of the first three has already said it: the mixer's
+    // float is not a depth the track was refused, and a lossy track has none.
+    let has_depth = facts.capable && spec.integer_native;
+    let exact = device.format.is_integer() && device.format.bits() == spec.bit_depth;
+    blockers.add_if(has_depth && !exact, Blockers::DEPTH);
+    blockers.add_if(device.channels != spec.channels, Blockers::CHANNELS);
+    blockers
 }
 
 /// Channel-map and resample `src` into `chain`: the device's layout and rate,
@@ -3063,6 +3494,107 @@ mod null_and_gapless {
         );
     }
 
+    /// Decoding runs half a second ahead of what is heard, so near the end of
+    /// a track the engine is already in the next one. A seek then is still a
+    /// seek in the track on screen, and the next track still follows it whole.
+    #[test]
+    fn a_seek_near_the_end_stays_in_the_track_being_heard() {
+        for crossfade_ms in [0, 500] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (a_path, b_path) = (dir.path().join("a.wav"), dir.path().join("b.wav"));
+            let out_path = dir.path().join("rendered.wav");
+            let (a_frames, b_frames) = (44_100 * 2, 44_100);
+            write_pattern_wav(&a_path, 44_100, 2, 16, a_frames);
+            write_pattern_wav(&b_path, 44_100, 2, 16, b_frames);
+
+            let engine = Engine::spawn_with_file_sink(out_path.clone());
+            let send = |command| engine.send(command).expect("sending");
+            send(EngineCommand::SetVolume(1.0));
+            send(EngineCommand::SetDsp(DspConfig { crossfade_ms, ..DspConfig::default() }));
+            send(EngineCommand::Load { path: a_path.clone(), play: false });
+            send(EngineCommand::SetNext(Some(b_path)));
+            for to in [1.7, 0.5] {
+                send(EngineCommand::Seek(to));
+                let there = wait_for(&engine, Duration::from_secs(5), |s| {
+                    s.track.is_some() && (s.position - to).abs() < 0.1
+                })
+                .unwrap_or_else(|| panic!("never reached {to}: {:?}", engine.snapshot()));
+                let shown = there.track.expect("a track").path;
+                assert_eq!(shown, a_path.display().to_string(), "fade {crossfade_ms}, to {to}");
+                assert_eq!(there.advances, 0);
+            }
+            send(EngineCommand::Play);
+            let end = wait_for(&engine, Duration::from_secs(30), |s| s.state == PlayState::Stopped)
+                .expect("the render never finished");
+            assert_eq!(end.advances, 1, "the next track is still armed, once");
+            if crossfade_ms != 0 {
+                continue;
+            }
+
+            let (_, _, _, data) = read_output_wav(&out_path);
+            let rendered = output_samples(&data, 16);
+            let mut expected = expected_samples(16, a_frames as usize * 2);
+            expected.extend(expected_samples(16, b_frames as usize * 2));
+            let skipped = expected.len() - rendered.len();
+            assert!(skipped.abs_diff(44_100) < 8_820, "from about half a second in: {skipped}");
+            assert!(rendered == expected[skipped..], "the rest of A, then all of B");
+        }
+    }
+
+    /// A Stop that finds nothing playing must not be remembered: held over, it
+    /// was taken for the reason the next track to run out had stopped.
+    #[test]
+    fn a_stop_while_paused_does_not_outlive_the_next_load() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a_path = dir.path().join("a.wav");
+        write_pattern_wav(&a_path, 44_100, 2, 16, 44_100);
+        let engine = Engine::spawn_with_file_sink(dir.path().join("rendered.wav"));
+        let send = |command| engine.send(command).expect("sending");
+
+        send(EngineCommand::Load { path: a_path.clone(), play: false });
+        let paused = wait_for(&engine, Duration::from_secs(5), |s| s.state == PlayState::Paused)
+            .expect("loading");
+        let playing = EngineSnapshot { state: PlayState::Playing, ..paused };
+        // Twice: the second finds the engine already stopped.
+        send(EngineCommand::Stop);
+        send(EngineCommand::Stop);
+        let stopped = wait_for(&engine, Duration::from_secs(5), |s| s.state == PlayState::Stopped)
+            .expect("stopping");
+        assert!(!crate::track_ended(&playing, &stopped), "asked for, so the queue stays put");
+
+        send(EngineCommand::Load { path: a_path, play: false });
+        wait_for(&engine, Duration::from_secs(5), |s| s.state == PlayState::Paused)
+            .expect("loading again");
+        send(EngineCommand::Play);
+        let ended = wait_for(&engine, Duration::from_secs(30), |s| s.state == PlayState::Stopped)
+            .expect("the render never finished");
+        assert!(crate::track_ended(&playing, &ended), "ran out, so the queue moves on");
+    }
+
+    /// The queue moves on when `advances` does, so a jump back inside a track
+    /// that is also its own next track must not look like the loop.
+    #[test]
+    fn seeking_back_is_not_counted_as_an_advance() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a_path = dir.path().join("a.wav");
+        write_pattern_wav(&a_path, 44_100, 2, 16, 88_200);
+        let engine = Engine::spawn_with_file_sink(dir.path().join("rendered.wav"));
+        engine
+            .send(EngineCommand::Load { path: a_path.clone(), play: false })
+            .expect("sending Load");
+        engine.send(EngineCommand::SetNext(Some(a_path))).expect("sending SetNext");
+        // The first is close enough to the end that filling the ring reaches
+        // it, so the loop has been decoded into when the second one comes.
+        for (to, low, high) in [(1.7, 1.6, 1.8), (0.0, 0.0, 0.1)] {
+            engine.send(EngineCommand::Seek(to)).expect("sending Seek");
+            wait_for(&engine, Duration::from_secs(5), |s| {
+                s.track.is_some() && (low..=high).contains(&s.position)
+            })
+            .unwrap_or_else(|| panic!("never reached {to}: {:?}", engine.snapshot()));
+        }
+        assert_eq!(engine.snapshot().advances, 0);
+    }
+
     /// Repeat-one: naming the playing file as its own next track loops it
     /// gaplessly. A second decoder on the same file starts at zero while
     /// the first finishes, so the render is the track twice through with no
@@ -3095,6 +3627,7 @@ mod null_and_gapless {
             s.state == PlayState::Stopped && s.track.is_none()
         })
         .unwrap_or_else(|| panic!("looped playback never stopped: {:?}", engine.snapshot()));
+        assert_eq!(engine.snapshot().advances, 1, "the loop is counted, the end is not");
 
         let (_, _, _, data) = read_output_wav(&out_path);
         let one_pass = expected_samples(16, a_frames as usize * 2);
@@ -3206,6 +3739,58 @@ mod null_and_gapless {
             "B must be sample-exact after the reopen; first mismatch at {:?}",
             first_mismatch
         );
+    }
+
+    /// A 24-bit track after a 16-bit one at the same rate. The stream that is
+    /// open has 16 bits, and carrying on with it would drop the low 8 of every
+    /// sample without a word: the rate matches, and only the depth says no.
+    #[test]
+    fn a_deeper_next_track_keeps_all_its_bits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a_path = dir.path().join("a16.wav");
+        let b_path = dir.path().join("b24.wav");
+        let out_path = dir.path().join("rendered.wav");
+        let b_frames = 44_100;
+        write_pattern_wav(&a_path, 44_100, 2, 16, 44_100);
+        write_pattern_wav(&b_path, 44_100, 2, 24, b_frames);
+
+        let engine = Engine::spawn_with_file_sink(out_path.clone());
+        engine.send(EngineCommand::SetVolume(1.0)).expect("sending SetVolume");
+        engine.send(EngineCommand::Load { path: a_path, play: false }).expect("sending Load");
+        wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .expect("track A never loaded");
+        engine.send(EngineCommand::SetNext(Some(b_path))).expect("sending SetNext");
+        engine.send(EngineCommand::Play).expect("sending Play");
+        wait_for(&engine, Duration::from_secs(30), |s| s.state == PlayState::Stopped)
+            .expect("the render never finished");
+        drop(engine);
+
+        // The file sink starts over on a reopen, so what is left is B alone.
+        let (_, _, stored_bits, data) = read_output_wav(&out_path);
+        assert_eq!(stored_bits, 32, "the 24-in-32 container, not A's 16 bits");
+        assert_eq!(output_samples(&data, 24), expected_samples(24, b_frames as usize * 2));
+    }
+
+    /// A lossy source has no depth of its own, so a device is offered every
+    /// integer width. Asking for 32 bits alone is refused by most hardware and
+    /// sent every MP3 through the Windows mixer.
+    #[test]
+    fn a_float_source_is_offered_at_every_width() {
+        let spec = SourceSpec {
+            sample_rate: 44_100,
+            channels: 2,
+            bit_depth: 0,
+            codec: "mp3".into(),
+            duration: 1.0,
+            integer_native: false,
+        };
+        let offered: Vec<u32> = crate::audio::output::exclusive_candidates(requested_format(&spec))
+            .iter()
+            .map(|f| f.format.bits())
+            .collect();
+        for bits in [32, 24, 16] {
+            assert!(offered.contains(&bits), "{bits} bits never offered: {offered:?}");
+        }
     }
 
     /// The DSP chain in the path, rendered end to end.
@@ -3494,87 +4079,240 @@ mod null_and_gapless {
         );
     }
 
-    #[test]
-    fn bit_perfect_requires_all_three_conditions() {
-        let spec = |bit_depth: u32, integer_native: bool| SourceSpec {
-            sample_rate: 44_100,
+    fn flac(bit_depth: u32, sample_rate: u32) -> SourceSpec {
+        SourceSpec {
+            sample_rate,
             channels: 2,
             bit_depth,
             codec: "flac".into(),
             duration: 1.0,
-            integer_native,
+            integer_native: true,
+        }
+    }
+
+    fn mp3(sample_rate: u32) -> SourceSpec {
+        let codec = "mp3".into();
+        SourceSpec { bit_depth: 0, codec, integer_native: false, ..flac(0, sample_rate) }
+    }
+
+    /// Every reason on its own, by the name the interface knows it by, and the
+    /// claim that holds only without any.
+    #[test]
+    fn each_condition_blocks_the_claim_and_says_so() {
+        let cd = flac(16, 44_100);
+        let lossy = mp3(44_100);
+        let exact = || StreamFacts {
+            spec: &cd,
+            device: StreamFormat::new(44_100, 2, SampleFormat::I16),
+            capable: true,
+            exclusive_refused: false,
+            gain: 1.0,
+            dsp_bypass: true,
+            replay_gain_bypass: true,
+            crossfading: false,
         };
-        let exact = Some(StreamFormat::new(44_100, 2, SampleFormat::I16));
+        let opened = |rate, channels, format| StreamFormat::new(rate, channels, format);
+        let names = |facts: StreamFacts<'_>| bit_perfect_blockers(&facts).names();
 
-        assert!(
-            bit_perfect_active(true, &spec(16, true), exact, 1.0, true, true),
-            "all conditions met"
-        );
+        assert!(bit_perfect_blockers(&exact()).is_empty(), "all conditions met");
+        let packed = opened(44_100, 2, SampleFormat::I24Packed);
+        let deep = flac(24, 44_100);
+        assert!(names(StreamFacts { spec: &deep, device: packed, ..exact() }).is_empty());
 
-        // Condition 1: backend capability (shared mode is false here).
-        assert!(!bit_perfect_active(false, &spec(16, true), exact, 1.0, true, true));
-        // Condition 2: the chain bypassed — float source, gain, resampler,
-        // and anything switched on in `dsp`.
-        assert!(!bit_perfect_active(true, &spec(16, false), exact, 1.0, true, true));
-        assert!(!bit_perfect_active(true, &spec(16, true), exact, 0.5, true, true));
-        assert!(!bit_perfect_active(true, &spec(16, true), exact, 1.0, false, true));
-        assert!(
-            !bit_perfect_active(true, &spec(16, true), exact, 1.0, true, false),
-            "a DSP stage in the path is not bit-perfect, however quiet its effect"
-        );
-        // Condition 3: exact rate, channels, depth; integer format.
-        assert!(!bit_perfect_active(
-            true,
-            &spec(16, true),
-            Some(StreamFormat::new(48_000, 2, SampleFormat::I16)),
-            1.0,
-            true,
-            true
-        ));
-        assert!(!bit_perfect_active(
-            true,
-            &spec(16, true),
-            Some(StreamFormat::new(44_100, 1, SampleFormat::I16)),
-            1.0,
-            true,
-            true
-        ));
-        assert!(
-            !bit_perfect_active(
-                true,
-                &spec(16, true),
-                Some(StreamFormat::new(44_100, 2, SampleFormat::I24)),
-                1.0,
-                true,
-                true
+        let shared = opened(44_100, 2, SampleFormat::F32);
+        for (facts, reason) in [
+            (StreamFacts { spec: &lossy, ..exact() }, "lossy_source"),
+            (StreamFacts { capable: false, device: shared, ..exact() }, "exclusive_off"),
+            (
+                StreamFacts { capable: false, device: shared, exclusive_refused: true, ..exact() },
+                "exclusive_refused",
             ),
-            "a widened depth is exact playback, but not bit-perfect"
-        );
-        assert!(!bit_perfect_active(
-            true,
-            &spec(16, true),
-            Some(StreamFormat::new(44_100, 2, SampleFormat::F32)),
-            1.0,
-            true,
-            true
-        ));
-        assert!(!bit_perfect_active(true, &spec(16, true), None, 1.0, true, true));
+            (StreamFacts { gain: 0.75, ..exact() }, "volume"),
+            (StreamFacts { dsp_bypass: false, ..exact() }, "dsp"),
+            (StreamFacts { replay_gain_bypass: false, ..exact() }, "replay_gain"),
+            (StreamFacts { crossfading: true, ..exact() }, "crossfade"),
+            (StreamFacts { device: opened(48_000, 2, SampleFormat::I16), ..exact() }, "rate"),
+            // Exact playback, but not the exact format: not claimed.
+            (StreamFacts { device: opened(44_100, 2, SampleFormat::I24), ..exact() }, "depth"),
+            (StreamFacts { device: shared, ..exact() }, "depth"),
+            (StreamFacts { device: opened(44_100, 1, SampleFormat::I16), ..exact() }, "channels"),
+        ] {
+            assert_eq!(names(facts), [reason]);
+        }
+
+        assert!(!Blockers::NOTHING_LOADED.is_empty(), "nothing loaded is not bit-perfect");
+        assert!(Blockers::NOTHING_LOADED.names().is_empty(), "and there is nothing to explain");
     }
 
     #[test]
-    fn same_stream_continuation_depends_only_on_the_clock() {
-        let exclusive = StreamFormat::new(44_100, 2, SampleFormat::I16);
-        assert!(can_continue_same_stream(exclusive, 44_100));
-        assert!(
-            !can_continue_same_stream(exclusive, 48_000),
-            "exclusive cannot change clock mid-stream"
-        );
+    fn a_stream_is_kept_only_for_a_track_it_can_carry() {
+        let open = |rate, format| StreamFormat::new(rate, 2, format);
+        let exclusive = OutputConfig { exclusive: true, ..OutputConfig::default() };
+        let exact = OutputConfig { bit_perfect: true, ..OutputConfig::default() };
+        let cd = open(44_100, SampleFormat::I16);
+        let deep = open(44_100, SampleFormat::I24);
 
-        // Shared mode is float at the mixer rate; the resampler bridges any
-        // source rate, so the stream can always continue.
-        let shared = StreamFormat::new(48_000, 2, SampleFormat::F32);
-        assert!(can_continue_same_stream(shared, 44_100));
-        assert!(can_continue_same_stream(shared, 96_000));
+        for config in [&exclusive, &exact] {
+            assert!(can_continue_same_stream(cd, cd, &flac(16, 44_100), config));
+            assert!(!can_continue_same_stream(cd, cd, &flac(16, 48_000), config), "the clock");
+            assert!(!can_continue_same_stream(cd, cd, &flac(24, 44_100), config), "8 bits lost");
+            assert!(can_continue_same_stream(cd, cd, &mp3(44_100), config), "nothing to lose");
+            // A device that widened 16 bits would do the same again.
+            assert!(can_continue_same_stream(deep, cd, &flac(16, 44_100), config));
+        }
+        // Wide enough for the samples, but not the track's own depth.
+        assert!(can_continue_same_stream(deep, deep, &flac(16, 44_100), &exclusive));
+        assert!(!can_continue_same_stream(deep, deep, &flac(16, 44_100), &exact));
+
+        // Shared mode is float at the mixer's rate, and the resampler bridges
+        // any other, so the stream can always continue.
+        let mixer = open(48_000, SampleFormat::F32);
+        let shared = OutputConfig::default();
+        assert!(can_continue_same_stream(mixer, cd, &flac(24, 96_000), &shared));
+        // As a fallback it ends with the track the device refused.
+        let refused = open(96_000, SampleFormat::I24);
+        assert!(!can_continue_same_stream(mixer, refused, &flac(16, 44_100), &exact));
+        assert!(can_continue_same_stream(mixer, refused, &flac(24, 96_000), &exact));
+    }
+
+    /// A device volume that is a number in a static, so that no test turns the
+    /// volume of the machine it runs on.
+    struct FakeLevel(&'static Mutex<f32>);
+
+    impl DeviceLevel for FakeLevel {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn level(&self) -> Option<f32> {
+            Some(10.0_f32.powf(*self.0.lock() / 20.0))
+        }
+        fn set_level(&mut self, level: f32) {
+            *self.0.lock() = gain_db(level.max(1e-3));
+        }
+        fn shift_db(&mut self, by: f32) {
+            let mut db = self.0.lock();
+            *db = crate::audio::output::shifted_db(*db, by, -60.0, 0.0);
+        }
+    }
+
+    /// Everything the DSP section can do to a track, all of it on.
+    fn everything_on() -> DspConfig {
+        DspConfig {
+            eq_enabled: true,
+            preamp_db: -2.0,
+            bands_db: [4.0; crate::audio::dsp::eq::BANDS],
+            tone_enabled: true,
+            bass_db: 3.0,
+            limiter: true,
+            tempo: 1.25,
+            crossfade_ms: 500,
+            replay_gain_mode: crate::audio::dsp::replaygain::ReplayGainMode::Track,
+            ..DspConfig::default()
+        }
+    }
+
+    /// The mode's whole promise, for both 24-bit layouts: with every effect
+    /// configured and the slider nowhere near the top, two tracks come out as
+    /// they are in their files, one after the other and not over each other.
+    #[test]
+    fn bit_perfect_mode_renders_the_file_whatever_the_settings_say() {
+        static LEVEL: Mutex<f32> = Mutex::new(-6.0);
+        for (bits, packed) in [(16u32, false), (24, false), (24, true)] {
+            *LEVEL.lock() = -6.0;
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (a, b) = (dir.path().join("a.wav"), dir.path().join("b.wav"));
+            let out = dir.path().join("rendered.wav");
+            let frames = 44_100;
+            write_pattern_wav(&a, 44_100, 2, bits, frames);
+            write_pattern_wav(&b, 44_100, 2, bits, frames);
+
+            let config = OutputConfig { bit_perfect: true, ..OutputConfig::default() };
+            let engine = Engine::spawn_rendering(config, out.clone(), packed, |_| {
+                Some(Box::new(FakeLevel(&LEVEL)))
+            });
+            engine.send(EngineCommand::SetDsp(everything_on())).expect("sending SetDsp");
+            engine.send(EngineCommand::SetVolume(0.5)).expect("sending SetVolume");
+            engine.send(EngineCommand::Load { path: a, play: false }).expect("sending Load");
+            let loaded = wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+                .expect("track A never loaded");
+            assert!(loaded.bit_perfect, "blocked by {:?}", loaded.bit_perfect_blockers);
+            assert!((loaded.volume - 0.5).abs() < 0.01, "the slider shows the device's level");
+            assert!((*LEVEL.lock() + 6.02).abs() < 0.01, "and turned it");
+
+            engine.send(EngineCommand::SetNext(Some(b))).expect("sending SetNext");
+            engine.send(EngineCommand::Play).expect("sending Play");
+            wait_for(&engine, Duration::from_secs(30), |s| s.state == PlayState::Stopped)
+                .expect("the render never finished");
+            drop(engine);
+
+            let (_, _, stored, data) = read_output_wav(&out);
+            assert_eq!(stored, if packed { 24 } else { [16, 32][usize::from(bits == 24)] });
+            let rendered = if packed {
+                let whole = |c: &[u8]| i64::from(i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8);
+                data.chunks_exact(3).map(whole).collect()
+            } else {
+                output_samples(&data, bits)
+            };
+            let track = expected_samples(bits, frames as usize * 2);
+            assert!(rendered == [track.clone(), track].concat(), "{bits} bits, packed {packed}");
+        }
+    }
+
+    /// Switching the mode moves the level between the samples and the device
+    /// without changing what the two make together, and gives the listener's
+    /// effects back afterwards.
+    #[test]
+    fn switching_the_mode_hands_the_level_over_and_the_effects_back() {
+        static LEVEL: Mutex<f32> = Mutex::new(-10.0);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source.wav");
+        write_pattern_wav(&source, 44_100, 2, 16, 44_100);
+
+        let off = OutputConfig::default();
+        let on = OutputConfig { bit_perfect: true, ..off.clone() };
+        let engine =
+            Engine::spawn_rendering(off.clone(), dir.path().join("out.wav"), false, |_| {
+                Some(Box::new(FakeLevel(&LEVEL)))
+            });
+        engine.send(EngineCommand::SetVolume(0.5)).expect("sending SetVolume");
+        engine.send(EngineCommand::SetDsp(everything_on())).expect("sending SetDsp");
+        engine.send(EngineCommand::Load { path: source, play: false }).expect("sending Load");
+        let wait = |what: &str, is: &dyn Fn(&EngineSnapshot) -> bool| {
+            wait_for(&engine, Duration::from_secs(5), is)
+                .unwrap_or_else(|| panic!("{what}: {:?}", engine.snapshot()))
+        };
+
+        let before = wait("never loaded", &|s| s.track.is_some());
+        for reason in ["volume", "dsp"] {
+            assert!(before.bit_perfect_blockers.contains(&reason), "{before:?}");
+        }
+        assert_eq!(*LEVEL.lock(), -10.0, "the device is not touched outside the mode");
+
+        engine.send(EngineCommand::SetOutput(on)).expect("sending SetOutput");
+        wait("the mode never took", &|s| s.bit_perfect);
+        assert!((*LEVEL.lock() + 16.02).abs() < 0.01, "lowered by what the samples were");
+
+        engine.send(EngineCommand::SetOutput(off)).expect("sending SetOutput");
+        let after = wait("the mode never ended", &|s| !s.bit_perfect && s.volume == 0.5);
+        assert!((*LEVEL.lock() + 10.0).abs() < 0.01, "and raised by the same");
+        assert_eq!(after.bit_perfect_blockers, before.bit_perfect_blockers);
+    }
+
+    /// Without a hardware volume the samples are still scaled, because the
+    /// alternative is full level. It costs the claim, and it says so.
+    #[test]
+    fn a_device_without_a_volume_keeps_the_level_in_the_samples() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source.wav");
+        write_pattern_wav(&source, 44_100, 2, 16, 44_100);
+        let config = OutputConfig { bit_perfect: true, ..OutputConfig::default() };
+        let out = dir.path().join("out.wav");
+        let engine = Engine::spawn_rendering(config, out, false, |_| None);
+        engine.send(EngineCommand::Load { path: source, play: false }).expect("sending Load");
+        let loaded = wait_for(&engine, Duration::from_secs(5), |s| s.track.is_some())
+            .expect("the track never loaded");
+        assert_eq!(loaded.volume, 0.75);
+        assert_eq!(loaded.bit_perfect_blockers, ["volume"]);
     }
 }
 
@@ -3595,8 +4333,13 @@ mod exclusive_hardware {
     use crate::audio::decoder::write_pattern_wav;
 
     fn exclusive_engine() -> Engine {
-        let config = OutputConfig { device_id: None, exclusive: true, buffer_ms: 50 };
-        Engine::spawn_inner(config.sanitized(), None, None)
+        let config = OutputConfig {
+            device_id: None,
+            exclusive: true,
+            buffer_ms: 50,
+            ..OutputConfig::default()
+        };
+        Engine::spawn_inner(config.sanitized(), None, None, device_level)
     }
 
     fn load_paused(engine: &Engine, path: &std::path::Path) -> EngineSnapshot {

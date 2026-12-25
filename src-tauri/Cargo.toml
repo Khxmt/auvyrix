@@ -1,6 +1,6 @@
 [package]
 name = "auvyrix"
-version = "2.3.0"
+version = "2.5.0"
 description = "Bit-perfect lossless music player for Windows"
 authors = ["Auvyrix contributors"]
 license = "GPL-3.0-or-later"
@@ -62,10 +62,11 @@ walkdir = "3.1.1"
 rayon = "1.12.0"
 # Filesystem watch for the incremental rescan. CC0-1.0/Artistic-2.0.
 notify = "8.2.1"
-# Thumbnail decode and resize. Only the two formats cover art actually uses, so
-# the dependency tree stays small and fewer parsers see untrusted bytes.
-# MIT/Apache-2.0.
-image = { version = "0.25.9", default-features = false, features = ["jpeg", "png"] }
+# Thumbnail decode and resize. JPEG and PNG are what cover art is stored as; WebP
+# and BMP are what a listener picks from disk, WebP being what browsers save.
+# Nothing else, so the dependency tree stays small and fewer parsers see
+# untrusted bytes. MIT/Apache-2.0.
+image = { version = "0.25.9", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 # Blocking HTTPS client for the LRCLIB lyrics lookup (api/get, api/search).
 # One job, small tree, no async runtime of its own; the fetch runs on a
 # command worker. MIT/Apache-2.0.
@@ -92,9 +93,12 @@ wasapi = "0.28.0"
 # `Win32_System_LibraryLoader` is how its functions are found: they are looked
 # up at run time, because an app linked to them does not start on the editions
 # of Windows without media features (`stream::convert`).
+# `Win32_System_Threading` is the multimedia scheduler, which the exclusive render
+# thread runs under, and `Win32_Media_Audio_Endpoints` is the device's own volume
+# control, which bit-perfect mode turns instead of scaling samples.
 # `Win32_Security_Credentials` is Credential Manager, where a listener's Jamendo
 # ID is kept (`os::credentials`).
-windows = { version = "0.62.2", features = ["Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security_Credentials", "Win32_System_WinRT", "Media"] }
+windows = { version = "0.62.2", features = ["Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security_Credentials", "Win32_System_WinRT", "Media"] }
 
 [dev-dependencies]
 # Temp directories for the settings round-trip tests. MIT/Apache-2.0.

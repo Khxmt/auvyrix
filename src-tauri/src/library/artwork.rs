@@ -110,7 +110,9 @@ pub fn folder_art(track_path: &Path) -> Option<Vec<u8>> {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
-        let stem = path.file_stem().and_then(|s| s.to_str())?.to_ascii_lowercase();
+        // One name that is not Unicode is no reason to give up on the others.
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let stem = stem.to_ascii_lowercase();
         let ext =
             path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
         if !FOLDER_ART_EXTENSIONS.contains(&ext.as_str()) {
@@ -189,10 +191,11 @@ fn shown() -> &'static Mutex<HashSet<String>> {
     SHOWN.get_or_init(Default::default)
 }
 
-/// [`cache_thumbnail`] for something only streamed, which is kept until the app
-/// closes. No table names the covers of the Discover page, and a scan runs after
-/// every album that is saved: its sweep would delete them from under the page.
-pub fn cache_stream_thumbnail(cache_dir: &Path, bytes: &[u8]) -> Option<String> {
+/// [`cache_thumbnail`] for a cover no table names, which is kept until the app
+/// closes: one on the Discover page, or one the tag editor is showing before it
+/// is saved. A scan can end at any moment, and its sweep would delete them from
+/// under the page.
+pub fn cache_unlisted_thumbnail(cache_dir: &Path, bytes: &[u8]) -> Option<String> {
     // Before the file is there, so that no sweep finds it unclaimed.
     shown().lock().insert(art_key(bytes));
     cache_thumbnail(cache_dir, bytes)
@@ -267,6 +270,52 @@ pub fn to_embed(bytes: &[u8]) -> Option<Vec<u8>> {
         return Some(bytes.to_vec());
     }
     encode_rendition(&image, EDGE.min(image.width().max(image.height())), 90)
+}
+
+/// Largest picture put into a file as it is. A FLAC picture block is counted in
+/// 24 bits, so 16 MiB with its header is the most one can hold.
+const MAX_EMBED_BYTES: usize = 15 * 1024 * 1024;
+
+/// A cover the listener chose, ready to be embedded: untouched when it is a JPEG
+/// or PNG that fits, since it was chosen for what it looks like. Anything else
+/// becomes a JPEG — not every container or player takes WebP or BMP. `None` for
+/// what is not a picture.
+pub fn for_embedding(bytes: &[u8]) -> Option<Vec<u8>> {
+    const EDGE: u32 = 3000;
+    if bytes.len() > MAX_ART_BYTES {
+        return None;
+    }
+    let image = decode_picture(bytes)?;
+    let common = matches!(
+        image::guess_format(bytes),
+        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+    );
+    if common && bytes.len() <= MAX_EMBED_BYTES {
+        return Some(bytes.to_vec());
+    }
+    encode_rendition(&image, EDGE.min(image.width().max(image.height())), 92)
+}
+
+/// The cover the last online search found, as it was downloaded.
+///
+/// The editor holds only its key. The cache behind the key has reduced copies,
+/// and saving one of those would put a thumbnail in the listener's files. One is
+/// enough: there is one editor, and a new search replaces what it shows.
+#[derive(Debug, Default)]
+pub struct FoundCover(Mutex<Option<(String, Vec<u8>)>>);
+
+impl FoundCover {
+    pub fn keep(&self, key: &str, bytes: &[u8]) {
+        *self.0.lock() = Some((key.to_string(), bytes.to_vec()));
+    }
+
+    /// The bytes behind `key`, or the largest copy left of them.
+    pub fn bytes(&self, key: &str, cache_dir: &Path) -> Option<Vec<u8>> {
+        if let Some((_, bytes)) = self.0.lock().as_ref().filter(|(kept, _)| kept == key) {
+            return Some(bytes.clone());
+        }
+        std::fs::read(thumbnail_path_sized(cache_dir, key, true)?).ok()
+    }
 }
 
 /// A photo to put behind a window, written out again as a JPEG no larger than a
@@ -564,7 +613,7 @@ mod tests {
     fn the_sweep_spares_covers_shown_since_the_app_started() {
         let dir = tempfile::tempdir().expect("temp dir");
         let conn = crate::library::db::open_in_memory().expect("a database");
-        let shown = cache_stream_thumbnail(dir.path(), &png(31, 17)).expect("a cover");
+        let shown = cache_unlisted_thumbnail(dir.path(), &png(31, 17)).expect("a cover");
         let other = cache_thumbnail(dir.path(), &png(17, 31)).expect("a cover");
         sweep_orphans(dir.path(), &conn).expect("sweeping");
         assert!(thumbnail_path(dir.path(), &shown).is_some());
@@ -586,5 +635,35 @@ mod tests {
         std::fs::write(&track, b"x").expect("track");
         std::fs::write(dir.path().join("scan001.png"), png(4, 4)).expect("decoy");
         assert!(folder_art(&track).is_none());
+    }
+
+    #[test]
+    fn a_chosen_cover_is_embedded_as_it_is_or_as_a_jpeg() {
+        let original = png(900, 900);
+        assert_eq!(for_embedding(&original), Some(original.clone()), "untouched");
+        let picture = image::load_from_memory(&original).expect("decoding");
+        for format in [ImageFormat::WebP, ImageFormat::Bmp] {
+            let mut bytes = Vec::new();
+            picture.write_to(&mut std::io::Cursor::new(&mut bytes), format).expect("encoding");
+            let embedded = for_embedding(&bytes).expect("a picture");
+            assert_eq!(image::guess_format(&embedded).ok(), Some(ImageFormat::Jpeg), "{format:?}");
+            assert_eq!(dimensions(&embedded), Some((900, 900)), "at its own size");
+        }
+        assert!(for_embedding(b"<html>").is_none());
+    }
+
+    #[test]
+    fn a_found_cover_is_saved_as_downloaded_not_as_its_thumbnail() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bytes = png(1000, 1000);
+        let key = cache_unlisted_thumbnail(dir.path(), &bytes).expect("a cover");
+        let found = FoundCover::default();
+        found.keep(&key, &bytes);
+        assert_eq!(found.bytes(&key, dir.path()), Some(bytes));
+
+        found.keep("another", b"x");
+        let rest = found.bytes(&key, dir.path()).expect("the large copy");
+        assert_eq!(dimensions(&rest), Some((LARGE_EDGE, LARGE_EDGE)));
+        assert_eq!(found.bytes("..\\..\\secret", dir.path()), None);
     }
 }

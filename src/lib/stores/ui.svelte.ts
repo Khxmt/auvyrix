@@ -26,7 +26,8 @@ export type SettingsPageId =
   | 'audio'
   | 'library'
   | 'streaming'
-  | 'dsp';
+  | 'dsp'
+  | 'credits';
 
 /** Below this window width the open rail leaves the content less room than its
  *  own controls need. The same step the now-playing bar and the player's

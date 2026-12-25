@@ -12,7 +12,7 @@
 
 import { t } from '../i18n/index.svelte';
 import { ipc, IpcUnavailableError } from '../ipc';
-import type { EngineSnapshot, PlayState, StreamStatus, TrackSnapshot } from '../ipc';
+import type { BitPerfectBlocker, EngineSnapshot, PlayState, StreamStatus, TrackSnapshot } from '../ipc';
 
 export type { PlayState, TrackSnapshot };
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -49,14 +49,25 @@ class PlayerState {
   /** Three quarters at startup, which is what the engine starts at too
    *  (`audio/engine.rs`). Worth knowing: anything below unity scales samples,
    *  so the engine will not report `bitPerfect` until the level is back at
-   *  100%. */
+   *  100%. Except in bit-perfect mode, where this is the level of the output
+   *  device itself and moves with the Windows volume keys. */
   volume = $state(0.75);
-  muted = $state(false);
+  readonly muted = $derived(this.volume === 0);
 
   /** True only when the engine confirms the full bit-perfect chain is active:
    *  exclusive mode, DSP bypassed, and the device accepting the native format.
    *  Never inferred on the frontend. */
   bitPerfect = $state(false);
+
+  /** Why not, in the engine's words. Translated for display, never added to. */
+  bitPerfectBlockers = $state.raw<BitPerfectBlocker[]>([]);
+
+  /** Those reasons as a sentence fragment, or null when there are none. */
+  readonly blockersLabel = $derived(
+    this.bitPerfectBlockers.length === 0
+      ? null
+      : this.bitPerfectBlockers.map((reason) => t(`blocker.${reason}`)).join(', ')
+  );
 
   /** Rate the output device was opened at; 0 when nothing is open. Differs
    *  from the track's rate whenever the shared-mode mixer forces a conversion. */
@@ -209,7 +220,9 @@ class PlayerState {
     this.track = s.track;
     this.position = s.position;
     this.volume = s.volume;
+    if (s.volume > 0) this.audibleVolume = s.volume;
     this.bitPerfect = s.bit_perfect;
+    this.bitPerfectBlockers = s.bit_perfect_blockers ?? [];
     this.deviceRate = s.device_rate;
     this.deviceBits = s.device_bits;
     this.exclusive = s.exclusive;
@@ -281,22 +294,18 @@ class PlayerState {
   setVolume(volume: number) {
     const clamped = Math.min(1, Math.max(0, volume));
     this.volume = clamped;
-    this.muted = clamped === 0;
     ipc.setVolume(clamped).catch(ignoreOutsideTauri('player_set_volume'));
   }
 
-  /** Mute keeps the previous level so unmuting restores it. */
-  private premuteVolume = 0.75;
+  /** The last level above zero, for unmuting to go back to. Taken from the
+   *  engine, because in bit-perfect mode the level is the device's and may have
+   *  been changed, or muted, from outside. Low until the engine has reported
+   *  one: a guess that is too loud goes straight to the amplifier. */
+  private audibleVolume = 0.2;
 
   toggleMute() {
-    if (this.muted || this.volume === 0) {
-      this.setVolume(this.premuteVolume > 0 ? this.premuteVolume : 0.75);
-      this.muted = false;
-    } else {
-      this.premuteVolume = this.volume;
-      this.setVolume(0);
-      this.muted = true;
-    }
+    // Dragging to zero passes through levels too low to unmute to.
+    this.setVolume(this.muted ? Math.max(this.audibleVolume, 0.05) : 0);
   }
 }
 

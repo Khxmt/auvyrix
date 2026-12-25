@@ -1,6 +1,6 @@
 {
   "name": "auvyrix",
-  "version": "2.3.0",
+  "version": "2.5.0",
   "description": "Bit-perfect lossless music player for Windows",
   "license": "GPL-3.0-or-later",
   "type": "module",
@@ -8,6 +8,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
+    "credits": "node tools/gen_credits.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri"
   },

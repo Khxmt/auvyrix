@@ -441,6 +441,10 @@ fn scan_inner(
     // its cover with it, so this is the moment the cache has orphans in it.
     // Neither of these is allowed to fail the scan — the library is correct
     // either way, and the next scan tries again.
+    // Copies first: the sweep deletes pictures that only an outdated copy names.
+    if let Err(e) = db::refresh_copied_covers(conn) {
+        tracing::warn!(error = %e, "covers in playlists were not refreshed");
+    }
     match artwork::sweep_orphans(cache_dir, conn) {
         Ok(0) => {}
         Ok(n) => tracing::info!(removed = n, "swept orphaned thumbnails"),

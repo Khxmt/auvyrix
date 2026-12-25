@@ -602,6 +602,13 @@
       report(t('playlist.playFailed'), e);
     }
   }
+
+  function onTagsChanged(paths: string[]) {
+    void library.tagsChanged(paths);
+    // The playlist keeps its own copy of the display fields, corrected with
+    // the edit, so the open list is read again.
+    if (selected !== null) void open(selected);
+  }
 </script>
 
 {#snippet playlistBlock(summary: PlaylistSummary, grid: boolean)}
@@ -1137,17 +1144,9 @@
   <TrackInfoDialog
     path={rowInfo}
     onClose={() => (rowInfo = null)}
-    onSaved={(saved) => {
-      library.refreshTrack(saved.path);
-      playlist.retitle(saved.path, saved.title, saved.artist, saved.artwork_id);
-      // The playlist keeps its own copy of the display fields, so the open
-      // list is re-read rather than patched here.
-      if (selected !== null) void open(selected);
-    }}
+    onSaved={(saved) => onTagsChanged([saved.path])}
     getPosition={() => player.displayPosition}
-    onArtworkApplied={() => {
-      if (rowInfo !== null) library.refreshTrack(rowInfo);
-    }}
+    onArtworkApplied={onTagsChanged}
   />
 {/if}
 

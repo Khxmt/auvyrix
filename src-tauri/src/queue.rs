@@ -119,19 +119,19 @@ impl Rng {
     }
 }
 
-/// Fisher–Yates over every position except `anchor` (-1 shuffles all) —
-/// the same rule the stand-in playlist used, so turning shuffle on mid-track
-/// still leaves the playing track exactly where it is.
-fn shuffled_positions(count: usize, anchor: i32, rng: &mut Rng) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..count).collect();
-    let movable: Vec<usize> = (0..count).filter(|&i| i as i32 != anchor).collect();
-    for i in (1..movable.len()).rev() {
+/// A random play order over `count` tracks, with storage index `first` (when
+/// there is one) at the front and everything else behind it.
+///
+/// The playing track leads because play only runs forwards: a track left in
+/// the middle of a shuffled list strands whatever landed ahead of it, and one
+/// left at the end is followed by nothing at all.
+fn shuffled_order(count: usize, first: Option<usize>, rng: &mut Rng) -> Vec<usize> {
+    let mut rest: Vec<usize> = (0..count).filter(|&i| Some(i) != first).collect();
+    for i in (1..rest.len()).rev() {
         let j = rng.below(i + 1);
-        let a = movable[i];
-        let b = movable[j];
-        order.swap(a, b);
+        rest.swap(i, j);
     }
-    order
+    first.into_iter().chain(rest).collect()
 }
 
 fn identity(count: usize) -> Vec<usize> {
@@ -149,11 +149,6 @@ pub struct PlayQueue {
     source: Option<String>,
     repeat: RepeatMode,
     shuffle: bool,
-    /// A stop the user asked for, waiting for the state pump to notice the
-    /// engine stopped so it does not read it as a track ending. Set by the
-    /// `player_stop` handler, consumed by the pump. Not part of the snapshot:
-    /// nothing renders it.
-    stop_requested: bool,
 }
 
 impl Default for PlayQueue {
@@ -171,7 +166,6 @@ impl PlayQueue {
             source: None,
             repeat: RepeatMode::Off,
             shuffle: false,
-            stop_requested: false,
         }
     }
 
@@ -242,39 +236,44 @@ impl PlayQueue {
         self.source = Some(source);
         self.items = items;
         let count = self.items.len();
+        let current = playing.and_then(|p| self.items.iter().position(|i| i.path == p));
         self.order = if self.shuffle {
-            let mut rng = Rng::seeded();
-            shuffled_positions(count, -1, &mut rng)
+            shuffled_order(count, current, &mut Rng::seeded())
         } else {
             identity(count)
         };
-        self.index = playing.map(|p| self.position_of_path(p)).unwrap_or(-1);
+        self.index = match current {
+            Some(_) if self.shuffle => 0,
+            Some(storage) => storage as i32,
+            None => -1,
+        };
     }
 
     /// Refresh the display fields of every row naming `path`, in place.
     ///
-    /// What the tag editor needs after a save: the file’s title, artist and
-    /// cover changed under the same path, and the queue rows copied from it
-    /// would otherwise keep — and keep painting — the old ones. Order, index
-    /// and modes are untouched (unlike [`Self::set_items`], which re-derives
-    /// the play order). Returns whether any row matched.
+    /// What a tag edit needs: the file’s title, artist or cover changed under
+    /// the same path, and the queue rows copied from it would otherwise keep —
+    /// and keep painting — the old ones. `None` leaves a field alone. Order,
+    /// index and modes are untouched (unlike [`Self::set_items`], which
+    /// re-derives the play order).
     pub fn update_item(
         &mut self,
         path: &str,
-        title: &str,
-        subtitle: &str,
-        artwork_id: Option<String>,
-    ) -> bool {
-        let mut found = false;
-        for item in &mut self.items {
-            if item.path.eq_ignore_ascii_case(path) {
+        title: Option<&str>,
+        subtitle: Option<&str>,
+        artwork_id: Option<Option<&str>>,
+    ) {
+        for item in self.items.iter_mut().filter(|item| item.path.eq_ignore_ascii_case(path)) {
+            if let Some(title) = title {
                 item.title = title.to_owned();
+            }
+            if let Some(subtitle) = subtitle {
                 item.subtitle = subtitle.to_owned();
-                item.artwork_id = artwork_id.clone();
-                found = true;
+            }
+            if let Some(artwork_id) = artwork_id {
+                item.artwork_id = artwork_id.map(str::to_owned);
             }
         }
-        found
     }
 
     /// Replace the queue and start it at `position` in one step — what
@@ -310,16 +309,7 @@ impl PlayQueue {
             return None;
         }
         if self.shuffle {
-            let mut rng = Rng::seeded();
-            let mut rest: Vec<usize> = (0..count).filter(|&i| i != position).collect();
-            for i in (1..rest.len()).rev() {
-                let j = rng.below(i + 1);
-                rest.swap(i, j);
-            }
-            let mut order = Vec::with_capacity(count);
-            order.push(position);
-            order.extend(rest);
-            self.order = order;
+            self.order = shuffled_order(count, Some(position), &mut Rng::seeded());
             self.play_at(0)
         } else {
             self.order = identity(count);
@@ -379,8 +369,10 @@ impl PlayQueue {
 
     /// Turn shuffle on or off over the queue that is playing.
     ///
-    /// On: the playing track stays where it is and the rest permute around
-    /// it. Off: the permutation resets to the arrival order and the position
+    /// On: the playing track moves to the front and every other track is
+    /// shuffled behind it, so the whole list is still to come wherever in it
+    /// shuffle was pressed. Playback itself is not touched. Off: the
+    /// permutation resets to the arrival order and the position
     /// follows the playing track into it. For a library-shuffle list the
     /// arrival order is the shuffled list itself, so off changes nothing
     /// visible — which is the honest meaning of "stop shuffling" there.
@@ -390,8 +382,12 @@ impl PlayQueue {
         }
         self.shuffle = on;
         if on {
-            let mut rng = Rng::seeded();
-            self.order = shuffled_positions(self.order.len(), self.index, &mut rng);
+            // The storage index, not the play position: the two differ once
+            // anything has moved, and mixing them up points the queue at a
+            // track that is not the one playing.
+            let current = usize::try_from(self.index).ok().and_then(|p| self.order.get(p).copied());
+            self.order = shuffled_order(self.items.len(), current, &mut Rng::seeded());
+            self.index = if current.is_some() { 0 } else { -1 };
         } else {
             // Read the playing track's storage index before the reset: after
             // it, a play position and a storage index are the same number.
@@ -441,13 +437,23 @@ impl PlayQueue {
 
     /// Move a track to a new play position, keeping the position pointed at
     /// the track that is playing.
+    ///
+    /// While the list plays in the order it is stored, the move edits that
+    /// stored order: it is the order shuffle-off goes back to, and a user who
+    /// arranged a list expects to get their arrangement back. A move made in a
+    /// shuffled list edits the shuffle, and goes when the shuffle does.
     pub fn move_to(&mut self, from: i32, to: i32) -> bool {
         let count = self.order.len() as i32;
         if from < 0 || to < 0 || from >= count || to >= count || from == to {
             return false;
         }
-        let entry = self.order.remove(from as usize);
-        self.order.insert(to as usize, entry);
+        if self.order.iter().copied().eq(0..self.items.len()) {
+            let item = self.items.remove(from as usize);
+            self.items.insert(to as usize, item);
+        } else {
+            let entry = self.order.remove(from as usize);
+            self.order.insert(to as usize, entry);
+        }
         if self.index == from {
             self.index = to;
         } else if from < self.index && to >= self.index {
@@ -490,16 +496,48 @@ impl PlayQueue {
         }
     }
 
-    /// Re-point the position at whatever the engine says is playing, after
-    /// the engine advanced by itself at a gapless or crossfade boundary.
+    /// Re-point the position at whatever the engine says is playing.
     /// Returns whether the position moved. Unknown paths land at -1: the
     /// engine is playing something the queue does not hold.
+    ///
+    /// The following track is tried before the rest of the list. A list may
+    /// hold one song twice, and taking the first row with that path would
+    /// send the queue back to the earlier copy and round again for good.
     pub fn sync_to_engine(&mut self, playing: &str) -> bool {
         if self.current().is_some_and(|item| item.path == playing) {
             return false;
         }
-        self.index = self.position_of_path(playing);
+        self.index =
+            self.following_position(playing).unwrap_or_else(|| self.position_of_path(playing));
         true
+    }
+
+    /// Follow the engine over a boundary it crossed by itself, onto the track
+    /// it had been told comes next.
+    ///
+    /// Separate from [`Self::sync_to_engine`] because the path alone cannot
+    /// say this happened when the same song is queued twice in a row: only
+    /// the engine's own count of crossings tells the second copy starting
+    /// from the first one still playing. Repeat-one crosses onto itself and
+    /// stays where it is.
+    pub fn follow_boundary(&mut self, playing: &str) {
+        let looping = self.repeat == RepeatMode::One
+            && self.current().is_some_and(|item| item.path == playing);
+        if looping {
+            return;
+        }
+        match self.following_position(playing) {
+            Some(position) => self.index = position,
+            None => {
+                self.sync_to_engine(playing);
+            }
+        }
+    }
+
+    /// The position after the current one, if that row is `path`.
+    fn following_position(&self, path: &str) -> Option<i32> {
+        let next = self.step(1);
+        self.item_at(next).is_some_and(|item| item.path == path).then_some(next)
     }
 
     /// The cover of the queued item naming `path`.
@@ -534,16 +572,6 @@ impl PlayQueue {
         }
         let target = self.step(1);
         self.item_at(target).map(|item| item.path.clone())
-    }
-
-    /// Record that the user pressed Stop, so the pump does not advance.
-    pub fn note_stop_requested(&mut self) {
-        self.stop_requested = true;
-    }
-
-    /// Whether a stop was asked for since the pump last looked; consuming it.
-    pub fn take_stop_requested(&mut self) -> bool {
-        std::mem::take(&mut self.stop_requested)
     }
 }
 
@@ -787,13 +815,10 @@ mod tests {
         let mut q = PlayQueue::new();
         q.play_list("src".into(), numbered(3), 1, false).expect("starts");
 
-        let found = q.update_item(
-            r"c:\MUSIC\TRACK1.flac",
-            "Edited Title",
-            "Edited Artist",
-            Some("0123456789abcdef".into()),
-        );
-        assert!(found);
+        let cover = Some(Some("0123456789abcdef"));
+        q.update_item(r"c:\MUSIC\TRACK1.flac", Some("Edited Title"), Some("Edited Artist"), cover);
+        q.update_item(r"C:\music\track1.flac", None, None, None);
+        q.update_item(r"C:\music\absent.flac", Some("x"), Some("y"), None);
 
         let snap = q.snapshot();
         assert_eq!(snap.index, 1, "the position does not move");
@@ -801,8 +826,6 @@ mod tests {
         assert_eq!(snap.items[1].title, "Edited Title");
         assert_eq!(snap.items[1].subtitle, "Edited Artist");
         assert_eq!(snap.items[1].artwork_id.as_deref(), Some("0123456789abcdef"));
-
-        assert!(!q.update_item(r"C:\music\absent.flac", "x", "y", None));
     }
 
     #[test]
@@ -882,6 +905,106 @@ mod tests {
         q.set_shuffle(true, Some("C:\\music\\track5.flac"));
         let snap = q.snapshot();
         assert_eq!(snap.items[snap.index as usize].path, "C:\\music\\track5.flac");
+    }
+
+    /// Play from the current track to the end the way the engine does: take
+    /// the armed hint, cross onto it, repeat. Stops after `limit` crossings.
+    fn play_through(q: &mut PlayQueue, limit: usize) -> Vec<String> {
+        let mut heard = vec![q.current().expect("playing").path.clone()];
+        for _ in 0..limit {
+            let Some(next) = q.hint_path() else { break };
+            q.follow_boundary(&next);
+            heard.push(next);
+        }
+        heard
+    }
+
+    #[test]
+    fn shuffle_turned_on_at_the_last_track_still_plays_the_whole_list() {
+        let mut q = PlayQueue::new();
+        q.play_list("s".into(), numbered(12), 11, false).expect("plays");
+        q.set_shuffle(true, None);
+        let mut heard = play_through(&mut q, 50);
+        assert_eq!(heard[0], "C:\\music\\track11.flac", "the playing track is not interrupted");
+        heard.sort();
+        heard.dedup();
+        assert_eq!(heard.len(), 12, "every track is still to come");
+    }
+
+    #[test]
+    fn shuffle_after_a_reorder_follows_the_playing_track_and_off_keeps_the_reorder() {
+        let mut q = PlayQueue::new();
+        q.play_list("s".into(), numbered(8), 0, false).expect("plays");
+        assert!(q.move_to(0, 4));
+        let arranged = paths(&q);
+        q.set_shuffle(true, None);
+        assert_eq!(q.current().expect("playing").path, "C:\\music\\track0.flac");
+        q.set_shuffle(false, None);
+        assert_eq!(paths(&q), arranged, "the order the user arranged comes back");
+        assert_eq!(q.snapshot().index, 4);
+    }
+
+    #[test]
+    fn a_move_in_a_shuffled_list_goes_when_the_shuffle_does() {
+        let mut q = PlayQueue::new();
+        q.play_list("s".into(), numbered(3), 0, false).expect("plays");
+        q.shuffle = true;
+        q.order = vec![0, 2, 1];
+        assert!(q.move_to(0, 2));
+        assert_eq!(q.current().expect("playing").path, "C:\\music\\track0.flac");
+        q.set_shuffle(false, None);
+        let arrival: Vec<String> = numbered(3).into_iter().map(|i| i.path).collect();
+        assert_eq!(paths(&q), arrival);
+        assert_eq!(q.snapshot().index, 0);
+    }
+
+    #[test]
+    fn set_items_under_shuffle_leaves_the_whole_list_to_come() {
+        let mut q = PlayQueue::new();
+        q.set_shuffle(true, None);
+        q.set_items("s".into(), numbered(10), Some("C:\\music\\track6.flac"));
+        assert_eq!(q.snapshot().index, 0);
+        assert_eq!(q.current().expect("playing").path, "C:\\music\\track6.flac");
+    }
+
+    #[test]
+    fn a_song_queued_twice_does_not_trap_the_queue() {
+        for list in [vec!["a", "b", "a", "c"], vec!["a", "a", "b"], vec!["a", "b", "b", "a", "c"]] {
+            let mut q = PlayQueue::new();
+            q.play_list("s".into(), list.iter().map(|p| item(p)).collect(), 0, false);
+            assert_eq!(play_through(&mut q, 20), list, "each row once, in order");
+            // The pump can see the crossing a tick before the track changes.
+            q.play_at(0).expect("plays");
+            for next in &list[1..] {
+                let shown = q.current().expect("playing").path.clone();
+                q.follow_boundary(&shown);
+                q.sync_to_engine(next);
+            }
+            assert_eq!(q.snapshot().index as usize, list.len() - 1, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn repeat_one_stays_on_its_own_row_beside_a_duplicate() {
+        let mut q = PlayQueue::new();
+        q.play_list("s".into(), vec![item("a"), item("a"), item("b")], 0, false).expect("plays");
+        q.set_repeat(RepeatMode::One);
+        assert_eq!(play_through(&mut q, 3), ["a", "a", "a", "a"]);
+        assert_eq!(q.snapshot().index, 0);
+    }
+
+    #[test]
+    fn shuffle_with_repeat_all_plays_each_track_once_per_pass() {
+        let mut q = PlayQueue::new();
+        q.set_shuffle(true, None);
+        q.set_repeat(RepeatMode::All);
+        q.play_list("s".into(), numbered(10), 6, false).expect("plays");
+        let heard = play_through(&mut q, 10);
+        let mut pass = heard[..10].to_vec();
+        pass.sort();
+        pass.dedup();
+        assert_eq!(pass.len(), 10);
+        assert_eq!(heard[10], heard[0], "then round again");
     }
 
     #[test]

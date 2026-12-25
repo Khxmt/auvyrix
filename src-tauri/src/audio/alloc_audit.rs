@@ -192,6 +192,7 @@ mod tests {
         // The engine-thread encode step is not itself on the callback, but
         // it must not grow buffers per block: with capacity reserved once,
         // re-encoding a block is pure arithmetic into the existing Vec.
+        use crate::audio::dither::Dither;
         use crate::audio::output::{encode_f32_into, encode_i32_into, SampleFormat};
 
         let ints: Vec<i32> = (0..256i32).map(|i| i.wrapping_mul(65_537)).collect();
@@ -202,8 +203,9 @@ mod tests {
         assert_eq!(out.len(), ints.len() * 4);
 
         let floats: Vec<f32> = (0..256).map(|i| i as f32 / 256.0 - 0.5).collect();
+        let mut dither = Dither::default();
         assert_no_alloc("encode_f32_into (presized)", || {
-            encode_f32_into(&floats, SampleFormat::I16, &mut out);
+            encode_f32_into(&floats, SampleFormat::I16, &mut dither, &mut out);
         });
         assert_eq!(out.len(), floats.len() * 2);
     }

@@ -32,7 +32,7 @@
 //! ## Bypass is a claim, not a convenience
 //!
 //! [`DspChain::is_bypass`] is one half of the bit-perfect test in
-//! `engine::bit_perfect_active`. It reports true only when every stage is
+//! `engine::bit_perfect_blockers`. It reports true only when every stage is
 //! neutral *and settled*: a filter still ramping back towards flat is still
 //! touching the samples, and the badge must not light a block early. A stage
 //! that is switched on but happens not to be doing anything at this instant

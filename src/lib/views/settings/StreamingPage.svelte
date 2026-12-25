@@ -5,6 +5,7 @@
    *  later stages of phase 7, so their switches govern visibility only and
    *  are Hide by default: the sidebar offers only screens that work. */
 
+  import { formatSize } from '../../bytes';
   import { t } from '../../i18n/index.svelte';
   import SettingsPage from '../../settings/SettingsPage.svelte';
   import SettingRow from '../../settings/SettingRow.svelte';
@@ -123,6 +124,36 @@
       .sort((a, b) => a - b)
       .map((mb) => ({ value: mb, label: mb < 1024 ? `${mb} MB` : `${+(mb / 1024).toFixed(1)} GB` }))
   );
+
+  /** Bytes in the stream cache, or null until that is known. */
+  let cacheUsed = $state<number | null>(null);
+  let clearing = $state(false);
+
+  async function readCacheUsed() {
+    cacheUsed = await ipc.streamCacheSize().catch(() => null);
+  }
+
+  $effect(() => {
+    void readCacheUsed();
+  });
+
+  async function setCacheLimit(mb: number) {
+    await settings.setStreamingCacheMb(mb);
+    await readCacheUsed();
+  }
+
+  async function clearCache() {
+    if (clearing) return;
+    clearing = true;
+    try {
+      cacheUsed = await ipc.streamCacheClear();
+      if (cacheUsed > 0) toast.info(t('stream.cacheKept'));
+    } catch (e) {
+      fail(t('stream.cacheClearFailed'), e);
+    } finally {
+      clearing = false;
+    }
+  }
 </script>
 
 <SettingsPage
@@ -224,12 +255,28 @@
     label={t('stream.cache')}
     description={t('stream.cacheNote')}
   >
-    <SegmentedControl
-      label={t('stream.cacheSize')}
-      value={settings.streamingCacheMb}
-      options={cacheSizes}
-      onChange={(v) => settings.setStreamingCacheMb(v)}
-    />
+    <div class="folder cache">
+      {#if cacheUsed !== null}
+        <span class="used">
+          {cacheUsed > 0
+            ? t('stream.cacheUsed', { size: formatSize(cacheUsed) })
+            : t('stream.cacheEmpty')}
+        </span>
+      {/if}
+      <button
+        aria-label={t('stream.cacheClear')}
+        disabled={clearing || !cacheUsed}
+        onclick={clearCache}
+      >
+        {t('common.clear')}
+      </button>
+      <SegmentedControl
+        label={t('stream.cacheSize')}
+        value={settings.streamingCacheMb}
+        options={cacheSizes}
+        onChange={setCacheLimit}
+      />
+    </div>
   </SettingRow>
 
   <SettingRow
@@ -283,6 +330,17 @@
     font-size: 12.5px;
     color: var(--text-muted);
     user-select: text;
+  }
+
+  .cache {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .used {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
 
   .jamendo {

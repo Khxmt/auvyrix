@@ -129,6 +129,13 @@
   --case-edge: rgb(255 255 255 / 0.22);
   --case-sheen: rgb(255 255 255 / 0.3);
 
+  /* --- other people's logos ---
+     The colours Ko-fi and Solana give their own marks, so the same in every
+     theme. Only for `support/BrandMark.svelte`. */
+  --brand-kofi: #ff6433;
+  --brand-solana-from: #9945ff;
+  --brand-solana-to: #14f195;
+
   /* --- radii --- [skin] */
   --r-xs: 4px;
   --r-sm: 7px;

@@ -1,8 +1,8 @@
 # Third-party notices
 
-Auvyrix is GPL-3.0-or-later. Its visualiser and its country flags are other people's work, which
-this file credits. It covers those only: the ordinary library dependencies are listed, with their
-licences, by `package.json` and `src-tauri/Cargo.toml`.
+Auvyrix is GPL-3.0-or-later. Its visualiser, its country flags and two logos are other people's work,
+which this file credits. It covers those only: every library that ships, with its licence, is listed on the
+Credits page (Settings → General), from `src/lib/credits/libraries.json`.
 
 ## Country flags
 
@@ -34,6 +34,13 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+## Ko-fi and Solana logos
+
+The logos beside the support links in Settings → General are drawn from
+[Simple Icons](https://github.com/simple-icons/simple-icons), which is CC0 1.0. The logos themselves
+are trademarks of Ko-fi and of the Solana Foundation. They are there to say where the link and the
+address lead. Neither has anything to do with Auvyrix or endorses it.
 
 ## Butterchurn
 
@@ -105,7 +112,7 @@ credits those whose work it was remixed from.
 | Organic | Flexi, Amandio C | `flexi + amandio c - organic [random mashup 2]` |
 | Painterly Rogue Wave Strike | Flexi, Martin, Geiss | `Flexi, martin + geiss - painterly rogue wave strike` |
 | Pogo Cubes on Tokamak Matter | Flexi, Geiss | `flexi + geiss - pogo-cubes on tokamak matter (bccn Jelly V4)` |
-| Shipwrecked | Eo.S., Phat -Shipwreaked_v3.json | `Eo.S.+Phat -Shipwreaked_v3` |
+| Shipwrecked | Eo.S., Phat | `Eo.S.+Phat -Shipwreaked_v3` |
 | Songflower | Aderrasi | `Aderrasi - Songflower (Hybrid Plant+ NEOhm′s Internet Ghosts Remix)` |
 | Speak with the Orb | Eo.S., Phat | `Eo.S.+Phat Speak with the orb_rotation_mix_time_mod` |
 | Spectrum Bubble | Eo.S., Phat | `Eo.S.+Phat - spectrum bubble new colors_v2` |

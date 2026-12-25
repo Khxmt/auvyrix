@@ -822,7 +822,31 @@ impl Cache {
 
     /// Delete what may go now, without waiting for the next track to be opened.
     pub fn tidy(&self) {
-        self.evict(&self.open.lock());
+        self.evict(&self.open.lock(), self.limit());
+    }
+
+    /// Delete everything that may go, whatever the limit, which stays as it is.
+    /// What is open or spared is left alone.
+    pub fn clear(&self) {
+        self.evict(&self.open.lock(), 0);
+    }
+
+    /// Bytes the cached files take up.
+    pub fn size(&self) -> u64 {
+        let Ok(entries) = fs::read_dir(&self.dir) else { return 0 };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "part"))
+            // Asked of the file: Windows lets the folder's own figure fall
+            // behind for one that is still being written.
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .sum()
+    }
+
+    fn limit(&self) -> u64 {
+        self.limit_bytes.load(Ordering::Relaxed)
     }
 
     /// Stop every transfer and write its note, so that what it has survives the
@@ -836,7 +860,7 @@ impl Cache {
     /// Change the size limit. Takes effect at once, sparing what is open.
     pub fn set_limit(&self, bytes: u64) {
         self.limit_bytes.store(bytes, Ordering::Relaxed);
-        self.evict(&self.open.lock());
+        self.evict(&self.open.lock(), bytes);
     }
 
     /// The transfer for `key`, joined if it is open already and otherwise
@@ -856,7 +880,7 @@ impl Cache {
         }
 
         fs::create_dir_all(&self.dir)?;
-        self.evict(&open);
+        self.evict(&open, self.limit());
 
         let path = self.dir.join(art_key(key.as_bytes())).with_extension("part");
         let state = resume(&path, key).unwrap_or_default();
@@ -885,9 +909,9 @@ impl Cache {
         Ok(Lease { transfer, cache: Arc::clone(self) })
     }
 
-    /// Delete the least recently played files until the rest fit, along with
-    /// any that have no note. Never one that is open.
-    fn evict(&self, open: &HashMap<String, (Arc<Transfer>, usize)>) {
+    /// Delete the least recently played files until the rest fit in `limit`
+    /// bytes, along with any that have no note. Never one that is open.
+    fn evict(&self, open: &HashMap<String, (Arc<Transfer>, usize)>, limit: u64) {
         let Ok(entries) = fs::read_dir(&self.dir) else { return };
         let spared = self.spared.lock();
         let mut total = 0;
@@ -911,7 +935,6 @@ impl Cache {
             }
         }
         idle.sort();
-        let limit = self.limit_bytes.load(Ordering::Relaxed);
         for (_, size, path) in idle {
             if total <= limit {
                 break;
@@ -1274,6 +1297,37 @@ mod tests {
         rig.cache.set_limit(0);
         assert!(left("open") && !left("old"));
         drop(held);
+    }
+
+    #[test]
+    fn clearing_spares_what_is_in_use_and_leaves_the_limit_alone() {
+        let rig = rig(body(10_000));
+        for key in ["idle", "saving", "open"] {
+            read_all(&rig.open(key)).expect("filling the cache");
+        }
+        let path = |key: &str| rig.dir.path().join(art_key(key.as_bytes())).with_extension("part");
+        rig.cache.spare(["saving"].into_iter());
+        let held = rig.open("open");
+        assert_eq!(rig.cache.size(), 30_000);
+
+        rig.cache.clear();
+        assert!(!path("idle").exists() && !note_path(&path("idle")).exists());
+        assert!(path("saving").exists() && note_path(&path("saving")).exists());
+        assert_eq!(read_all(&held).expect("still there"), body(10_000));
+        assert_eq!(rig.cache.size(), 20_000);
+
+        // What is played next is kept as before.
+        read_all(&rig.open("next")).expect("reading");
+        rig.cache.tidy();
+        assert!(path("next").exists());
+    }
+
+    #[test]
+    fn a_cache_that_was_never_used_has_no_size() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = Cache::new(dir.path().join("streams"), 1 << 30, quick());
+        cache.clear();
+        assert_eq!(cache.size(), 0);
     }
 
     #[test]

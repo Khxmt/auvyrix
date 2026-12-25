@@ -141,10 +141,12 @@
     let unlisten: (() => void) | null = null;
     let disposed = false;
 
-    // The last track path the queue mirror was refreshed for. The refresh
-    // is one IPC round trip; this runs at ~60Hz and must not become one
-    // per frame, so it is guarded on the path changing.
+    // The last track the queue mirror was refreshed for. The refresh is one
+    // IPC round trip; this runs at ~60Hz and must not become one per frame,
+    // so it is guarded on the track changing. The path alone would miss a
+    // song queued twice in a row.
     let queuedPath: string | null | undefined;
+    let queuedAdvances: number | undefined;
 
     onPlayerState((snapshot) => {
       player.applySnapshot(snapshot);
@@ -156,8 +158,9 @@
       // ran out) to it before emitting. All that is left here is to mirror
       // the result when the track changed — once per track, not per frame.
       const path = snapshot.track?.path ?? null;
-      if (path !== queuedPath) {
+      if (path !== queuedPath || snapshot.advances !== queuedAdvances) {
         queuedPath = path;
+        queuedAdvances = snapshot.advances;
         playlist.refresh();
       }
     })
@@ -176,6 +179,9 @@
       .catch((e) => {
         if (!(e instanceof IpcUnavailableError)) console.error('player_snapshot failed', e);
       });
+    // The saved repeat and shuffle modes are in the queue from launch, and
+    // nothing is emitted until something plays, so they are asked for here.
+    playlist.refresh();
 
     return () => {
       disposed = true;

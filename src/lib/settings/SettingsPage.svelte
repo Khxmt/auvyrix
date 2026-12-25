@@ -12,7 +12,7 @@
   import { t } from '../i18n/index.svelte';
   import type { Snippet } from 'svelte';
   import Icon from '../icons/Icon.svelte';
-  import { ui } from '../stores/ui.svelte';
+  import { ui, type SettingsPageId } from '../stores/ui.svelte';
 
   interface Props {
     title: string;
@@ -25,12 +25,20 @@
      *  blocks of controls, not a list of labelled rows, and nesting those
      *  inside the rows card draws a border around a border. */
     bare?: boolean;
+    /** The page this one is opened from, where back and Escape lead. Omitted
+     *  for a category, which goes back to the root list. */
+    parent?: { page: SettingsPageId; title: string };
     children: Snippet;
   }
 
-  let { title, blurb, phase, bare = false, children }: Props = $props();
+  let { title, blurb, phase, bare = false, parent, children }: Props = $props();
 
   const planned = $derived(phase !== undefined);
+
+  function back() {
+    if (parent) ui.openSettingsPage(parent.page);
+    else ui.closeSettingsPage();
+  }
 
   function onKeyDown(e: KeyboardEvent) {
     if (e.key !== 'Escape') return;
@@ -38,7 +46,7 @@
     // fires regardless of the `inert` on the content behind it, so without this
     // one Escape would close the player *and* drop out of the sub-page.
     if (ui.playerOpen) return;
-    ui.closeSettingsPage();
+    back();
     e.preventDefault();
   }
 </script>
@@ -47,9 +55,9 @@
 
 <div class="page">
   <header class="head">
-    <button type="button" class="back" onclick={() => ui.closeSettingsPage()}>
+    <button type="button" class="back" onclick={back}>
       <Icon name="chevronLeft" size={17} />
-      <span>{t('nav.settings')}</span>
+      <span>{parent?.title ?? t('nav.settings')}</span>
     </button>
     <h1>
       {title}

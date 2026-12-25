@@ -365,16 +365,9 @@
   <TrackInfoDialog
     path={info}
     onClose={() => (info = null)}
-    onSaved={(saved) => {
-      library.refreshTrack(saved.path);
-      // The queue copied this file's title and cover when the list was
-      // played, so the rows the player paints from are corrected too.
-      playlist.retitle(saved.path, saved.title, saved.artist, saved.artwork_id);
-    }}
+    onSaved={(saved) => void library.tagsChanged([saved.path])}
     getPosition={() => player.displayPosition}
-    onArtworkApplied={() => {
-      if (info !== null) library.refreshTrack(info);
-    }}
+    onArtworkApplied={(paths) => void library.tagsChanged(paths)}
   />
 {/if}
 

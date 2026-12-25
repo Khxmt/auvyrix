@@ -6,8 +6,8 @@ Thanks for your interest. A few things are worth knowing before you open a pull 
 
 **Auvyrix is a clean-room project.** Do not contribute code, layouts, icons, skins, strings, or
 any other asset derived from a proprietary player — decompiled, disassembled, or copied from a
-closed-source application. This includes Poweramp, which inspired the category Auvyrix sits in but
-shares no code with it.
+closed-source application. This includes any proprietary player in the category Auvyrix sits in,
+with which it shares no code.
 
 Contributions must be your own work, or come from a source whose licence is compatible with
 GPL-3.0-or-later. If you have read decompiled output of a proprietary player, please do not
@@ -77,6 +77,12 @@ changes. Add or update a test that asserts a behind-revision row is re-read, the
 `npm run check` and the Rust compiler point at whatever is still missing. Neither can tell whether a
 sentence is right or fits, so look at the app in the new language at its smallest size. Write the
 translation yourself: strings from another player are not ours to use, in any language.
+
+### Adding, removing or updating a dependency
+
+Run `npm run credits` and commit what it changes. It rewrites the list behind Settings → General →
+Credits, which is where Auvyrix gives each library's licence. The licence must be
+compatible with GPL-3.0-or-later.
 
 Before pushing:
 

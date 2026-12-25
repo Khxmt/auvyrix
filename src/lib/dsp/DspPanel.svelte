@@ -97,7 +97,7 @@
    *  Shown only once the boost is enough to matter: a curve peaking at +7 dB
    *  will clip a loud master, and the preamp beside it is the answer. Below
    *  that it is noise on the screen. */
-  const peakWarning = $derived(dsp.enabled && dsp.eqEnabled && dsp.peakDb >= 6);
+  const peakWarning = $derived(dsp.live && dsp.eqEnabled && dsp.peakDb >= 6);
 
   /** What each indicator lamp reports.
    *
@@ -109,12 +109,13 @@
    *  Crossfade is the exception, and not an inconsistency: it happens between
    *  two decoders rather than inside the sample chain — the engine asks
    *  `crossfade_frames` without consulting `enabled` — so the master switch
-   *  does not take it out, and its lamp must not pretend otherwise. */
+   *  does not take it out, and its lamp must not pretend otherwise. Bit-perfect
+   *  mode takes out both. */
   const lamps = $derived({
-    eq: dsp.enabled && dsp.eqEnabled,
-    tone: dsp.enabled && dsp.toneEnabled,
-    limiter: dsp.enabled && dsp.limiter,
-    crossfade: dsp.crossfadeMs > 0
+    eq: dsp.live && dsp.eqEnabled,
+    tone: dsp.live && dsp.toneEnabled,
+    limiter: dsp.live && dsp.limiter,
+    crossfade: dsp.crossfadeMs > 0 && !dsp.bypassed
   });
 
   function bandLabel(index: number): string {
@@ -183,7 +184,11 @@
     </div>
 
     <span class="state" class:on={dsp.active}>
-      {dsp.active ? t('dsp.inPath') : t('dsp.nothingEngaged')}
+      {dsp.bypassed
+        ? t('dsp.bypassed')
+        : dsp.active
+          ? t('dsp.inPath')
+          : t('dsp.nothingEngaged')}
     </span>
 
     <Switch

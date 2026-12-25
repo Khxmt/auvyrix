@@ -115,7 +115,8 @@ class PlaylistState {
   /** Re-read the queue from Rust. Called when the engine changed track
    *  without a click — a gapless boundary, a crossfade, a loop — which the
    *  state pump has already applied Rust-side before emitting the event
-   *  that reaches us. */
+   *  that reaches us — and after a tag edit, which corrects the queue's
+   *  copies of a file's title and cover in Rust. */
   refresh() {
     ipc
       .queueState()
@@ -123,18 +124,6 @@ class PlaylistState {
       .catch((e) => {
         if (!(e instanceof IpcUnavailableError)) console.error('queue_state failed', e);
       });
-  }
-
-  /** Refresh the copied display fields of every row naming `path`, after a
-   *  tag edit. The queue rows were copied from the file when the list was
-   *  played, so without this the player keeps painting the old title and
-   *  cover for a file whose tags were just rewritten under it. */
-  retitle(path: string, title: string, subtitle: string, artworkId: string | null) {
-    run(
-      'queue_update_item',
-      ipc.queueUpdateItem(path, title, subtitle, artworkId),
-      this
-    );
   }
 
   /** Replace the queue without disturbing playback. */
@@ -192,7 +181,7 @@ class PlaylistState {
   }
 
   /** Replace the queue with a random run drawn from the whole library and
-   *  play it — "shuffle category". The run arrives shuffled by SQLite;
+   *  play it — "shuffle library". The run arrives shuffled by SQLite;
    *  Rust records shuffle as on with nothing to restore, so turning it off
    *  afterwards leaves this list as it arrived. The outcome comes back so
    *  the control that asked can say what happened rather than guess. */

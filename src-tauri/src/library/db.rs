@@ -1483,7 +1483,7 @@ pub fn tracks(
 
 /// `limit` tracks drawn at random from the whole library.
 ///
-/// What "shuffle category" plays: a run pulled from everything indexed rather
+/// What "shuffle library" plays: a run pulled from everything indexed rather
 /// than from whatever list happens to be on screen.
 ///
 /// Deliberately **not** a sixth [`TrackSort`] variant. Every variant there is
@@ -2256,61 +2256,105 @@ pub fn tracks_by_paths(conn: &Connection, paths: &[String]) -> Result<Vec<Track>
     Ok(out)
 }
 
-/// Overwrite one track’s editable tags in place and return its row, or `None`
-/// when the file was never scanned (the editor still writes the file itself;
-/// there is simply no row to update).
+/// Apply a tag edit to the library: the file's row, and the copies of its title,
+/// artist and cover that playlists and the history hold.
 ///
-/// Only the columns the main player’s tag editor owns are touched — totals,
-/// durations and ReplayGain stay as the scanner read them. The FTS update
-/// trigger keeps search in step, as it does for a rescan. `artwork_id` is the
-/// caller’s resolved cover key: the existing one for “keep”, the newly cached
-/// key for “replace”, the folder-art fallback (or `None`) for “remove” —
-/// mirroring what a rescan would compute, so editor and scanner agree.
+/// Only the columns the edit names are touched — totals, durations and
+/// ReplayGain stay as the scanner read them, except that a cleared track or disc
+/// number takes its total with it, as it does in the file. The FTS update
+/// trigger keeps search in step, as it does for a rescan.
+///
+/// `artwork_id` is the caller’s resolved cover key: `None` when the cover is not
+/// part of the edit, `Some(None)` when none is left. A file that was never
+/// scanned has no row, but may well be in a playlist.
 pub fn update_tags(
-    conn: &Connection,
+    conn: &mut Connection,
     path: &str,
-    edits: &super::tags::EditedTags,
-    artwork_id: Option<&str>,
-) -> Result<Option<Track>, DbError> {
-    let changed = conn.execute(
-        "UPDATE tracks SET title = ?2, artist = ?3, album = ?4, album_artist = ?5, \
-         genre = ?6, composer = ?7, comment = ?8, year = ?9, track_no = ?10, \
-         disc_no = ?11, artwork_id = ?12 \
+    edits: &super::tags::TagPatch,
+    artwork_id: Option<Option<&str>>,
+) -> Result<(), DbError> {
+    // The scanner titles an untitled file by its name, and so must a file whose
+    // title was just cleared.
+    let title = edits.title.as_deref().map(|title| match title {
+        "" => super::tags::title_from_path(Path::new(path)),
+        title => title.to_string(),
+    });
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE tracks SET
+             title = COALESCE(?2, title),
+             artist = COALESCE(?3, artist),
+             album = COALESCE(?4, album),
+             album_artist = COALESCE(?5, album_artist),
+             genre = COALESCE(?6, genre),
+             composer = COALESCE(?7, composer),
+             comment = COALESCE(?8, comment),
+             year = CASE WHEN ?9 THEN ?10 ELSE year END,
+             track_no = CASE WHEN ?11 THEN ?12 ELSE track_no END,
+             track_total = CASE WHEN ?11 AND ?12 IS NULL THEN NULL ELSE track_total END,
+             disc_no = CASE WHEN ?13 THEN ?14 ELSE disc_no END,
+             disc_total = CASE WHEN ?13 AND ?14 IS NULL THEN NULL ELSE disc_total END,
+             artwork_id = CASE WHEN ?15 THEN ?16 ELSE artwork_id END
          WHERE path = ?1 COLLATE NOCASE",
         params![
             path,
-            edits.title,
+            title,
             edits.artist,
             edits.album,
             edits.album_artist,
             edits.genre,
             edits.composer,
             edits.comment,
-            edits.year,
-            edits.track_no,
-            edits.disc_no,
-            artwork_id,
+            edits.year.is_some(),
+            edits.year.flatten(),
+            edits.track_no.is_some(),
+            edits.track_no.flatten(),
+            edits.disc_no.is_some(),
+            edits.disc_no.flatten(),
+            artwork_id.is_some(),
+            artwork_id.flatten(),
         ],
     )?;
-    if changed == 0 {
-        return Ok(None);
+    if title.is_some() || edits.artist.is_some() || artwork_id.is_some() {
+        for table in ["playlist_tracks", "recent_tracks"] {
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET
+                         title = COALESCE(?2, title),
+                         subtitle = COALESCE(?3, subtitle),
+                         artwork_id = CASE WHEN ?4 THEN ?5 ELSE artwork_id END
+                     WHERE path = ?1 COLLATE NOCASE"
+                ),
+                params![path, title, edits.artist, artwork_id.is_some(), artwork_id.flatten()],
+            )?;
+        }
     }
-    track_by_path(conn, path)
+    tx.commit()?;
+    Ok(())
 }
 
-/// Point one track’s cover key at `artwork_id` and nothing else — what an
-/// album-wide auto art apply needs for the album’s other tracks, whose tags
-/// the editor never opened and must not rewrite from a snapshot. Returns
-/// whether a row matched (an unscanned file has none to update).
-pub fn set_artwork_id(
-    conn: &Connection,
-    path: &str,
-    artwork_id: Option<&str>,
-) -> Result<bool, DbError> {
-    Ok(conn.execute(
-        "UPDATE tracks SET artwork_id = ?2 WHERE path = ?1 COLLATE NOCASE",
-        params![path, artwork_id],
-    )? > 0)
+/// Give playlists and the history the covers their files have now.
+///
+/// Both copy the cover key instead of joining `tracks`, and the key changes with
+/// the picture. The sweep at the end of a scan deletes the old picture, so
+/// without this a file whose cover was changed by another program would lose it
+/// everywhere but in the library. A file with no row keeps what it has.
+pub fn refresh_copied_covers(conn: &Connection) -> Result<(), DbError> {
+    for table in ["playlist_tracks", "recent_tracks"] {
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET artwork_id =
+                     (SELECT t.artwork_id FROM tracks t
+                       WHERE t.path = {table}.path COLLATE NOCASE LIMIT 1)
+                 WHERE EXISTS
+                     (SELECT 1 FROM tracks t
+                       WHERE t.path = {table}.path COLLATE NOCASE
+                         AND t.artwork_id IS NOT {table}.artwork_id)"
+            ),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 /// Tracks the library holds for one directory, in disc and track order.
@@ -3355,31 +3399,26 @@ mod tests {
         rec.disc_total = Some(2);
         upsert_batch(&mut conn, &[rec]).expect("seeding");
 
-        let edits = super::super::tags::EditedTags {
-            title: "New Title".into(),
-            artist: "New Artist".into(),
-            album: "Power".into(),
-            album_artist: "New Order".into(),
-            genre: "Synth-pop".into(),
-            composer: "Stephen Morris".into(),
-            comment: "ripped 2024".into(),
-            year: Some(1989),
-            track_no: Some(3),
-            track_total: Some(12),
-            disc_no: Some(1),
-            disc_total: Some(2),
-            art: super::super::tags::ArtEdit::Keep,
+        let edits = super::super::tags::TagPatch {
+            title: Some("New Title".into()),
+            composer: Some("Stephen Morris".into()),
+            year: Some(Some(1989)),
+            track_no: Some(Some(3)),
+            disc_no: Some(None),
+            ..Default::default()
         };
-        let updated = update_tags(&conn, r"c:\m\A\1.FLAC", &edits, Some("0123456789abcdef"))
-            .expect("update")
-            .expect("the row exists");
+        update_tags(&mut conn, r"c:\m\A\1.FLAC", &edits, Some(Some("0123456789abcdef")))
+            .expect("update");
+        let row = |conn: &Connection| {
+            track_by_path(conn, r"C:\M\a\1.flac").expect("lookup").expect("the row exists")
+        };
+        let updated = row(&conn);
         assert_eq!(updated.title, "New Title");
+        assert_eq!(updated.artist, "Old Artist", "not part of the edit");
         assert_eq!(updated.composer, "Stephen Morris");
-        assert_eq!(updated.comment, "ripped 2024");
         assert_eq!(updated.year, Some(1989));
-        assert_eq!(updated.track_no, Some(3));
-        assert_eq!(updated.track_total, Some(12), "a total the editor does not own survives");
-        assert_eq!(updated.disc_no, Some(1));
+        assert_eq!((updated.track_no, updated.track_total), (Some(3), Some(12)));
+        assert_eq!((updated.disc_no, updated.disc_total), (None, None), "cleared as a pair");
         assert_eq!(updated.artwork_id.as_deref(), Some("0123456789abcdef"));
 
         let hits = search(&conn, "Stephen", 10).expect("search");
@@ -3387,8 +3426,64 @@ mod tests {
         let hits = search(&conn, "New Title", 10).expect("search");
         assert_eq!(hits.len(), 1, "the FTS trigger followed the update");
 
-        let missing = update_tags(&conn, r"C:\M\nowhere.flac", &edits, None).expect("update");
-        assert!(missing.is_none(), "an unscanned path has no row to update");
+        let untitled =
+            super::super::tags::TagPatch { title: Some("".into()), ..Default::default() };
+        update_tags(&mut conn, r"C:\M\a\1.flac", &untitled, None).expect("update");
+        let updated = row(&conn);
+        assert_eq!(updated.title, "1", "titled by its file name, as a scan would");
+        assert_eq!(updated.artwork_id.as_deref(), Some("0123456789abcdef"), "the cover stays");
+        update_tags(&mut conn, r"C:\M\nowhere.flac", &edits, None).expect("no row is no error");
+    }
+
+    /// Playlists and the history hold copies. A cover key that has moved on
+    /// names a picture the next sweep deletes.
+    #[test]
+    fn copies_in_playlists_and_history_follow_an_edit_and_a_rescan() {
+        let mut conn = open_in_memory().expect("opening the database");
+        let path = r"C:\M\a\1.flac";
+        let mut rec = record(path, "Old", "Artist", "Album");
+        rec.artwork_id = Some("00000000000000aa".into());
+        upsert_batch(&mut conn, std::slice::from_ref(&rec)).expect("seeding");
+        for file in [path, r"C:\elsewhere\x.flac"] {
+            for table in ["playlist_tracks (playlist_id, position,", "recent_tracks (played_at,"] {
+                let first = if table.starts_with("playlist") {
+                    "1, (SELECT COUNT(*) FROM playlist_tracks),"
+                } else {
+                    "1,"
+                };
+                conn.execute("INSERT OR IGNORE INTO playlists VALUES (1, 'p', 0, 0)", [])
+                    .expect("p");
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table} path, title, subtitle, artwork_id)
+                         VALUES ({first} ?1, 'Old', 'Artist', '00000000000000aa')"
+                    ),
+                    [file],
+                )
+                .expect("a copy");
+            }
+        }
+        let copies = |conn: &Connection| -> Vec<(String, String)> {
+            let sql = "SELECT title, artwork_id FROM playlist_tracks
+                       UNION ALL SELECT title, artwork_id FROM recent_tracks ORDER BY 1, 2";
+            let mut stmt = conn.prepare(sql).expect("query");
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).expect("rows");
+            rows.map(|row| row.expect("a row")).collect()
+        };
+
+        let edits =
+            super::super::tags::TagPatch { title: Some("New".into()), ..Default::default() };
+        update_tags(&mut conn, path, &edits, Some(Some("00000000000000bb"))).expect("update");
+        let (new, old) = (("New", "00000000000000bb"), ("Old", "00000000000000aa"));
+        let expect = |rows: [(&str, &str); 4]| rows.map(|(a, b)| (a.to_string(), b.to_string()));
+        assert_eq!(copies(&conn), expect([new, new, old, old]));
+
+        // Another program changed the cover, and a scan picked it up.
+        rec.artwork_id = Some("00000000000000cc".into());
+        upsert_batch(&mut conn, &[rec]).expect("rescan");
+        refresh_copied_covers(&conn).expect("refresh");
+        let new = ("New", "00000000000000cc");
+        assert_eq!(copies(&conn), expect([new, new, old, old]), "an unscanned file keeps its own");
     }
 
     #[test]

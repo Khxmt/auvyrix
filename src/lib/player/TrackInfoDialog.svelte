@@ -6,7 +6,8 @@
    *  Saving goes through `library_update_tags`: the file is rewritten unless
    *  it is the loaded track, in which case the rewrite waits for it to unload
    *  and the result comes back `deferred` (the library row is updated either
-   *  way, and [`onSaved`] lets the caller refresh it). Directory is shown
+   *  way, and [`onSaved`] lets the caller refresh it). Only the fields that
+   *  were changed are sent, so the others stay as the file has them. Directory is shown
    *  read-only — moving a file is not a tag edit — and cover art is replaced
    *  from a chosen image or removed; removing falls back to a `cover.jpg`
    *  beside the track, exactly as a rescan would resolve it.
@@ -23,6 +24,7 @@
   import { ipc, IpcUnavailableError } from '../ipc';
   import type { TrackTagInfo } from '../ipc';
   import { SOURCES, sourceOf } from '../sources';
+  import { changedFields, numberOrNull, type NumberField } from '../tag-form';
 
   interface Props {
     /** Absolute path of the file to view and edit, frozen by the caller at
@@ -38,10 +40,10 @@
      *  position (which changes every engine tick) out of this dialog’s
      *  props — see the frozen-path contract above. */
     getPosition?: () => number;
-    /** Called when an auto art search has already written a confident match
-     *  to this file (and its album), so the caller can refresh the library
-     *  row and the queue rows it is painting from. */
-    onArtworkApplied?: (artworkId: string) => void;
+    /** Called when an auto art search has already written a confident match,
+     *  with every file of the album that got it, so the caller can refresh
+     *  what it is painting from. */
+    onArtworkApplied?: (paths: string[]) => void;
   }
 
   let { path, onClose, onSaved, getPosition, onArtworkApplied }: Props = $props();
@@ -77,8 +79,8 @@
   let error = $state<string | null>(null);
 
   // The form. Text fields are whole values (empty clears the tag); the
-  // numeric ones stay strings while editing so a cleared field is empty
-  // rather than 0, and become null on save.
+  // numeric ones are read through `numberOrNull`, where a cleared field is
+  // null rather than 0.
   let title = $state('');
   let artist = $state('');
   let album = $state('');
@@ -86,9 +88,9 @@
   let genre = $state('');
   let composer = $state('');
   let comment = $state('');
-  let year = $state('');
-  let trackNo = $state('');
-  let discNo = $state('');
+  let year = $state<NumberField>(null);
+  let trackNo = $state<NumberField>(null);
+  let discNo = $state<NumberField>(null);
 
   type ArtAction = 'keep' | 'replace' | 'remove';
   let artAction = $state<ArtAction>('keep');
@@ -98,12 +100,10 @@
    *  immediately — before any save. Content-addressed, so the save reuses it. */
   let previewArtworkId = $state<string | null>(null);
   let artPreviewing = $state(false);
-  /** Auto-search state: the cached preview key staged for Save, whether that
-   *  art is already written to the album (so re-saving with it is a no-op
-   *  embed, not a pending change), the in-flight flag, and the outcome line
-   *  shown under the art name. */
+  /** Auto-search state: the preview key staged for Save, the in-flight flag,
+   *  and the outcome line shown under the art name. A cover the search has
+   *  already written is not staged: it is the file's own by then. */
   let stagedArtworkKey = $state<string | null>(null);
-  let artAlreadyApplied = $state(false);
   let autoSearching = $state(false);
   let autoNote = $state<string | null>(null);
 
@@ -158,9 +158,9 @@
         genre = tags.genre;
         composer = tags.composer;
         comment = tags.comment;
-        year = tags.year === null ? '' : String(tags.year);
-        trackNo = tags.track_no === null ? '' : String(tags.track_no);
-        discNo = tags.disc_no === null ? '' : String(tags.disc_no);
+        year = tags.year;
+        trackNo = tags.track_no;
+        discNo = tags.disc_no;
         void tick().then(() => {
           if (current) firstField?.focus();
         });
@@ -211,7 +211,6 @@
       chosenArt = picked;
       previewArtworkId = key;
       stagedArtworkKey = null;
-      artAlreadyApplied = false;
       autoNote = null;
       artAction = 'replace';
     } catch (e) {
@@ -225,42 +224,44 @@
   }
 
   /** Search cover art online for this song. A confident match has already
-   *  been written to every track of the album by the backend — the preview
-   *  shows it, `artAlreadyApplied` keeps it out of the unsaved-changes
-   *  warning, and the caller refreshes what it paints from. A weak match
-   *  writes nothing and only stages the preview (embedded on Save via its
-   *  cache key), because overwriting a whole album on a guess is not a
-   *  kindness. */
+   *  been written to every track of the album by the backend, so it is shown
+   *  as this file's cover, with nothing left to save, and the caller refreshes
+   *  what it paints from. A weak match writes nothing and only stages the
+   *  preview (embedded on Save via its key), because overwriting a whole album
+   *  on a guess is not a kindness. */
   async function autoSearchArt() {
     if (busy || artPreviewing || autoSearching) return;
     autoSearching = true;
     error = null;
     try {
       const out = await ipc.autoArtwork(path);
-      previewArtworkId = out.artwork_id;
       chosenArt = null;
-      stagedArtworkKey = out.artwork_id;
-      artAction = 'replace';
-      const written = out.applied + out.deferred;
-      if (out.confident && written > 0) {
-        artAlreadyApplied = true;
-        if (info) info.artwork_id = out.artwork_id;
+      if (out.paths.length > 0) {
         const notes = [
           tn('info.artApplied', out.album_tracks, {
             candidate: out.candidate,
             source: out.source,
-            written
+            written: out.paths.length
           })
         ];
         if (out.deferred > 0) notes.push(t('info.artDeferred', { count: out.deferred }));
         if (out.failed > 0) notes.push(t('info.artFailed', { count: out.failed }));
         autoNote = notes.join(' · ');
-        onArtworkApplied?.(out.artwork_id);
+        onArtworkApplied?.(out.paths);
       } else {
-        artAlreadyApplied = false;
         autoNote = out.confident
           ? t('info.artWriteFailed', { candidate: out.candidate, source: out.source })
           : t('info.artLowConfidence', { candidate: out.candidate, source: out.source });
+      }
+      const here = path.toLowerCase();
+      if (info && out.paths.some((written) => written.toLowerCase() === here)) {
+        info.artwork_id = out.artwork_id;
+        info.has_art = true;
+        artAction = 'keep';
+      } else {
+        previewArtworkId = out.artwork_id;
+        stagedArtworkKey = out.artwork_id;
+        artAction = 'replace';
       }
     } catch (e) {
       error =
@@ -272,32 +273,29 @@
     }
   }
 
-  function numberOrNull(text: string): number | null {
-    const trimmed = text.trim();
-    if (!trimmed) return null;
-    const value = Number(trimmed);
-    return Number.isFinite(value) ? Math.trunc(value) : null;
-  }
+  /** The fields that differ from what was loaded, which is what `save` sends.
+   *  Numbers are compared as numbers, so retyping `1989` over `1989` is not a
+   *  change. */
+  const edits = $derived.by(() => {
+    if (info === null) return {};
+    const form = {
+      title,
+      artist,
+      album,
+      album_artist: albumArtist,
+      genre,
+      composer,
+      comment,
+      year: numberOrNull(year),
+      track_no: numberOrNull(trackNo),
+      disc_no: numberOrNull(discNo)
+    };
+    return changedFields<typeof form>(info, form);
+  });
 
-  /** Whether the tags form differs from what was loaded — the same fields
-   *  `save` sends, compared as values (numbers parsed, so retyping `1989`
-   *  over `1989` is not a change). Cover-art intent counts: choosing a
-   *  replacement or marking removal is an edit until saved or undone. */
-  const tagsDirty = $derived(
-    info !== null &&
-      (title !== info.title ||
-        artist !== info.artist ||
-        album !== info.album ||
-        albumArtist !== info.album_artist ||
-        genre !== info.genre ||
-        composer !== info.composer ||
-        comment !== info.comment ||
-        numberOrNull(year) !== info.year ||
-        numberOrNull(trackNo) !== info.track_no ||
-        numberOrNull(discNo) !== info.disc_no ||
-        artAction === 'remove' ||
-        (artAction === 'replace' && !artAlreadyApplied))
-  );
+  /** Cover-art intent counts: choosing a replacement or marking removal is an
+   *  edit until saved or undone. */
+  const tagsDirty = $derived(Object.keys(edits).length > 0 || artAction !== 'keep');
 
   /** The one way out of this dialog besides saving: close, but warn first
    *  when either tab holds unsaved edits. Every close affordance (✕,
@@ -321,16 +319,7 @@
     error = null;
     try {
       const saved = await ipc.updateTags(path, {
-        title,
-        artist,
-        album,
-        album_artist: albumArtist,
-        genre,
-        composer,
-        comment,
-        year: numberOrNull(year),
-        track_no: numberOrNull(trackNo),
-        disc_no: numberOrNull(discNo),
+        ...edits,
         art_action: artAction,
         art_path: artAction === 'replace' ? chosenArt : null,
         art_key: artAction === 'replace' ? stagedArtworkKey : null
@@ -466,6 +455,8 @@
               <span class="art-name">{t('info.willRemove')}</span>
             {:else if info?.has_art}
               <span class="art-name">{t('info.embedded')}</span>
+            {:else if info?.artwork_id}
+              <span class="art-name">{t('info.folderArt')}</span>
             {:else}
               <span class="art-name">{t('info.noneEmbedded')}</span>
             {/if}
@@ -497,8 +488,8 @@
                   disabled={busy || artPreviewing || autoSearching}
                   onclick={() => {
                     artAction = 'keep';
-                    artAlreadyApplied = false;
                     stagedArtworkKey = null;
+                    autoNote = null;
                   }}
                 >
                   {t('info.keepOriginal')}

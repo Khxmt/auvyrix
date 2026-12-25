@@ -121,11 +121,16 @@ export interface WindowEffectStatus {
  *  falls back to the default when the stream is opened.
  *
  *  `buffer_ms` is the exclusive-mode device period. Shared mode ignores it —
- *  there the mixer owns the period. */
+ *  there the mixer owns the period.
+ *
+ *  `bit_perfect` overrides `exclusive` and the DSP settings while it is on, and
+ *  changes neither. It is a request, like `exclusive`: whether the result is
+ *  bit-perfect is in the player snapshot. */
 export interface AudioSettings {
   device_id: string | null;
   exclusive: boolean;
   buffer_ms: number;
+  bit_perfect: boolean;
 }
 
 /** Library settings: the folder the Folders view reopens, and the roots the
@@ -346,7 +351,7 @@ export interface EmbeddedLyricsOutcome {
  *  already been written to the album — `applied` files now, `deferred` ones
  *  queued until unload, `failed` ones that could not be written. A weak
  *  match writes nothing and returns only the cached `artwork_id` preview to
- *  stage. */
+ *  stage. `paths` are the files that have the new cover or are about to. */
 export interface AutoArtworkOutcome {
   artwork_id: string;
   source: string;
@@ -356,28 +361,28 @@ export interface AutoArtworkOutcome {
   deferred: number;
   failed: number;
   album_tracks: number;
+  paths: string[];
 }
 
-/** What a tag-editor save overwrites. Text fields are the whole new value —
- *  empty clears the tag; numeric fields are null when cleared. `art_action`
- *  is `'keep'`, `'remove'` or `'replace'` (with `art_path` picked from disk,
- *  or `art_key` — a cached preview key from the auto art search — for the
- *  last). */
+/** What a tag-editor save changes. A field left out stays as the file has it;
+ *  an empty text or a null number clears it. `art_action` is `'keep'`,
+ *  `'remove'` or `'replace'` (with `art_path` picked from disk, or `art_key` —
+ *  the preview key of the auto art search — for the last). */
 export interface TrackTagEdits {
-  title: string;
-  artist: string;
-  album: string;
-  album_artist: string;
-  genre: string;
-  composer: string;
-  comment: string;
-  year: number | null;
-  track_no: number | null;
-  disc_no: number | null;
-  art_action: string;
-  art_path: string | null;
-  /** Cached preview key to embed instead of a picked file (auto art search). */
-  art_key: string | null;
+  title?: string;
+  artist?: string;
+  album?: string;
+  album_artist?: string;
+  genre?: string;
+  composer?: string;
+  comment?: string;
+  year?: number | null;
+  track_no?: number | null;
+  disc_no?: number | null;
+  art_action: 'keep' | 'remove' | 'replace';
+  art_path?: string | null;
+  /** The cover auto art search found, embedded instead of a picked file. */
+  art_key?: string | null;
 }
 
 /** One row of the album browse. `artist` is the album artist where tagged,
@@ -530,6 +535,15 @@ export interface StreamingSettings {
 
 /** Somewhere music is streamed from. Jamendo needs an ID of the listener's own. */
 export type SourceId = 'archive' | 'jamendo';
+
+/** Something on the Credits page, named the way `credits.rs` finds its page: a
+ *  Rust library, an npm package, or one of the few things in neither registry. */
+export interface Credit {
+  from: 'crate' | 'npm' | 'project';
+  name: string;
+  /** Only a library has one. */
+  version?: string;
+}
 
 /** What is known about the listener's Jamendo client ID. Never the ID. */
 export interface JamendoStatus {
@@ -887,6 +901,20 @@ export interface TrackSnapshot {
   replay_gain_album_db: number | null;
 }
 
+/** A reason the engine gives for playback not being bit-perfect. Each has its
+ *  words under `blocker.*`. */
+export type BitPerfectBlocker =
+  | 'lossy_source'
+  | 'exclusive_off'
+  | 'exclusive_refused'
+  | 'volume'
+  | 'dsp'
+  | 'replay_gain'
+  | 'crossfade'
+  | 'rate'
+  | 'depth'
+  | 'channels';
+
 /** One coalesced view of engine state, delivered on `player:state` at ~60Hz. */
 export interface EngineSnapshot {
   state: PlayState;
@@ -896,6 +924,9 @@ export interface EngineSnapshot {
   volume: number;
   /** Set by the engine alone. Always false in shared mode. */
   bit_perfect: boolean;
+  /** Everything that keeps `bit_perfect` from being true. Empty when it is
+   *  true, and when nothing is loaded. */
+  bit_perfect_blockers: BitPerfectBlocker[];
   /** Rate the device was opened at; 0 when nothing is open. */
   device_rate: number;
   /** Significant bits the device was opened at; 0 when nothing is open.
@@ -923,6 +954,9 @@ export interface EngineSnapshot {
   /** Set while the track is a stream, null for a file. */
   stream: StreamStatus | null;
   track: TrackSnapshot | null;
+  /** How many times the engine has moved on to the next track by itself. The
+   *  sign of a new track when a song follows itself and the path is the same. */
+  advances: number;
 }
 
 export interface FolderEntry {
@@ -1047,6 +1081,11 @@ interface Commands {
   stream_album: { args: { key: string }; returns: StreamAlbum };
   /** What this machine can convert to. */
   stream_conversions: { args: void; returns: ConvertId[] };
+  /** Bytes of streamed audio on disk. */
+  stream_cache_size: { args: void; returns: number };
+  /** Delete the streamed audio on disk. Returns the bytes that are left: what
+   *  is playing, or still to be saved, stays. */
+  stream_cache_clear: { args: void; returns: number };
   /** An album's cover as a thumbnail key, or null when it has none. */
   stream_artwork: { args: { key: string }; returns: string | null };
   /** One row of the Discover home page. `today` is the local date. */
@@ -1063,6 +1102,8 @@ interface Commands {
   jamendo_status: { args: void; returns: JamendoStatus };
   /** Open the site where a client ID is made. */
   jamendo_open_portal: { args: void; returns: void };
+  /** Open the page of something on the Credits page in the default browser. */
+  credits_open_page: { args: { credit: Credit }; returns: void };
   /** Save an album, or some `tracks` of it, in `format` where a track has it
    *  and in the best there is where it does not. Null means all, and best. */
   download_start: {
@@ -1163,11 +1204,6 @@ interface Commands {
     args: { source: string; items: QueueItem[] };
     returns: QueueSnapshot;
   };
-  /** Refresh one path’s copied display fields after a tag edit. */
-  queue_update_item: {
-    args: { path: string; title: string; subtitle: string; artwork_id: string | null };
-    returns: QueueSnapshot;
-  };
   queue_enqueue: { args: { items: QueueItem[] }; returns: QueueSnapshot };
   queue_remove: { args: { index: number }; returns: QueueSnapshot };
   queue_move: { args: { from: number; to: number }; returns: QueueSnapshot };
@@ -1239,7 +1275,7 @@ interface Commands {
   /** Every track, paged and optionally narrowed. See {@link TrackPageQuery}. */
   library_years: { args: void; returns: (number | null)[] };
   library_tracks: { args: TrackPageQuery; returns: LibraryTrack[] };
-  /** A random run of tracks from the whole library, for "shuffle category".
+  /** A random run of tracks from the whole library, for "shuffle library".
    *  No offset: a random order has no page two to resume. */
   library_random_tracks: { args: { limit?: number }; returns: LibraryTrack[] };
   library_album_tracks: {
@@ -1256,8 +1292,9 @@ interface Commands {
   library_tracks_by_paths: { args: { paths: string[] }; returns: LibraryTrack[] };
   /** One file’s tags as read from the file, for the main player’s ⋯ editor. */
   library_track_tags: { args: { path: string }; returns: TrackTagInfo };
-  /** Write the tag editor’s values into the file (deferred while it is
-   *  loaded) and its library row; returns the tags as saved. */
+  /** Write what the tag editor changed into the file (deferred while it is
+   *  loaded), its library row, and its copies in playlists, the history and
+   *  the queue; returns the tags as saved. */
   library_update_tags: {
     args: { path: string; edits: TrackTagEdits };
     returns: TrackTagInfo;
@@ -1334,6 +1371,8 @@ export const ipc = {
     call('stream_search', { source, query, cursor }),
   streamAlbum: (key: string) => call('stream_album', { key }),
   streamConversions: () => call('stream_conversions'),
+  streamCacheSize: () => call('stream_cache_size'),
+  streamCacheClear: () => call('stream_cache_clear'),
   streamArtwork: (key: string) => call('stream_artwork', { key }),
   streamShelf: (source: SourceId, shelf: ShelfId, today: string) =>
     call('stream_shelf', { source, shelf, today }),
@@ -1343,6 +1382,9 @@ export const ipc = {
   jamendoSetId: (id: string | null) => call('jamendo_set_id', { id }),
   jamendoStatus: () => call('jamendo_status'),
   jamendoOpenPortal: () => call('jamendo_open_portal'),
+  /** Only the name goes over: a `Library` carries its licence as well. */
+  creditsOpenPage: ({ from, name, version = '' }: Credit) =>
+    call('credits_open_page', { credit: { from, name, version } }),
   downloadStart: (
     album: string,
     tracks: string[] | null,
@@ -1399,8 +1441,6 @@ export const ipc = {
   queueNext: () => call('queue_next'),
   queuePrevious: () => call('queue_previous'),
   queueSetList: (source: string, items: QueueItem[]) => call('queue_set_list', { source, items }),
-  queueUpdateItem: (path: string, title: string, subtitle: string, artworkId: string | null) =>
-    call('queue_update_item', { path, title, subtitle, artwork_id: artworkId }),
   queueEnqueue: (items: QueueItem[]) => call('queue_enqueue', { items }),
   queueRemove: (index: number) => call('queue_remove', { index }),
   queueMove: (from: number, to: number) => call('queue_move', { from, to }),

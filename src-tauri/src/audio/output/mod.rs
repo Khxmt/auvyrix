@@ -32,12 +32,15 @@
 //! it from any thread.
 
 #[cfg(windows)]
+pub mod endpoint_volume;
+#[cfg(windows)]
 pub mod exclusive;
 pub mod file;
 pub mod shared;
 
 use serde::{Deserialize, Serialize};
 
+use super::dither::Dither;
 use super::ring::Consumer;
 
 /// Sample formats Auvyrix can hand to a device.
@@ -50,6 +53,9 @@ pub enum SampleFormat {
     I16,
     /// 24 significant bits in 32 bits of storage.
     I24,
+    /// 24 bits in three bytes. The same samples as [`I24`](Self::I24) without
+    /// the padding, and the only 24-bit layout some USB drivers accept.
+    I24Packed,
     I32,
     F32,
 }
@@ -59,7 +65,7 @@ impl SampleFormat {
     pub fn bits(self) -> u32 {
         match self {
             Self::I16 => 16,
-            Self::I24 => 24,
+            Self::I24 | Self::I24Packed => 24,
             Self::I32 | Self::F32 => 32,
         }
     }
@@ -90,6 +96,7 @@ impl StreamFormat {
     pub fn frame_bytes(&self) -> usize {
         let per_sample = match self.format {
             SampleFormat::I16 => 2,
+            SampleFormat::I24Packed => 3,
             SampleFormat::I24 | SampleFormat::I32 | SampleFormat::F32 => 4,
         };
         per_sample * self.channels as usize
@@ -197,6 +204,52 @@ pub trait AudioSink {
     }
 }
 
+/// A volume control that belongs to the device, behind the samples rather than
+/// in them. See `endpoint_volume`.
+pub trait DeviceLevel {
+    /// Which endpoint this is the control of.
+    fn id(&self) -> &str;
+
+    /// Where it stands, 0 to 1, with a muted device at 0. `None` once the
+    /// device has gone.
+    fn level(&self) -> Option<f32>;
+
+    /// Set it, 0 to 1. Zero mutes.
+    fn set_level(&mut self, level: f32);
+
+    /// Move it by some decibels, as far as its range goes.
+    fn shift_db(&mut self, by: f32);
+}
+
+/// Where the engine gets a [`DeviceLevel`] from: the device of this id, or the
+/// default one. A function so that a test can bring its own, and never turn
+/// the volume of the machine it runs on.
+pub type LevelSource = fn(Option<&str>) -> Option<Box<dyn DeviceLevel>>;
+
+/// The hardware volume of an output device, `None` if it has none.
+pub fn device_level(id: Option<&str>) -> Option<Box<dyn DeviceLevel>> {
+    #[cfg(windows)]
+    {
+        endpoint_volume::EndpointVolume::open(id).map(|level| Box::new(level) as _)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+/// `level` moved by some decibels and kept in its range. Anything that is not
+/// a number leaves it where it was: the result goes to an amplifier.
+pub fn shifted_db(level: f32, by: f32, min: f32, max: f32) -> f32 {
+    let wanted = level + by;
+    if wanted.is_finite() && min <= max {
+        wanted.clamp(min, max)
+    } else {
+        level
+    }
+}
+
 /// The narrowest integer [`SampleFormat`] that holds `bits` significant bits.
 ///
 /// Depth 20 (a legal FLAC depth) maps to `I24`: the sample is left-justified
@@ -220,11 +273,21 @@ pub fn smallest_format_for_bits(bits: u32) -> SampleFormat {
 /// sample preserves its value, narrowing would discard bits. A float request
 /// (a lossy source has no native depth to preserve) tries the integer
 /// formats widest first.
+///
+/// Wherever 24 bits is tried it is tried in both layouts, padded and packed.
+/// They carry the same samples, and a driver that takes only one of them does
+/// not say which.
 pub fn exclusive_candidates(requested: StreamFormat) -> Vec<StreamFormat> {
     let order: &[SampleFormat] = match requested.format {
-        SampleFormat::F32 => &[SampleFormat::I32, SampleFormat::I24, SampleFormat::I16],
-        SampleFormat::I16 => &[SampleFormat::I16, SampleFormat::I24, SampleFormat::I32],
-        SampleFormat::I24 => &[SampleFormat::I24, SampleFormat::I32],
+        SampleFormat::F32 => {
+            &[SampleFormat::I32, SampleFormat::I24, SampleFormat::I24Packed, SampleFormat::I16]
+        }
+        SampleFormat::I16 => {
+            &[SampleFormat::I16, SampleFormat::I24, SampleFormat::I24Packed, SampleFormat::I32]
+        }
+        SampleFormat::I24 | SampleFormat::I24Packed => {
+            &[SampleFormat::I24, SampleFormat::I24Packed, SampleFormat::I32]
+        }
         SampleFormat::I32 => &[SampleFormat::I32],
     };
     order.iter().map(|&f| StreamFormat::new(requested.sample_rate, requested.channels, f)).collect()
@@ -245,8 +308,9 @@ pub fn i32_to_f32(v: i32) -> f32 {
 /// that matches the source depth it is a pure narrowing of the storage —
 /// `I16` keeps the top two bytes, `I24` keeps the whole 32-bit word (24
 /// significant bits left-justified in a 32-bit container, which is the
-/// layout WASAPI describes with `wValidBitsPerSample = 24`), `I32` keeps
-/// everything including the low bits a float round-trip would have lost.
+/// layout WASAPI describes with `wValidBitsPerSample = 24`), `I24Packed` keeps
+/// the top three bytes of it, `I32` keeps everything including the low bits a
+/// float round-trip would have lost.
 pub fn encode_i32_into(src: &[i32], format: SampleFormat, out: &mut Vec<u8>) {
     out.clear();
     match format {
@@ -254,6 +318,12 @@ pub fn encode_i32_into(src: &[i32], format: SampleFormat, out: &mut Vec<u8>) {
             out.reserve(src.len() * 2);
             for &v in src {
                 out.extend_from_slice(&((v >> 16) as i16).to_le_bytes());
+            }
+        }
+        SampleFormat::I24Packed => {
+            out.reserve(src.len() * 3);
+            for &v in src {
+                out.extend_from_slice(&v.to_le_bytes()[1..]);
             }
         }
         SampleFormat::I24 | SampleFormat::I32 => {
@@ -274,23 +344,42 @@ pub fn encode_i32_into(src: &[i32], format: SampleFormat, out: &mut Vec<u8>) {
 /// Encode `f32` samples in `[-1, 1]` as little-endian device bytes.
 ///
 /// `out` is cleared first. Float sources (lossy codecs, float WAV) and any
-/// block that went through the float chain land here. Integer conversion
-/// truncates toward zero after scaling — deliberately no dithering: dither
-/// is a DSP decision (phase 5), and quietly adding noise here would make a
-/// supposedly untouched path nondeterministic.
-pub fn encode_f32_into(src: &[f32], format: SampleFormat, out: &mut Vec<u8>) {
+/// block that went through the float chain land here, so nothing that arrives
+/// is still the file's own integer samples: those take [`encode_i32_into`].
+///
+/// 16 bits is dithered, except for a block that is all zeros, which stays
+/// silent. 24 is only rounded: its last step is below what any converter
+/// resolves, and `f32` has no more bits than that to give.
+pub fn encode_f32_into(src: &[f32], format: SampleFormat, dither: &mut Dither, out: &mut Vec<u8>) {
+    /// The nearest 24-bit value, left-justified in 32.
+    fn i24(sample: f32) -> i32 {
+        let value = (f64::from(sample) * 8_388_608.0).round();
+        (value.clamp(-8_388_608.0, 8_388_607.0) as i32) << 8
+    }
+
     out.clear();
     match format {
         SampleFormat::I16 => {
             out.reserve(src.len() * 2);
+            let silent = src.iter().all(|&s| s == 0.0);
             for &s in src {
-                let v = (f64::from(s.clamp(-1.0, 1.0)) * 32_768.0) as i16;
+                let v = if silent { 0 } else { dither.to_i16(s) };
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
-        SampleFormat::I24 | SampleFormat::I32 => {
-            // Both are a 32-bit word on the wire; I24 leaves the low byte
-            // zero below the 24th bit because the scale is 2^31, not 2^23.
+        SampleFormat::I24 => {
+            out.reserve(src.len() * 4);
+            for &s in src {
+                out.extend_from_slice(&i24(s).to_le_bytes());
+            }
+        }
+        SampleFormat::I24Packed => {
+            out.reserve(src.len() * 3);
+            for &s in src {
+                out.extend_from_slice(&i24(s).to_le_bytes()[1..]);
+            }
+        }
+        SampleFormat::I32 => {
             out.reserve(src.len() * 4);
             for &s in src {
                 let v = (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_648.0) as i32;
@@ -351,6 +440,8 @@ mod tests {
         assert_eq!(StreamFormat::new(44_100, 2, SampleFormat::I32).frame_bytes(), 8);
         // I24 is padded to 4 bytes of storage, not packed into 3.
         assert_eq!(StreamFormat::new(96_000, 2, SampleFormat::I24).frame_bytes(), 8);
+        // The packed one is.
+        assert_eq!(StreamFormat::new(96_000, 2, SampleFormat::I24Packed).frame_bytes(), 6);
         assert_eq!(StreamFormat::new(48_000, 6, SampleFormat::F32).frame_bytes(), 24);
     }
 
@@ -358,6 +449,7 @@ mod tests {
     fn only_integer_formats_can_be_bit_perfect() {
         assert!(SampleFormat::I16.is_integer());
         assert!(SampleFormat::I24.is_integer());
+        assert!(SampleFormat::I24Packed.is_integer());
         assert!(SampleFormat::I32.is_integer());
         assert!(!SampleFormat::F32.is_integer(), "float cannot round-trip integer samples exactly");
     }
@@ -393,6 +485,13 @@ mod tests {
         let decoded: Vec<i32> =
             out.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(decoded, samples, "the I24 container word is the MSB-aligned i32");
+
+        encode_i32_into(&samples, SampleFormat::I24Packed, &mut out);
+        assert_eq!(out.len(), samples.len() * 3);
+        let decoded: Vec<i32> =
+            out.chunks_exact(3).map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]])).collect();
+        let expected: Vec<i32> = samples.iter().map(|&v| v & !0xFF).collect();
+        assert_eq!(decoded, expected, "packed is the top 24 bits and nothing else");
     }
 
     #[test]
@@ -415,21 +514,54 @@ mod tests {
 
     #[test]
     fn f32_encoding_clamps_and_scales() {
+        let mut dither = Dither::default();
         let mut out = Vec::new();
-        encode_f32_into(&[0.0, 1.0, -1.0, 2.0, -2.0], SampleFormat::I16, &mut out);
-        let decoded: Vec<i16> =
-            out.chunks_exact(2).map(|c| i16::from_le_bytes(c.try_into().unwrap())).collect();
-        assert_eq!(decoded, [0, 32767, -32768, 32767, -32768]);
+        encode_f32_into(&[0.0, 1.0, -1.0, 2.0, -2.0], SampleFormat::I16, &mut dither, &mut out);
+        let decoded: Vec<i32> = out
+            .chunks_exact(2)
+            .map(|c| i32::from(i16::from_le_bytes(c.try_into().unwrap())))
+            .collect();
+        for (got, want) in decoded.iter().zip([0, 32767, -32768, 32767, -32768]) {
+            assert!((got - want).abs() <= 1, "{got} is more than a step from {want}");
+        }
 
-        encode_f32_into(&[0.5, -0.5], SampleFormat::F32, &mut out);
+        for (format, bytes) in [(SampleFormat::I24, 4), (SampleFormat::I24Packed, 3)] {
+            encode_f32_into(&[0.0, 0.5, -0.5, 1.0, -2.0], format, &mut dither, &mut out);
+            let decoded: Vec<i32> = out
+                .chunks_exact(bytes)
+                .map(|c| i32::from_le_bytes([0, c[bytes - 3], c[bytes - 2], c[bytes - 1]]) >> 8)
+                .collect();
+            assert_eq!(decoded, [0, 1 << 22, -(1 << 22), 8_388_607, -8_388_608], "{format:?}");
+        }
+
+        encode_f32_into(&[0.5, -0.5], SampleFormat::F32, &mut dither, &mut out);
         assert_eq!(out, [0.5f32.to_le_bytes(), (-0.5f32).to_le_bytes()].concat());
+    }
+
+    #[test]
+    fn a_device_level_moves_within_its_range() {
+        assert_eq!(shifted_db(-6.0, -2.5, -65.0, 0.0), -8.5);
+        assert_eq!(shifted_db(-6.0, 20.0, -65.0, 0.0), 0.0, "never past the top");
+        assert_eq!(shifted_db(-60.0, -20.0, -65.0, 0.0), -65.0);
+        assert_eq!(shifted_db(-6.0, f32::INFINITY, -65.0, 0.0), -6.0, "not a level");
+        assert_eq!(shifted_db(-6.0, f32::NAN, -65.0, 0.0), -6.0);
+    }
+
+    #[test]
+    fn silence_is_not_given_a_hiss() {
+        let mut out = Vec::new();
+        encode_f32_into(&[0.0; 512], SampleFormat::I16, &mut Dither::default(), &mut out);
+        assert!(out.iter().all(|&b| b == 0));
     }
 
     #[test]
     fn candidates_try_exact_first_and_only_widen() {
         let req = StreamFormat::new(44_100, 2, SampleFormat::I16);
         let got: Vec<SampleFormat> = exclusive_candidates(req).iter().map(|f| f.format).collect();
-        assert_eq!(got, [SampleFormat::I16, SampleFormat::I24, SampleFormat::I32]);
+        assert_eq!(
+            got,
+            [SampleFormat::I16, SampleFormat::I24, SampleFormat::I24Packed, SampleFormat::I32]
+        );
 
         let req = StreamFormat::new(96_000, 2, SampleFormat::I32);
         let got = exclusive_candidates(req);
@@ -438,7 +570,14 @@ mod tests {
 
         let req = StreamFormat::new(48_000, 2, SampleFormat::F32);
         let got: Vec<SampleFormat> = exclusive_candidates(req).iter().map(|f| f.format).collect();
-        assert_eq!(got, [SampleFormat::I32, SampleFormat::I24, SampleFormat::I16]);
+        assert_eq!(
+            got,
+            [SampleFormat::I32, SampleFormat::I24, SampleFormat::I24Packed, SampleFormat::I16]
+        );
+
+        let req = StreamFormat::new(48_000, 2, SampleFormat::I24);
+        let got: Vec<SampleFormat> = exclusive_candidates(req).iter().map(|f| f.format).collect();
+        assert_eq!(got, [SampleFormat::I24, SampleFormat::I24Packed, SampleFormat::I32]);
 
         for candidate in exclusive_candidates(StreamFormat::new(44_100, 2, SampleFormat::I24)) {
             assert_eq!(candidate.sample_rate, 44_100, "rate is never negotiated away");

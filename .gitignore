@@ -4,6 +4,7 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/schemas/
 *.tsbuildinfo
+.vite/
 
 # Python tooling (tools/)
 __pycache__/
@@ -14,18 +15,29 @@ __pycache__/
 coverage/
 
 # Decompiled third-party APK source — NOT part of this project, never commit.
-Poweramp-build-1039-uni-src/
+*-build-*-uni-src/
 *.apk
 
 # Local config and secrets — credentials belong in OS storage, never in git
 .env
 .env.*
 !.env.example
+.claude/settings.local.json
+
+# Signing keys — a leaked one lets anybody publish as Auvyrix
+*.pfx
+*.p12
+*.jks
+*.keystore
+keystore.properties
 
 # Downloaded tools and installers — binaries stay out of the repository
 *.exe
 *.msi
 *.dll
+
+# Loose original of the support picture — the app uses src/lib/support/profile-pic.jpg
+/profile-pic.jpg
 
 # Editor / OS temporary files
 .vscode/

@@ -172,7 +172,7 @@ npm run tauri android build -- --apk --target aarch64
 ```
 
 The version comes from `tauri.conf.json`. Android also needs a number that only goes up, which Tauri makes as
-[major × 1,000,000 + minor × 1,000 + patch](https://v2.tauri.app/distribute/google-play/): 2.3.0 is 2003000.
+[major × 1,000,000 + minor × 1,000 + patch](https://v2.tauri.app/distribute/google-play/): 2.5.0 is 2005000.
 
 ## Checking an APK
 
@@ -184,7 +184,7 @@ The tools are in `%LOCALAPPDATA%\Android\Sdk\build-tools\<version>\`.
 | 16 KB pages | `zipalign -c -P 16 -v 4 <apk>` ends with "Verification successful" |
 | Permissions | `aapt2 dump permissions <apk>` lists those in these documents and no others |
 | Updates | Installs over the previous release with the library and settings still there |
-| Third-party notices | `THIRD_PARTY_NOTICES.md` can be read inside the app. The desktop ships it as a file beside the program |
+| Third-party notices | Settings → General → Credits opens. Its list is made for the Windows build, so Android needs one of its own |
 
 Google Play [requires 16 KB support](https://developer.android.com/guide/practices/page-sizes) from apps with native
 code. Phones that use such pages need it wherever the APK came from.

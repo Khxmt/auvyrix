@@ -55,7 +55,8 @@ created on first write.
   "audio": {
     "device_id": null,
     "exclusive": false,
-    "buffer_ms": 20
+    "buffer_ms": 20,
+    "bit_perfect": false
   },
   "library": {
     "last_folder": "C:\Users\you\Music",
@@ -177,6 +178,7 @@ created on first write.
 | `audio.device_id` | WASAPI endpoint ID, or `null` for the system default | `null` |
 | `audio.exclusive` | `true`, `false` | `false` |
 | `audio.buffer_ms` | 5–1000, clamped on load | `20` |
+| `audio.bit_perfect` | `true`, `false` | `false` |
 | `library.last_folder` | any path, or `null` | `null` |
 | `library.folders` | up to 64 paths, deduplicated | `[]` |
 | `window.close_action` | `tray`, `quit` | `tray` |
@@ -225,7 +227,8 @@ created on first write.
 `playback` is the queue's repeat and shuffle modes. They are preferences rather than list state —
 the queue's contents are session state and start empty — so the modes persist while the list
 does not. The queue is seeded from this section at startup and writes back through
-`queue_set_repeat` / `queue_set_shuffle`; an unknown repeat spelling loads as `off` rather than
+`queue_set_repeat` / `queue_set_shuffle`, and through `queue_play_list` when a library shuffle turns
+shuffle on; an unknown repeat spelling loads as `off` rather than
 failing the file, the same lenient rule every enum field here follows.
 
 `last_folder` is the directory the Folders view reopens on launch. `folders` are the roots the
@@ -557,7 +560,7 @@ than clicking its way across. The stored chain is also sent to the engine once a
 session would sit in the file doing nothing.
 
 Anything engaged takes the stream off the bit-perfect path, and the engine says so by itself —
-`dsp::DspChain::is_bypass` is one of the three conditions in `bit_perfect_active`, and it reports
+`dsp::DspChain::is_bypass` is one of the conditions in `bit_perfect_blockers`, and it reports
 false while a filter is still *ramping* back to flat as well as while one is engaged.
 ReplayGain's stage (applied by the engine ahead of the chain, so each side of a crossfade
 carries its own track's gain) joins that condition with the same settled-and-neutral rule.
@@ -565,6 +568,11 @@ carries its own track's gain) joins that condition with the same settled-and-neu
 `audio.buffer_ms` is the exclusive-mode device period. Shared mode ignores it — there the
 Windows mixer owns the period. An out-of-range value is clamped rather than rejected, the
 same field-level recovery the appearance enums get.
+
+`audio.bit_perfect` overrides `audio.exclusive` and the whole `dsp` section while it is on, and
+writes to neither, so both are as they were when it goes off. It also puts the volume slider on the
+output device; [architecture.md](architecture.md#bit-perfect-mode) has the details. Adding it did not
+bump `version`.
 
 Each is a typed enum in `src-tauri/src/settings.rs`, not a string. A value the Rust side does
 not recognise never reaches the DOM as an unknown `data-skin`, where it would silently fall
@@ -617,12 +625,13 @@ the root reads as a status page as much as a menu.
 
 | Category | Contents | State |
 |---|---|---|
+| General | language, region and clock, nickname, navigation hints, and the way to Credits | works |
 | Look and Feel | skin, theme, accent, UI gradients, library background, artist and genre banners, density, motion, app transparency, album art, window | works |
 | Visualizer | live preview, main and mini player switches, preset and cycling, blend, sensitivity, dimming, hiding the artwork, quality, frame rate | works |
 | Lyrics | show by default, follow the playing line, text size, embedded/sidecar scanning, preferred source, LRCLIB auto-search, write fetched lyrics into files | works |
 | Audio | output device, exclusive mode, buffer size, output status | works |
 | Library | music folders, rescan, index status | works |
-| Streaming | show/hide Discover, the file to play, download folder, cache size, show/hide the Radio, Podcasts and Servers pages | works; those last three pages are placeholders |
+| Streaming | show/hide Discover, the file to play, download folder, cache size and Clear, show/hide the Radio, Podcasts and Servers pages | works; those last three pages are placeholders |
 | DSP | ReplayGain (mode, preamp, clipping prevention), equaliser and preamp, tone, limiter, balance, stereo width, tempo, crossfade, indicator lamp colours | works |
 
 The sub-page is held in `ui.settingsPage` rather than in the view, because selecting Settings in
@@ -630,6 +639,28 @@ the nav rail while already inside a page must return to the root list, and the r
 `ui.go`.
 
 Phase 2 extends this screen with the Audio section; it does not build a second one.
+
+### Support
+
+The last row of General: the author's picture, a link to their Ko-fi page and a Solana address with a
+button that copies it. The address is in `src/lib/support/SupportRow.svelte`. The Ko-fi link is a name
+to the backend like the ones on the Credits page, and its address is in `credits.rs`. Nothing is sent
+anywhere until the link is opened, and none of it is a setting.
+
+### Credits
+
+Most of the licences Auvyrix's libraries are under ask for their notice to go wherever the program
+does, so the page is how that is kept to: the installer puts no notices file beside the program. It
+is opened from General, and back returns there. It holds no settings. It gives statements, the main
+libraries and what each does, the online services, the MilkDrop presets, and every library that ships
+with its licence.
+
+The list, `src/lib/credits/libraries.json`, is generated: `npm run credits` asks Cargo which crates are
+linked into the program and Vite which packages are left in the bundle, and copies each one's licence
+text. A library without a text fails the run. Its text then goes in `tools/licenses/`, from the
+library's own repository. `npm run credits -- --check` says whether the list is stale.
+
+What the main libraries are *for*, and the online services, are tables in `src/lib/credits/index.ts`.
 
 ## The one-frame cost
 

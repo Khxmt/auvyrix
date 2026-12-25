@@ -22,6 +22,8 @@ use crate::audio::ring::Consumer;
 
 pub struct FileSink {
     path: PathBuf,
+    /// Take 24 bits only in three bytes, as some USB drivers do.
+    packed: bool,
     writer: Option<std::thread::JoinHandle<Result<u64, String>>>,
     stop_flag: Arc<AtomicBool>,
     /// Streams open paused, as a device does. Draining before `play` would let
@@ -32,9 +34,10 @@ pub struct FileSink {
 }
 
 impl FileSink {
-    pub fn new(path: &Path) -> Self {
+    pub fn new(path: &Path, packed: bool) -> Self {
         Self {
             path: path.to_path_buf(),
+            packed,
             writer: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
             playing: Arc::new(AtomicBool::new(false)),
@@ -62,6 +65,14 @@ impl AudioSink for FileSink {
     ) -> Result<StreamFormat, SinkError> {
         self.stop();
         self.failed.store(false, Ordering::Relaxed);
+
+        // It stands in for an exclusive device, and those have no float.
+        let format = match requested.format {
+            SampleFormat::F32 => SampleFormat::I32,
+            SampleFormat::I24 if self.packed => SampleFormat::I24Packed,
+            exact => exact,
+        };
+        let requested = StreamFormat { format, ..requested };
 
         let mut file = File::create(&self.path).map_err(|e| SinkError::Backend(e.to_string()))?;
         write_header(&mut file, requested).map_err(|e| SinkError::Backend(e.to_string()))?;
@@ -177,6 +188,7 @@ fn write_header(file: &mut File, format: StreamFormat) -> std::io::Result<()> {
     // data is the 24-in-32 container, so it declares 32.
     let bits: u16 = match format.format {
         SampleFormat::I16 => 16,
+        SampleFormat::I24Packed => 24,
         SampleFormat::I24 | SampleFormat::I32 | SampleFormat::F32 => 32,
     };
     let tag: u16 = match format.format {
@@ -217,7 +229,7 @@ mod tests {
         let (mut producer, consumer) = ring::ring::<u8>(8192);
         producer.write(&[1, 2, 3, 4, 5, 6, 7, 8]);
 
-        let mut sink = FileSink::new(&path);
+        let mut sink = FileSink::new(&path, false);
         let negotiated = sink.start(fmt, consumer).expect("starting the file sink");
         assert_eq!(negotiated, fmt, "the file sink accepts the exact requested format");
         sink.play().expect("playing");

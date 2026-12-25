@@ -391,11 +391,21 @@ pub struct AudioSettings {
     /// the settings UI offers (`sanitize`).
     #[serde(default = "default_buffer_ms")]
     pub buffer_ms: u32,
+    /// Bit-perfect mode: exclusive output, nothing in the DSP chain, and the
+    /// level set on the device. Overrides `exclusive` and the `dsp` section
+    /// without changing either, so both come back when it is switched off.
+    #[serde(default)]
+    pub bit_perfect: bool,
 }
 
 impl Default for AudioSettings {
     fn default() -> Self {
-        Self { device_id: None, exclusive: false, buffer_ms: default_buffer_ms() }
+        Self {
+            device_id: None,
+            exclusive: false,
+            buffer_ms: default_buffer_ms(),
+            bit_perfect: false,
+        }
     }
 }
 
@@ -1711,6 +1721,7 @@ mod library_settings_tests {
                 device_id: Some("{0.0.0.00000000}.{abc}".to_string()),
                 exclusive: true,
                 buffer_ms: 50,
+                bit_perfect: true,
             },
             ..Settings::default()
         };
@@ -1723,6 +1734,7 @@ mod library_settings_tests {
             .expect("writing");
         let clamped = load_from(&path);
         assert_eq!(clamped.audio.buffer_ms, 1000);
+        assert!(!clamped.audio.bit_perfect, "off for a file that predates it");
         assert!(clamped.audio.exclusive, "clamping must not drop the sibling fields");
     }
 

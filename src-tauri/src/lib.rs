@@ -6,6 +6,7 @@
 pub mod audio;
 mod commands;
 mod commons;
+mod credits;
 mod heroes;
 pub mod library;
 pub mod os;
@@ -104,6 +105,7 @@ pub fn run() {
                 device_id: loaded.audio.device_id.clone(),
                 exclusive: loaded.audio.exclusive,
                 buffer_ms: loaded.audio.buffer_ms,
+                bit_perfect: loaded.audio.bit_perfect,
             };
             // Read before the move: the window effect is not a stylesheet, so
             // nothing in the webview can restore it. Without this a chosen
@@ -240,6 +242,9 @@ pub fn run() {
             // as the lyrics queue above, and flushed by the same pump.
             app.manage(library::tags::PendingTagWrites::default());
 
+            // The last cover found online, until the editor showing it saves.
+            app.manage(library::artwork::FoundCover::default());
+
             // The tray is what makes the close button something other than a
             // quit, so it is built before anything can be closed. A tray that
             // will not build is survived rather than fatal — but the settings
@@ -296,6 +301,8 @@ pub fn run() {
             commands::stream_search,
             commands::stream_album,
             commands::stream_conversions,
+            commands::stream_cache_size,
+            commands::stream_cache_clear,
             commands::stream_artwork,
             commands::stream_shelf,
             commands::stream_thumbnail,
@@ -303,6 +310,7 @@ pub fn run() {
             commands::jamendo_set_id,
             commands::jamendo_status,
             commands::jamendo_open_portal,
+            commands::credits_open_page,
             commands::download_start,
             commands::download_list,
             commands::download_state,
@@ -347,7 +355,6 @@ pub fn run() {
             commands::queue_next,
             commands::queue_previous,
             commands::queue_set_list,
-            commands::queue_update_item,
             commands::queue_enqueue,
             commands::queue_remove,
             commands::queue_move,
@@ -445,6 +452,17 @@ pub fn run() {
                 // of which part it is.
                 if let Some(streams) = app.try_state::<Arc<Streams>>() {
                     streams.cache.close_all();
+                }
+                // Lyrics and tag edits still waiting for their file to unload are
+                // nowhere but in memory, while the library already shows them.
+                if let Some(engine) = app.try_state::<Engine>() {
+                    let _ = engine.send(audio::engine::EngineCommand::Stop);
+                }
+                if let Some(pending) = app.try_state::<library::tags::PendingTagWrites>() {
+                    pending.flush_all();
+                }
+                if let Some(pending) = app.try_state::<library::lyrics::PendingEmbeds>() {
+                    pending.flush_all();
                 }
                 if let Some(library) = app.try_state::<Arc<Library>>() {
                     library.checkpoint();
@@ -626,10 +644,9 @@ fn spawn_state_pump(app: tauri::AppHandle) {
 /// Three transitions, all read off the same diff the pump already computes:
 ///
 /// - **Ended**: playing one tick, stopped with nothing loaded the next. The
-///   queue decides what follows — which needs the `stop_requested` flag,
-///   because the user pressing Stop produces the identical pair of
-///   snapshots. The flag lives on the queue and is set by `player_stop`. A
-///   stream that failed also stops, and is told apart by the reason it
+///   queue decides what follows — and the
+///   engine says in the snapshot when it stopped because it was told to,
+///   which is otherwise the identical pair. A stream that failed also stops, and is told apart by the reason it
 ///   carries: the queue stays on it, or one lost connection would walk the
 ///   whole list and fail every track in turn.
 /// - **Changed**: the shown track is a different file than last tick. The
@@ -637,9 +654,13 @@ fn spawn_state_pump(app: tauri::AppHandle) {
 ///   queue re-points at it and arms the hint behind it — this re-arming is
 ///   what used to need a living webview, and is why auto-advance stopped
 ///   one track past the armed one when the window was hidden.
-/// - **Looped**: same file, position restarted. Repeat-one (or a one-track
-///   repeat-all) crossed its own boundary gaplessly; the hint that carried
-///   it was consumed by the swap, so it is armed again from here.
+/// - **Crossed**: the engine counted a move onto the track it was told comes
+///   next. Usually the path changes with it; under repeat-one, a one-track
+///   repeat-all, or a song queued twice in a row it does not, and the count
+///   is the only sign. The swap consumed the hint, so it is armed again.
+/// - **Rewound**: same file, position jumped back. A seek can drop a hint
+///   that was already being mixed in, so it is armed again; the queue does
+///   not move.
 fn queue_transition(app: &AppHandle, prev: &EngineSnapshot, curr: &EngineSnapshot) {
     use queue::Advance;
 
@@ -647,11 +668,12 @@ fn queue_transition(app: &AppHandle, prev: &EngineSnapshot, curr: &EngineSnapsho
     let prev_path = prev.track.as_ref().map(|t| t.path.as_str());
     let curr_path = curr.track.as_ref().map(|t| t.path.as_str());
     let changed = curr_path.is_some() && curr_path != prev_path;
-    let looped = curr_path.is_some()
+    let crossed = curr_path.is_some() && curr.advances != prev.advances;
+    let rewound = curr_path.is_some()
         && curr_path == prev_path
-        && curr.state == audio::engine::PlayState::Playing
+        && curr.state != audio::engine::PlayState::Stopped
         && prev.position > curr.position + 1.0;
-    if !ended && !changed && !looped {
+    if !ended && !changed && !crossed && !rewound {
         return;
     }
 
@@ -660,9 +682,6 @@ fn queue_transition(app: &AppHandle, prev: &EngineSnapshot, curr: &EngineSnapsho
 
     let mut queue = queue.lock();
     if ended {
-        if queue.take_stop_requested() {
-            return;
-        }
         match queue.advance_after_end() {
             Advance::Load(path) => {
                 if let Err(e) =
@@ -679,21 +698,25 @@ fn queue_transition(app: &AppHandle, prev: &EngineSnapshot, curr: &EngineSnapsho
         }
         return;
     }
-    if changed {
-        if let Some(path) = curr_path {
+    if let Some(path) = curr_path {
+        if crossed {
+            queue.follow_boundary(path);
+        } else if changed {
             queue.sync_to_engine(path);
         }
     }
-    // Changed and looped both end here: (re-)arm whatever follows now.
+    // All three end here: (re-)arm whatever follows now.
     arm_hint(&engine, &queue);
 }
 
-/// Whether the engine went from playing a track to having finished it.
+/// Whether the engine went from playing a track to having finished it, rather
+/// than having been stopped or having failed.
 fn track_ended(prev: &EngineSnapshot, curr: &EngineSnapshot) -> bool {
     let failed = curr.stream.as_ref().is_some_and(|stream| stream.failure.is_some());
     prev.state == PlayState::Playing
         && curr.state == PlayState::Stopped
         && prev.track.is_some()
+        && !curr.stopped_by_request
         && !failed
 }
 

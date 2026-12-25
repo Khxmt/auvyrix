@@ -2,7 +2,7 @@
 
 Each phase ends with something that runs. Nothing is merged half-wired.
 
-The current build is **2.3.0**. The README's status table is this file at a glance. A phase is
+The current build is **2.5.0**. The README's status table is this file at a glance. A phase is
 ticked here when its *done when* line is true and not before, which is why 4 and 6 carry a
 sentence instead of a tick: both are mostly built, and the sentence says which part is not.
 
@@ -50,7 +50,7 @@ resampler is linear and audibly imperfect on large ratios; phase 5 replaces it.
 
 Headless: the null test renders i16/i24/i32 sources through the full engine path and hashes
 identically to the source, gapless crosses a track boundary with no sample gap, a rate change
-reopens the stream rather than stopping, and `bit_perfect_active` is asserted against each of
+reopens the stream rather than stopping, and `bit_perfect_blockers` is asserted against each of
 its conditions independently. The Audio section drives real settings — device, exclusive
 toggle, buffer size — and the status line reports what the engine actually opened.
 
@@ -66,6 +66,15 @@ the exclusive path. Run them with `AUVYRIX_EXCLUSIVE_PROBE=1` / `AUVYRIX_EXCLUSI
 The caveat is scope, not status: one endpoint, one accepted format. Other DACs, rates, and
 depths go through the same negotiation and rendering code, but they are not individually
 verified, and a given machine's answer is whatever its driver tells `IsFormatSupported`.
+
+A second endpoint, Realtek onboard audio (2026-12-24), was asked which formats it accepts and nothing
+was played: 44.1 and 48 kHz at 16 and at 24 bits, the latter both padded and packed. It refused 32-bit
+and every rate from 88.2 kHz up.
+
+Added later: bit-perfect mode, the reasons beside the badge, packed 24-bit, and dither at 16 bits. All
+of it is tested headlessly, with a stand-in for the device's volume. **Not yet tried on hardware:** the
+mode itself and the volume hand-over, packed 24-bit on a device that takes nothing else, any rate above
+48 kHz, and a device without a volume of its own.
 
 ## Phase 3 — Library ✅
 
@@ -346,7 +355,7 @@ different enough that pressing a button twice to find out which one you are in i
 interface:
 
 - **Repeat** — off, this song, or this category (the list that is playing).
-- **Shuffle** — off, songs (randomise the list that is playing), or category (a random run
+- **Shuffle** — off, songs (randomise the list that is playing), or library (a random run
   drawn from the whole library, `library_random_tracks`).
 
 Three things about it are limitations rather than choices, and are stated here instead of
@@ -364,10 +373,11 @@ being discovered:
   SQLite, so turning shuffle off afterwards means "do not shuffle the next list", not "put
   this one back".
 
-Shuffle keeps the playing track exactly where it is and permutes the rest around it, so
-turning it on does not interrupt what you are listening to, and clicking a row with shuffle
-already on plays *that* row — a shuffle that answers a click with a different track reads as a
-bug in the shuffle.
+Shuffle moves the playing track to the front and permutes the rest behind it, so turning it
+on does not interrupt what you are listening to and the whole list is still to come. (It first
+left the track where it was, so shuffling at the last track played nothing after it.) Clicking
+a row with shuffle already on plays *that* row — a shuffle that answers a click with a
+different track reads as a bug in the shuffle.
 
 ## Phase 5 — DSP ✅
 
@@ -427,7 +437,7 @@ bug in the shuffle.
   flushes the tail at EOF and before a gapless swap, so converted tracks lose nothing
   at their ends. Unit ratio is still an exact bypass.
 - **Honesty**, which is the part that matters: `DspChain::is_bypass` is a third condition in
-  `bit_perfect_active`, and it reports false while a filter is still ramping back to flat as
+  `bit_perfect_blockers`, and it reports false while a filter is still ramping back to flat as
   well as while one is engaged. A crossfade takes the claim off for the length of the
   transition. The master switch sets every stage neutral rather than skipping the chain, so a
   bypass is a bypass.
@@ -534,7 +544,7 @@ What is built:
     and a permutation plays over them, so turning shuffle off is resetting the
     permutation to the identity and edits (enqueue, remove, move) renumber it
     rather than copying a list that can drift. The phase-4 semantics carry over —
-    the playing track stays put when shuffle turns on, a clicked row plays even
+    the playing track keeps playing when shuffle turns on, a clicked row plays even
     with shuffle on, and a library-wide shuffle has no order to go back to.
   - Repeat-one is now seamless. The engine's `set_next` used to refuse the file
     already playing, on the grounds that looping it would need a rewind; a second
@@ -749,7 +759,7 @@ listening resumes where it stopped after a restart.
 
 NSIS and MSI installers, signed builds, release notes, screenshots, user documentation.
 
-The version number does not wait for this phase: **2.3.0** names the build, not a published
+The version number does not wait for this phase: **2.5.0** names the build, not a published
 release. `npm run tauri build` already produces an NSIS and an MSI installer, because that is
 configured in `tauri.conf.json` — what phase 8 adds is the signing, the release notes, the
 screenshots and the user documentation that turn a build into something to hand to someone.
@@ -764,7 +774,8 @@ built: [android/README.md](android/README.md). It has stages of its own, A0 to A
 
 - **DSD/DSF, WavPack, APE, Musepack** — no decoder in the current backend. Revisit if a
   maintained Rust crate appears, or behind an optional FFmpeg feature.
-- **ASIO** — the SDK cannot be redistributed with an open-source build.
+- **ASIO** — WASAPI exclusive already hands the driver the same samples, so it would add a second
+  backend and a licence to keep track of, and change nothing that can be heard.
 - **Fetching music from Spotify, YouTube, Deezer, Tidal and other commercial services**, directly
   or by matching their links to audio found elsewhere. It copies recordings without permission and
   in some cases means removing encryption. See [streaming.md](streaming.md#what-counts-as-a-source).

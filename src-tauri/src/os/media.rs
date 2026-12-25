@@ -158,7 +158,6 @@ fn on_button(app: &AppHandle, button: windows::Media::SystemMediaTransportContro
     } else if button == Button::Pause {
         send(app, EngineCommand::Pause);
     } else if button == Button::Stop {
-        crate::commands::request_stop(app);
         send(app, EngineCommand::Stop);
     } else if button == Button::Next {
         crate::commands::queue_step(app, 1);
@@ -347,6 +346,7 @@ mod tests {
             duration: 200.0,
             volume: 0.75,
             bit_perfect: false,
+            bit_perfect_blockers: Vec::new(),
             device_rate: 44_100,
             device_bits: 16,
             exclusive: false,
@@ -355,6 +355,8 @@ mod tests {
             peak: [0.0; 2],
             stream: None,
             track,
+            advances: 0,
+            stopped_by_request: false,
         }
     }
 

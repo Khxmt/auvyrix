@@ -29,6 +29,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::decoder::{DecodedBlock, Decoder};
+use crate::audio::dither::Dither;
 use crate::audio::resample::WindowedSincResampler;
 use encoder::{Pcm, Writer};
 
@@ -312,7 +313,7 @@ struct Sixteen {
     resampler: WindowedSincResampler,
     /// The samples need more than a shift to become 16 bits.
     dither: bool,
-    noise: u64,
+    noise: Dither,
     /// Frames read from the source.
     read: u64,
     floats: Vec<f32>,
@@ -329,7 +330,7 @@ impl Sixteen {
             dither: spec.bit_depth > 16 || !resampler.is_bypass(),
             source,
             resampler,
-            noise: 0x9E37_79B9_7F4A_7C15,
+            noise: Dither::default(),
             read: 0,
             floats: Vec::new(),
             resampled: Vec::new(),
@@ -364,27 +365,14 @@ impl Sixteen {
                     self.resampler.flush(&mut self.resampled);
                 }
             }
-            for sample in &self.resampled {
-                // Triangular noise of one step each way, so that what is
-                // rounded off becomes a steady hiss and not distortion.
-                let noise = random(&mut self.noise) - random(&mut self.noise);
-                let value = (f64::from(*sample) * 32_768.0 + noise).round();
-                self.out.push(value.clamp(-32_768.0, 32_767.0) as i16);
-            }
+            let noise = &mut self.noise;
+            self.out.extend(self.resampled.iter().map(|sample| noise.to_i16(*sample)));
             // The resampler can swallow a short block whole.
             if !self.out.is_empty() {
                 return Ok(Some(&self.out));
             }
         }
     }
-}
-
-/// From 0 to 1.
-fn random(state: &mut u64) -> f64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    (*state >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// That a lossy file has the length of its source and sounds like it. Music

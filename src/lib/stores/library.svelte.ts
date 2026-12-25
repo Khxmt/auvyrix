@@ -18,6 +18,7 @@ import { t } from '../i18n/index.svelte';
 import { ipc, IpcUnavailableError, type DuplicateGroup, type RemoveReport } from '../ipc';
 import type { Album, LibraryStats, LibraryTrack, NamedGroup, ScanProgress } from '../ipc';
 import { forgetArtwork } from '../artwork';
+import { playlist } from './playlist.svelte';
 
 /** Rows per request for a browse list.
  *
@@ -845,46 +846,42 @@ class LibraryState {
    *  file the scanner has never seen — played from the Folders view, outside
    *  every configured music folder — resolves to null, and the player falls
    *  back to no artwork rather than showing the previous track's cover. */
-  /** Re-read one file's row wherever it is on screen.
+  /** Re-read edited files wherever they are on screen.
    *
-   *  What the tag editor opened from a list needs: the edit changed the row
-   *  under a path that has not moved, and every loaded list is holding the
-   *  pre-edit copy of it. Re-fetched rather than patched from the editor's
-   *  own fields, because the row carries more than the editor shows (artwork
-   *  key, ReplayGain, format) and a hand-written patch would be the one place
-   *  the two could disagree.
+   *  What every tag and cover edit needs: the rows changed under paths that
+   *  have not moved, and each loaded list holds the pre-edit copies. Re-fetched
+   *  rather than patched from the editor's own fields, because a row carries
+   *  more than the editor shows (artwork key, ReplayGain, format) and a
+   *  hand-written patch would be the one place the two could disagree.
    *
-   *  Lists the file is not in are left alone; a list that is not loaded has
-   *  nothing to correct. */
-  refreshTrack(path: string) {
-    ipc
-      .libraryTrack(path)
-      .then((fresh) => {
-        if (fresh === null) return;
-        const swap = (rows: LibraryTrack[]) =>
-          rows.some((row) => row.path === path)
-            ? rows.map((row) => (row.path === path ? fresh : row))
-            : rows;
-        this.songs = swap(this.songs);
-        this.tracks = swap(this.tracks);
-        this.hits = swap(this.hits);
-        this.folderRows = swap(this.folderRows);
-        if (this.nowPlayingPath === path) this.nowPlaying = fresh;
-        // The edit may have brought in a year, or taken the last song of one.
-        if (this.requested.has('years')) void this.ensureYears(true);
-      })
-      .catch(ignoreOutsideTauri('library_track'));
-  }
-
-  /** Re-read the playing track’s row even when the path has not changed.
-   *
-   *  [`syncNowPlaying`] guards on the path, which is right for the engine’s
-   *  per-tick calls and stale for the tag editor: saving there changes the
-   *  row under the same path, and without this the player would keep showing
-   *  the pre-edit title and cover from the cached row. */
-  reloadNowPlaying(path: string) {
-    this.nowPlayingPath = null;
-    this.syncNowPlaying(path);
+   *  One query for all of them, since an album is edited as a whole. The browse
+   *  lists are summed over the rows, so the ones in use are asked for again;
+   *  those keep what they show until the answer is in. */
+  async tagsChanged(paths: string[]) {
+    if (paths.length === 0) return;
+    playlist.refresh();
+    try {
+      const fresh = new Map(
+        (await ipc.tracksByPaths(paths)).map((row) => [row.path.toLowerCase(), row])
+      );
+      const swap = (rows: LibraryTrack[]) =>
+        rows.some((row) => fresh.has(row.path.toLowerCase()))
+          ? rows.map((row) => fresh.get(row.path.toLowerCase()) ?? row)
+          : rows;
+      this.songs = swap(this.songs);
+      this.tracks = swap(this.tracks);
+      this.hits = swap(this.hits);
+      this.folderRows = swap(this.folderRows);
+      const playing = this.nowPlayingPath && fresh.get(this.nowPlayingPath.toLowerCase());
+      if (playing) this.nowPlaying = playing;
+    } catch (e) {
+      ignoreOutsideTauri('library_tracks_by_paths')(e);
+    }
+    if (this.requested.has('albums')) void this.ensureAlbums(true);
+    if (this.requested.has('artists')) void this.ensureArtists(true);
+    if (this.requested.has('genres')) void this.ensureGenres(true);
+    if (this.requested.has('years')) void this.ensureYears(true);
+    if (this.selection?.kind === 'artist') void this.loadArtistAlbums(this.selection.name);
   }
 
   syncNowPlaying(path: string | null) {

@@ -70,7 +70,21 @@ All backends implement one `AudioSink` trait, which makes them swappable and tes
 | `exclusive.rs` (`wasapi` crate, event-driven) | opt-in | yes, when conditions hold |
 | `file.rs` (WAV writer) | tests only | n/a — it *is* the test |
 
-`cpal` does not expose exclusive mode, so the exclusive backend talks to WASAPI directly.
+`cpal` does not expose exclusive mode, so the exclusive backend talks to WASAPI directly. Its render
+thread asks Windows for "Pro Audio" scheduling, without which a busy machine can hold it up for
+longer than a device period.
+
+An exclusive device takes the formats it takes, so the engine offers it a list. The track's own depth
+comes first, and after it only wider ones, which carry the same samples. 24-bit is offered both in
+four bytes and packed into three: they are separate formats to a driver, and some accept only one. A
+lossy track has no depth of its own and is offered 32, then 24, then 16. Nothing accepted means shared
+mode for that track, and the next one is tried again.
+
+A track follows on the open stream, without a gap, when the stream can carry it whole: the same rate,
+and no fewer bits. Otherwise the stream is reopened between the two, which is a short silence.
+
+Processed audio that ends up at 16 bits is dithered (`dither.rs`). The integer path is not processed
+and never is.
 
 ### The bit-perfect conditions
 
@@ -79,16 +93,49 @@ Reported as active only when **all** of these hold:
 1. Exclusive mode is engaged.
 2. The DSP chain is fully bypassed — EQ, tone, ReplayGain, balance, and resampling all off.
 3. `IsFormatSupported` accepted the source's exact sample rate and bit depth.
-4. The volume is at unity. Scaling a sample is modifying it, whatever the control is called.
+4. The digital level is at unity. Scaling a sample is modifying it, whatever the control is called.
 
 Then samples travel an integer path (i16/i24/i32) with no float round-trip. Exclusive mode *alone*
 does not imply bit-perfect, and Auvyrix does not claim it does.
 
 Condition 4 is worth saying out loud, because the player **starts at 75%**: out of the box, nothing
 is bit-perfect until the volume knob is turned to 100%, and the badge stays dark until it is. That
-is the engine being honest rather than the feature being broken — `bit_perfect_active` checks the
-level alongside the other three — but it does mean the shipped default and the headline feature
-pull against each other. The null test asks for unity explicitly for the same reason.
+is the engine being honest rather than the feature being broken.
+
+`bit_perfect_blockers` in `engine.rs` is where the conditions are judged. It returns the set of those
+that fail, and the claim is that the set is empty, so the badge and the reasons shown beside it are
+one value. A new stage in the signal path has to be added there.
+
+### Bit-perfect mode
+
+`audio.bit_perfect` is one switch for everything above that is the player's to decide:
+
+- Exclusive output is tried first, whatever `audio.exclusive` says.
+- The chain runs with its master switch off and no crossfade. The listener's settings are kept as
+  they are and come back into force when the mode goes off.
+- The level moves out of the samples and into the device: the volume slider turns the endpoint's own
+  volume (`output/endpoint_volume.rs`), the one the Windows volume keys turn, and follows it when
+  something else does.
+- A track of another depth gets a stream of its own, where plain exclusive mode would keep a wider one.
+
+What it cannot decide is left to the blockers: a lossy file, or a device that refuses the format.
+
+Only a **hardware** volume is used. Where the device has none, Windows does the scaling in its mixer,
+which exclusive mode bypasses, so turning that control would do nothing and the music would play at
+full level. There the slider goes on scaling samples, and "volume" is a blocker.
+
+The hand-over is made so that the level does not jump. Going in, the device is lowered by what the
+samples were being lowered by. Coming out it is raised by the same, but only once the full-level
+stream has been closed. At startup the device is left where it stands. Switching an equaliser or
+ReplayGain out can still change how loud a track is.
+
+### What it is worth
+
+Bit-perfect output is a guarantee that nothing was changed, not a promise that it sounds better. What
+can be heard is the processing it removes: the equaliser, the limiter, the Windows resampler. The
+difference between 16 and 24 bits is a noise floor near -96 dB or near -144, and either is below the
+noise of most rooms. FLAC stores at most 32-bit integers and converters resolve about 21 bits, so
+64-bit audio exists only as arithmetic inside a player.
 
 ## Testing the audio path
 
@@ -96,7 +143,8 @@ Two tests carry most of the weight:
 
 **Null test.** `file.rs` writes the post-DSP stream to WAV through the same code path a device
 would use. With DSP bypassed, the output must hash identically to the decoded source. This proves
-sample-exactness in `cargo test`, with no loopback hardware and no listening.
+sample-exactness in `cargo test`, with no loopback hardware and no listening. It is run in
+bit-perfect mode too, with every effect configured and the volume at half.
 
 **Allocation audit.** `audio/alloc_audit.rs` installs a counting global allocator in test builds.
 `assert_no_alloc` wraps the real-time path and fails if it made any allocator call — including a
@@ -179,6 +227,7 @@ src-tauri/src/
   audio/
     engine.rs    playback state machine; owns the engine thread
     decoder.rs   Symphonia wrapper; interleaved f32 blocks out
+    dither.rs    noise for the step down to 16 bits
     resample.rs  linear SRC for shared mode; a windowed-sinc replacement
                  under dsp/ is still ahead
     ring.rs      lock-free SPSC sample buffer
@@ -231,6 +280,7 @@ src-tauri/src/
   commons.rs     photos from Wikimedia Commons: asking, checking, crediting, saving
   wallpaper.rs   the photo behind the library pages
   heroes.rs      the photo of a featured artist or genre
+  credits.rs     where the links on the Credits page lead
   commands/      Tauri IPC surface (thin handlers only)
 ```
 

@@ -336,6 +336,10 @@ class SettingsState {
    *  alone is not bit-perfect. */
   exclusive = $state(false);
 
+  /** Bit-perfect mode: exclusive output, no processing, and the volume set on
+   *  the device. Also a request; `player.bitPerfect` is the result. */
+  bitPerfect = $state(false);
+
   /** Exclusive-mode device period in milliseconds. */
   bufferMs = $state(20);
 
@@ -567,6 +571,7 @@ class SettingsState {
       this.deviceId = stored.audio?.device_id ?? null;
       this.exclusive = stored.audio?.exclusive ?? false;
       this.bufferMs = stored.audio?.buffer_ms ?? 20;
+      this.bitPerfect = stored.audio?.bit_perfect ?? false;
       this.lastFolder = stored.library?.last_folder ?? null;
       this.folders = stored.library?.folders ?? [];
       // Guarded the same way, and for the same reason: a file written before
@@ -822,6 +827,11 @@ class SettingsState {
     this.persistAudio();
   }
 
+  setBitPerfect(bitPerfect: boolean) {
+    this.bitPerfect = bitPerfect;
+    this.persistAudio();
+  }
+
   setBufferMs(bufferMs: number) {
     this.bufferMs = bufferMs;
     this.persistAudio();
@@ -900,7 +910,8 @@ class SettingsState {
     return {
       device_id: this.deviceId,
       exclusive: this.exclusive,
-      buffer_ms: this.bufferMs
+      buffer_ms: this.bufferMs,
+      bit_perfect: this.bitPerfect
     };
   }
 
@@ -1046,10 +1057,11 @@ class SettingsState {
     this.persistStreaming();
   }
 
-  setStreamingCacheMb(value: number) {
+  /** Resolves when Rust has it, and has deleted what no longer fits. */
+  async setStreamingCacheMb(value: number) {
     if (this.streamingCacheMb === value) return;
     this.streamingCacheMb = value;
-    this.persistStreaming();
+    await this.persistStreaming();
   }
 
   /** Resolves when Rust has it, so that the folder it stands for can be read. */

@@ -21,7 +21,7 @@ modern, animated Svelte front end.
 
 ## Status
 
-**Version 2.3.0.** Phases 0 to 3 are done and verified on hardware. Phase 4 is built and its
+**Version 2.5.0.** Phases 0 to 3 are done and verified on hardware. Phase 4 is built and its
 browse queries are measured; its one remaining gate is a frame-rate figure nobody has watched
 yet, so the phase stays unticked. Phase 5 (DSP) and phase 6 (the Rust-side queue, saved
 playlists, mini player, tray and background playback, SMTC now-playing, global media keys and
@@ -30,9 +30,10 @@ Internet Archive, playing what is found, saving it to the library and converting
 Jamendo, out of the fifth. Radio, podcasts, the user's own
 servers and release engineering (8) are outstanding, which is the honest shape of this build: a player that browses a 50k-track library,
 plays a queue it owns in Rust, and renders bit-perfect when all four conditions hold — exclusive engaged, the DSP
-chain bypassed, the device accepting the source's exact rate and depth, and the volume at unity,
-which the shipped 75% default is not
-([the conditions in full](docs/architecture.md#the-bit-perfect-conditions)).
+chain bypassed, the device accepting the source's exact rate and depth, and the digital volume at unity,
+which the shipped 75% default is not. Bit-perfect mode in the Audio settings sees to all but the device's part
+([the conditions in full](docs/architecture.md#the-bit-perfect-conditions)). That mode is new in 2.5.0 and
+tested headlessly only: it has not yet been tried on hardware.
 
 See [`docs/roadmap.md`](docs/roadmap.md) for each phase's "done when" and what is deliberately
 carried, and [`docs/architecture.md`](docs/architecture.md) for how the halves fit together.
@@ -55,6 +56,10 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 
 **Playback**
 - Bit-perfect WASAPI exclusive output with automatic sample-rate switching
+- A bit-perfect mode that bypasses all processing and hands the volume to the device, where the device
+  has a hardware volume of its own. Whenever playback is not bit-perfect, the engine's reasons are shown
+- 24-bit output both padded and packed into three bytes, which is all that some USB devices accept
+- Dither when processed audio is output at 16 bits; untouched samples are never dithered
 - Gapless playback, including a seamless repeat-one loop
 - An explicit, editable play queue in Rust, with shuffle and repeat that persist
 - Saved playlists, with a list/grid view switch — list rows show a 2×2 mosaic and grid
@@ -81,6 +86,11 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
   columns in 1.5 dB steps, red only when a sample is driven past full scale. It reads the
   engine's output level included, timed to what is heard rather than what has been decoded,
   and metering only reads samples — it cannot take a stream off the bit-perfect path
+
+**Credits and support** — under Settings → General
+- Every library that ships, with its licence text, in a list generated from the build itself
+- A Ko-fi link and a Solana address for anyone who wants to support the project. Nothing is sent anywhere
+  until the link is opened
 
 **First run and language**
 - English (US) and Tagalog, switchable without a restart, in the tray menu as well. Error messages
@@ -164,7 +174,7 @@ Auvyrix does not fetch music from Spotify, YouTube or other commercial services;
 ### Not supported (yet)
 
 DSD/DSF, WavPack, APE, and Musepack have no decoder in the current audio backend. ASIO output is
-not planned, since its SDK cannot be redistributed with an open-source build.
+not planned: WASAPI exclusive already hands the driver the same samples.
 
 ### Hotkeys
 
@@ -214,6 +224,13 @@ python tools/gen_icons.py src-tauri/icons
 python tools/gen_breathing_logo.py   # transparent animated README logo above (GIF needs Pillow)
 ```
 
+Regenerate the Credits list after adding, removing or updating a dependency:
+
+```sh
+npm run credits               # rewrites src/lib/credits/libraries.json
+npm run credits -- --check    # only says whether it is stale
+```
+
 Before pushing, run the same checks CI runs:
 
 ```sh
@@ -242,14 +259,15 @@ build, the incremental cache for the crate is corrupt — see Troubleshooting in
 
 ## About this project
 
-Auvyrix is an **independent, clean-room implementation**. It is inspired by the category of
-player that Poweramp defined on Android — full-bleed album art, gesture-driven navigation, a
+Auvyrix is an **independent, clean-room implementation**. It is inspired by the modern hi-fi
+player category on Android — full-bleed album art, gesture-driven navigation, a
 direct-manipulation equalizer, deep output control — but it shares no code, assets, or resources
-with Poweramp or any other proprietary player. All source, icons, and artwork here are original
-and GPL-3.0 licensed, except the visualizer's engine and presets and the country flags, which are other people's work and
-credited in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Auvyrix is not affiliated with or endorsed by Max MP.
+with any proprietary player. All source, icons, and artwork here are original
+and GPL-3.0 licensed, except the visualizer's engine and presets, the country flags, and the Ko-fi and Solana logos, which are
+other people's work and credited in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Auvyrix is not affiliated with or endorsed by any proprietary player or its vendor.
 
 ## License
 
 GPL-3.0-or-later. See [`LICENSE`](LICENSE), and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
-for the visualizer and the country flags.
+for the visualizer, the country flags and the two logos. Settings → General → Credits lists every library that
+ships, with its licence.

@@ -52,7 +52,6 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `queue_play_at` | `index` | `Result<QueueSnapshot, String>` | `queue.rs` + engine |
 | `queue_next` / `queue_previous` | – | `Result<QueueSnapshot, String>` | `queue.rs` + engine |
 | `queue_set_list` | `source`, `items` | `Result<QueueSnapshot, String>` | `queue.rs` |
-| `queue_update_item` | `path`, `title`, `subtitle`, `artwork_id` | `QueueSnapshot` | `queue.rs` |
 | `queue_enqueue` / `queue_remove` / `queue_move` / `queue_clear` | `items` / `index` / `from`,`to` / – | `QueueSnapshot` | `queue.rs` |
 | `queue_set_repeat` / `queue_set_shuffle` | `repeat` / `shuffle` | `Result<QueueSnapshot, String>` | `queue.rs` + `settings.rs` |
 | `playlist_list` | – | `Result<Vec<PlaylistSummary>, String>` | `library/db.rs` |
@@ -109,6 +108,8 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `stream_search` | `source`, `query`, `cursor` | `Result<StreamPage, String>` | the source, in `stream/` |
 | `stream_album` | `key: String` | `Result<StreamAlbum, String>` | the source, in `stream/` |
 | `stream_conversions` | – | `Vec<Convert>` | `stream/convert/mod.rs` |
+| `stream_cache_size` | – | `u64` | `stream/transfer.rs` |
+| `stream_cache_clear` | – | `u64`, the bytes left | `stream/transfer.rs` |
 | `stream_artwork` | `key: String` | `Result<Option<String>, String>` | the source + `library/artwork.rs` |
 | `stream_shelf` | `source`, `shelf`, `today` | `Result<Vec<StreamItem>, String>` | the source, in `stream/` |
 | `stream_thumbnail` | `key`, `fallback` | `Result<Option<String>, String>` | the source + `stream/covers.rs` |
@@ -116,6 +117,7 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `jamendo_set_id` | `id: Option<String>` | `Result<(), String>` | `stream/jamendo.rs` + `os/credentials.rs` |
 | `jamendo_status` | – | `JamendoStatus` | `stream/jamendo.rs` |
 | `jamendo_open_portal` | – | `Result<(), String>` | `os/open.rs` |
+| `credits_open_page` | `credit: Credit` | `Result<(), String>` | `credits.rs` + `os/open.rs` |
 | `download_start` | `album`, `tracks`, `format`, `convert`, `artwork` | `Result<Added, String>` | `stream/download.rs` |
 | `download_list` | – | `Vec<Download>` | `stream/download.rs` |
 | `download_state` | – | `DownloadsState` | `stream/download.rs` |
@@ -165,7 +167,7 @@ an error on the same grounds as an unknown sort: a screen that silently showed e
 while saying it was filtered is worse than one that reports a failure.
 
 `library_random_tracks` takes no `offset` at all, which is the third way a read can relate to
-paging. It is what "shuffle category" plays: a run drawn at random from the whole library. A
+paging. It is what "shuffle library" plays: a run drawn at random from the whole library. A
 random order has no page two — an offset would re-roll the order and hand back rows the first
 page already showed — so it is one bounded request clamped to the same `MAX_ROWS`. Two thousand
 tracks is several days of music, which is longer than a sitting.
@@ -209,7 +211,7 @@ button's whole job.
 
 `queue_play_list`'s `already_shuffled` is the library-wide shuffle: the rows arrive randomised
 by SQLite, so the queue takes their order as given and records shuffle as on with nothing to
-restore. The frontend's old toggle-off-then-on dance around that call is gone.
+restore. The mode is saved, as it is when `queue_set_shuffle` turns it on. The frontend's old toggle-off-then-on dance around that call is gone.
 
 ### `library_duplicates` / `library_delete_duplicate_tracks`
 
@@ -397,22 +399,36 @@ bound-parameter limit.
 `library_auto_artwork` backs the art editor's Auto search button. It searches iTunes first (the
 artwork URL upgraded to 640×640 — the label-supplied cover, no credentials needed; a Spotify
 *API* search would need app secrets this build cannot ship), falling back to MusicBrainz via the
-Cover Art Archive at 500px. Candidates are scored on title/artist/album agreement out of 100, and
-only a score of 70+ (exact title plus artist or album) counts as confident: that match is cached,
-embedded into every track of the same album (art-only writes; the loaded file defers through
-`PendingTagWrites`), and each mate's row repointed at the new key. A weaker match writes nothing
-and returns a preview key the editor stages like a picked image, embeddable on Save via the
-`art_key` field of `library_update_tags`.
+Cover Art Archive at 500px. Candidates are scored on title/artist/album agreement out of 100. A
+match counts as confident from 70 (exact title plus artist or album), and only if it is from the
+same album when the track names one: the same song is also on compilations with covers of their own.
+A confident match is embedded into every track of the album (art-only writes; the loaded file defers
+through `PendingTagWrites`), each track's row is repointed at the new key, and `paths` lists the
+files. A track with no album tag changes alone. A weaker match writes nothing and returns a preview
+key the editor stages like a picked image, embeddable on Save via the `art_key` field of
+`library_update_tags`. The last cover found is kept in memory as it was downloaded, so that Save
+embeds the original and not the cached thumbnail.
 
-`library_track_tags` and `library_update_tags` back the main player's ⋯ tag editor.
-`library_track_tags` reads the file itself (the library row supplies only the cover key), so an
-unscanned file still shows its real tags. `library_update_tags` writes the file first when it is
-not loaded — a format that cannot hold a field fails the save with the database untouched — and
-updates the row either way. Editing the loaded track defers the file rewrite to
-`library::tags::PendingTagWrites` until the file unloads (the result's `deferred` says so),
-because rewriting a tag header under the streaming decoder would shift the audio under it; the
-state pump flushes the queue on the same transition as the lyrics embeds. Directory is reported
-read-only: moving a file is not a tag edit.
+`library_track_tags` and `library_update_tags` back the tag editors. `library_track_tags` reads the
+file itself, with any edit still waiting to be written laid over it, so an unscanned file still shows
+its real tags. `has_art` means a picture is embedded; an `artwork_id` without it is a picture in the
+folder.
+
+`library_update_tags` takes only the fields that were changed. An absent field stays as the file has
+it, and an empty text or a null number clears it. The editor shows a reading of the file (a year out
+of a full date, several artists on one line), so sending everything back would replace the original
+with the reading. A cleared field is also taken out of the file's other tags, such as the ID3v1 block
+behind an ID3v2 one, or the next scan would find it there.
+
+The file is written first when it is not loaded — a format that cannot hold a field fails the save
+with the database untouched. The new file is built beside the old one and renamed over it, so a crash
+or a full disk leaves the song as it was. The library row then follows, with the copies of its title,
+artist and cover in playlists, the history and the queue; the frontend re-reads them through
+`library.tagsChanged`. Editing the loaded track, or a file another program holds open, defers the
+file write to `library::tags::PendingTagWrites` (the result's `deferred` says so). Edits waiting for
+one file are merged. The state pump writes them when the track changes, on the same transition as the
+lyrics embeds, and the app writes what is left as it closes. A crash before then loses them from the
+file, though the library has them. Directory is reported read-only: moving a file is not a tag edit.
 
 `library_embedded_lyrics` / `library_update_embedded_lyrics` back the song-information dialog's
 Lyrics tab. The read returns the raw text (embedded tag first, then a `.lrc` sidecar) rather than
@@ -578,9 +594,10 @@ mini player's arrows call the same `queue_next` / `queue_previous` commands as t
 window's transport — restart rule included — and the frontend's `playlist` store is a mirror
 that renders what the commands return. The pump completes the loop: on a track change, a loop
 or a track ending it applies the transition to the queue and re-arms the engine's hint, so a
-hidden app advances indefinitely without a webview. The one thing the pump cannot tell apart
-is a user pressing Stop from a track ending — identical snapshots — which is why `player_stop`
-records the request on the queue first, and the pump consumes it there.
+hidden app advances indefinitely without a webview. A user pressing Stop and a track ending look
+the same from outside, so the engine marks a stop it was told to make (`stopped_by_request`,
+which is not serialised). The mark is part of the state and goes with it: when it was a flag kept
+on the queue, a Stop pressed while paused was held over and ended a later list early.
 
 Engine state arrives as **one coalesced event at approximately 60 Hz**, not as per-frame IPC and
 not as one event per field.
@@ -598,12 +615,34 @@ On the frontend, subscribe **once at the shell level** and write into the store 
 in `ipc.ts`, called from `App.svelte`. A listener per component multiplies the same payload by
 the number of mounted components and leaks on unmount.
 
-`EngineSnapshot` carries state, position, duration, volume, `bit_perfect`, `device_rate`,
-`device_bits`, `exclusive`, `device_name`, `peak`, `stream` and the track together. They travel as one object on
-purpose: split across events, the UI would render frames where the position belonged to the
+`EngineSnapshot` carries state, position, duration, volume, `bit_perfect`, `bit_perfect_blockers`, `device_rate`,
+`device_bits`, `exclusive`, `device_name`, `peak`, `stream`, `advances` and the track together.
+They travel as one object on purpose: split across events, the UI would render frames where the position belonged to the
 previous track. `device_bits`, `exclusive` and `device_name` are engine-reported facts for
 display (the settings status line, the format and device badges); none may be used to derive
 `bit_perfect` in TypeScript — that stays whatever the engine computed.
+
+`bit_perfect_blockers` says why `bit_perfect` is false. It is empty when it is true, and also when
+nothing is loaded. The frontend has words for each (`blocker.*`) and adds none of its own.
+
+| Reason | Means |
+|---|---|
+| `lossy_source` | The file is lossy, or lossless in floating point: there are no integers to pass through |
+| `exclusive_off` | Shared output, because nothing asked for exclusive |
+| `exclusive_refused` | Shared output, because the device refused exclusive for this track |
+| `volume` | The level is applied to the samples |
+| `dsp` | A stage of the chain is engaged, or still ramping to flat |
+| `replay_gain` | The same, for ReplayGain |
+| `crossfade` | Two tracks are being added together |
+| `rate`, `depth`, `channels` | The device was opened at another one than the file's |
+
+`volume` is the level in force, wherever that is. In bit-perfect mode it is the output device's own,
+which `player_set_volume` then turns, and it changes without a command when the Windows volume keys
+are used. A muted device is 0.
+
+`advances` counts the times the engine has moved on to the track it was told comes next. The
+state pump and the queue mirror read it beside the track's path, because the path does not
+change when a song is queued twice in a row, or when one loops.
 
 `device_name` is the device the stream is **actually** open on, taken from the sink rather than
 from the settings: an exclusive attempt a device refuses falls back to shared mode, and a
