@@ -8,7 +8,10 @@
 
 Free and open source · Rust + Tauri · GPL-3.0
 
-[Features](#features) · [Building](#building) · [Documentation](#documentation) · [Roadmap](docs/roadmap.md) · [License](#license)
+[![Latest release](https://img.shields.io/github/v/release/Khxmt/auvyrix?style=flat-square)](https://github.com/Khxmt/auvyrix/releases)
+[![Downloads](https://img.shields.io/github/downloads/Khxmt/auvyrix/total?style=flat-square)](https://github.com/Khxmt/auvyrix/releases)
+
+[Features](#features) · [Screenshots](#screenshots) · [Building](#building) · [Documentation](#documentation) · [Roadmap](docs/roadmap.md) · [License](#license)
 
 </div>
 
@@ -19,36 +22,20 @@ who also want an interface that doesn't look like it shipped in 2006. The audio 
 Rust with a real-time-safe output path and WASAPI exclusive-mode support; the interface is a
 modern, animated Svelte front end.
 
-## Status
+## Screenshots
 
-**Version 2.5.0.** Phases 0 to 3 are done and verified on hardware. Phase 4 is built and its
-browse queries are measured; its one remaining gate is a frame-rate figure nobody has watched
-yet, so the phase stays unticked. Phase 5 (DSP) and phase 6 (the Rust-side queue, saved
-playlists, mini player, tray and background playback, SMTC now-playing, global media keys and
-file associations) are built. Of streaming (7), the first three stages are built: searching the
-Internet Archive, playing what is found, saving it to the library and converting it. So is playing from
-Jamendo, out of the fifth. Radio, podcasts, the user's own
-servers and release engineering (8) are outstanding, which is the honest shape of this build: a player that browses a 50k-track library,
-plays a queue it owns in Rust, and renders bit-perfect when all four conditions hold — exclusive engaged, the DSP
-chain bypassed, the device accepting the source's exact rate and depth, and the digital volume at unity,
-which the shipped 75% default is not. Bit-perfect mode in the Audio settings sees to all but the device's part
-([the conditions in full](docs/architecture.md#the-bit-perfect-conditions)). That mode is new in 2.5.0 and
-tested headlessly only: it has not yet been tried on hardware.
+The full player, with a MilkDrop visualizer behind the cover carousel and the level
+meter at the right edge:
 
-See [`docs/roadmap.md`](docs/roadmap.md) for each phase's "done when" and what is deliberately
-carried, and [`docs/architecture.md`](docs/architecture.md) for how the halves fit together.
+![Auvyrix full player with the visualizer background and cover carousel](screenshots/player-visualizer.jpg)
 
-| Phase | Area | State |
-|---|---|---|
-| 0 | Project scaffold, brand system, settings and skins | done |
-| 1 | Audio engine core (decode, shared output) | done |
-| 2 | WASAPI exclusive + bit-perfect path | done |
-| 3 | Library: scan, tags, artwork, search | done |
-| 4 | Player and library UI | built; browse queries measured, frame rate not |
-| 5 | DSP: equalizer, tone, ReplayGain | done |
-| 6 | Queue, playlists, OS integration | done |
-| 7 | Streaming and downloads: open catalogues, radio, podcasts, your own server | first three of five stages built: playing, saving and converting from the Internet Archive. Jamendo built, to play only |
-| 8 | Packaging and release | planned |
+| Player with synced lyrics | Equaliser |
+|---|---|
+| ![Full player showing timed lyrics beside the cover carousel](screenshots/player-lyrics.jpg) | ![Equaliser modal with ten bands and the parametric controls](screenshots/equaliser.jpg) |
+
+| Sound settings | Albums |
+|---|---|
+| ![Sound modal with tone knobs, ReplayGain and the level meter switch](screenshots/sound.jpg) | ![Albums view with the player and lyrics over a blurred cover backdrop](screenshots/player-albums.jpg) |
 
 ## Features
 
@@ -246,6 +233,7 @@ build, the incremental cache for the crate is corrupt — see Troubleshooting in
 
 ## Documentation
 
+- [`RELEASE_NOTES.md`](RELEASE_NOTES.md) — release notes by version
 - [`docs/roadmap.md`](docs/roadmap.md) — phases 0–8, what is done, and what is deliberately carried
 - [`docs/architecture.md`](docs/architecture.md) — threading model, output backends, and the bit-perfect conditions in full
 - [`docs/streaming.md`](docs/streaming.md) — streaming: sources, how the engine is fed from a network, and saving
