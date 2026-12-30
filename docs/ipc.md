@@ -130,6 +130,7 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `set_visualizer_settings` | `visualizer: VisualizerSettings` | `Result<(), String>` | `settings.rs` |
 | `visualizer_waveform` | – | raw bytes | `audio/scope.rs` through the engine |
 | `set_background_settings` | `background: BackgroundSettings` | `Result<(), String>` | `settings.rs` |
+| `set_dsp_settings` | `dsp: DspSettings` | `Result<(), String>` | `settings.rs` + `audio/dsp/mod.rs` |
 | `wallpaper` | `next: bool` | `Result<Shown, String>` | `wallpaper.rs` |
 | `wallpaper_open_page` | – | `Result<(), String>` | `wallpaper.rs` + `os/open.rs` |
 | `set_hero_settings` | `heroes: HeroSettings` | `Result<(), String>` | `settings.rs` |
@@ -140,8 +141,8 @@ rate and depth and whether the DSP chain was genuinely bypassed. See
 | `lyrics_fetch_and_embed` | `path: String` | `LyricsFetchOutcome` | `library/lyrics.rs` + engine snapshot |
 | `library_embedded_lyrics` | `path: String` | `Result<EmbeddedLyricsInfo, String>` | `library/tags.rs` + `library/lyrics.rs` |
 | `library_update_embedded_lyrics` | `path: String`, `text: String` | `Result<EmbeddedLyricsOutcome, String>` | `library/tags.rs` + `library/lyrics.rs` |
-| `library_read_lyrics_file` | `path: String` | `Result<String, String>` | `library/lyrics.rs` (decode + bound) |
-| `library_write_lyrics_file` | `path: String`, `text: String` | `Result<(), String>` | — |
+| `library_read_lyrics_file` | `path: String` | `Result<String, String>` | `commands/mod.rs` (decode + bound) |
+| `library_write_lyrics_file` | `path: String`, `text: String` | `Result<(), String>` | `commands/mod.rs` |
 
 Library reads are paged: `limit` is clamped to 2000 rows (`MAX_ROWS`), because nothing in the UI
 needs a 50k-row payload and serialising one would jank the bridge — with two exceptions that

@@ -1,6 +1,6 @@
 /* Auvyrix design tokens.
 
-   Four independent appearance axes, each set as an attribute on <html>:
+   Independent appearance axes, each set as an attribute on <html>:
 
      data-theme    colour              dark (default) | light
      data-skin     form and motion     aurora (default) | deck | mono

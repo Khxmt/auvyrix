@@ -34,7 +34,7 @@ Three tiers. The rule that drives the design: **the output callback must never b
 | Output callback | ring consumer → device buffer | **never** |
 
 ```
- UI ──EngineCommand──▶ ┌──────────────┐  f32/i32 frames  ┌──────────────┐
+ UI ──EngineCommand──▶ ┌──────────────┐ device-format bytes ┌──────────────┐
                        │ engine thread│ ───────────────▶ │ SPSC ring    │
  UI ◀──atomics────────  │ decode + DSP │                  └──────┬───────┘
       (60Hz poll,       └──────────────┘                         │ memcpy
@@ -91,9 +91,13 @@ and never is.
 Reported as active only when **all** of these hold:
 
 1. Exclusive mode is engaged.
-2. The DSP chain is fully bypassed — EQ, tone, ReplayGain, balance, and resampling all off.
+2. The DSP chain is fully bypassed — EQ, tone, ReplayGain, limiter, balance, stereo width,
+   tempo, crossfade, and resampling all off, with no stage still ramping to flat.
 3. `IsFormatSupported` accepted the source's exact sample rate and bit depth.
 4. The digital level is at unity. Scaling a sample is modifying it, whatever the control is called.
+
+The blocker set in `engine.rs` also refuses a lossy or float source and a channel-count
+mismatch between source and device — cases the four above group under conditions 2–3.
 
 Then samples travel an integer path (i16/i24/i32) with no float round-trip. Exclusive mode *alone*
 does not imply bit-perfect, and Auvyrix does not claim it does.
@@ -210,7 +214,7 @@ size check alone lets through. Each key carries two renditions from that one dec
 thumbnail for browse screens and a 720px rendition (`<key>_720.jpg`) for the player hero, which
 renders up to 420 CSS px and read as blur upscaled from 320px. The sized path falls back to the
 thumbnail when no large file exists yet — existing libraries gain theirs on the rescan that
-`TAG_REV = 2` forces, since the scanner only touches art for files it re-reads — and the
+`TAG_REV = 4` forces, since the scanner only touches art for files it re-reads — and the
 orphan sweep recognises and reclaims both files by key. Covers shown on Discover belong to no table, so
 the sweep spares every one handed out since the app started.
 
@@ -228,13 +232,13 @@ src-tauri/src/
     engine.rs    playback state machine; owns the engine thread
     decoder.rs   Symphonia wrapper; interleaved f32 blocks out
     dither.rs    noise for the step down to 16 bits
-    resample.rs  linear SRC for shared mode; a windowed-sinc replacement
-                 under dsp/ is still ahead
+    resample.rs  Blackman windowed-sinc SRC for shared mode
     ring.rs      lock-free SPSC sample buffer
     meter.rs     output peaks, held until the audio they measure is heard
     scope.rs     the waveform being heard, for the visualiser
     alloc_audit.rs  panicking allocator the callback is audited under
     output/      AudioSink trait + backends (above)
+                 endpoint_volume.rs the device's own volume, for bit-perfect mode
     dsp/         mod.rs    the chain, its settings, and what a bypass is
                  biquad.rs RBJ sections with ramped coefficients
                  eq.rs     ten octave bands + preamp
@@ -252,7 +256,9 @@ src-tauri/src/
     scanner.rs   walk, change detection, parallel tag read, batched writes
     tags.rs      lofty wrapper; bounded, never guesses
     artwork.rs   embedded + folder art, content-hashed thumbnail cache
+    lyrics.rs    embedded + sidecar .lrc lyrics
     watcher.rs   filesystem watch, debounced into a rescan
+    bench.rs     synthetic-library measurement (cfg-gated; not shipped paths)
   stream/        see streaming.md; the other sources are planned
     mod.rs       stream keys, what a source is, and what it resolves a key to
     http.rs      bounded requests, and the pauses a source asks for

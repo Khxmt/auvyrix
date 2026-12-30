@@ -2,9 +2,9 @@
 
 Each phase ends with something that runs. Nothing is merged half-wired.
 
-The current build is **2.5.0**. The README's status table is this file at a glance. A phase is
-ticked here when its *done when* line is true and not before, which is why 4 and 6 carry a
-sentence instead of a tick: both are mostly built, and the sentence says which part is not.
+The current build is **2.5.0**. A phase is ticked here when its *done when* line is true and
+not before, which is why phase 4 carries a sentence instead of a tick: it is built, and the
+sentence says which part is not done (the frame rate has not been measured).
 
 ## Phase 0 — Scaffold ✅
 
@@ -112,8 +112,8 @@ to a path.
 *Done when:* a 50k-track library scrolls at 60 fps.
 
 **Half met, and the half that is met was measured rather than asserted.** Every bullet exists
-and the gates are green — `npm run check` is clean and the Rust suite passes 202 tests (3 more
-are ignored: the 10k/50k measurements and the real-directory tag probe). The
+and the gates are green — `npm run check` is clean and the Rust suite passes (3 tests are
+ignored: the 10k/50k measurements and the real-directory tag probe). The
 "done when" is a frame-rate claim, and the frame rate is still **not** measured: that needs a
 window, and no frame graph has been watched. The phase stays unticked until one is.
 

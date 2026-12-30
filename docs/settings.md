@@ -580,8 +580,10 @@ back to unstyled defaults with nothing in the log to explain it.
 
 ## A bad settings file must not brick the app
 
-Every failure path in `settings::load` — file missing, unreadable, truncated, invalid JSON,
-unknown enum value — logs at `warn` and returns `Settings::default()`. Startup continues.
+A missing settings file logs at `debug` and returns `Settings::default()`. An unreadable or
+invalid file logs at `warn` and returns the default. Startup continues either way. An unknown
+enum value does neither silently discarding the file nor defaulting everything: that one
+field falls back to its own default and the rest of the file survives.
 
 The reason is concrete: the alternative is an app that will not launch because of a preferences
 file, and a user with no way to fix it short of finding `%APPDATA%` themselves. A wrong skin is

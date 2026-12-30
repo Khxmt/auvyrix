@@ -55,7 +55,7 @@ Where a skin needs a different control surface it composes one from theme tokens
 
 ```css
 [data-skin="deck"] {
-  --skin-ctl-bg: color-mix(in oklab, var(--text) 8%, transparent);
+  --skin-ctl-bg: color-mix(in oklab, var(--text) 7%, transparent);
 }
 ```
 
@@ -90,7 +90,7 @@ so one set of numbers is right in both themes — bar the rim's top highlight, w
 because a raised key is lit from above however light the surface under it is. `mono` sets the four
 to `none`/`0`, which is what makes
 its transport flat; `deck` only deepens the travel. The play/pause key's own dark face
-(`--ctl-primary-bg`, `--ctl-primary-face`, `--ctl-primary-rim`, `--ctl-primary-fg`) is a *colour*
+(`--ctl-primary-bg`, `--ctl-primary-bg-hover`, `--ctl-primary-face`, `--ctl-primary-rim`, `--ctl-primary-fg`) is a *colour*
 and therefore belongs to the theme — it is deliberately dark in both, and a skin may not touch it.
 
 Two tokens sit outside the contract because they belong to other axes, and a skin overriding
@@ -213,7 +213,8 @@ reintroduced the bug.
 
 1. Write `src/lib/styles/skins/<name>.css` with a `[data-skin="<name>"]` block overriding
    only contract tokens, plus a `[data-skin="<name>"][data-density="compact"]` block with the
-   compact sizes.
+   compact sizes and a `[data-skin="<name>"][data-input="touch"]` block (after compact) with
+   the touch sizes.
 2. Import it in `global.css`, before `reduced-motion.css` — which must stay last.
 3. Add the id to `SkinId` in `src/lib/ipc.ts` (the store re-exports it).
 4. Add the id to the `SkinId` enum in `src-tauri/src/settings.rs` — an unknown skin from the

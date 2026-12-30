@@ -291,10 +291,11 @@ around. A streamed track puts a key there in place of a path:
 
 ```
 stream:archive/<item>/<file>
-stream:radio/<station uuid>
+stream:jamendo/a<album>/<track>
 ```
 
-Only `archive` exists so far. A key names the item and never a URL, because a URL can expire or move to another server and a saved
+The `archive` and `jamendo` sources exist so far; radio and podcasts are planned (phase 7d).
+A key names the item and never a URL, because a URL can expire or move to another server and a saved
 playlist must still work next year. Each part is percent-encoded. No Windows path can be mistaken
 for one: the scheme is longer than a drive letter.
 
