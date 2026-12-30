@@ -76,8 +76,15 @@ Built unless a group says otherwise. The roadmap names the phase each one belong
 
 **Credits and support** — under Settings → General
 - Every library that ships, with its licence text, in a list generated from the build itself
-- A Ko-fi link and a Solana address for anyone who wants to support the project. Nothing is sent anywhere
-  until the link is opened
+- Support is optional. On [Ko-fi](https://ko-fi.com/khxmt) nothing is sent anywhere until the link is
+  opened, or send Solana to the address below. A Solana payment cannot be taken back, so compare the
+  address character by character before sending
+  <!-- Keep in sync with SOLANA_ADDRESS in src/lib/support/SupportRow.svelte; the Ko-fi URL is the
+       "kofi" entry in src-tauri/src/credits.rs. A slip here sends someone's money to a stranger. -->
+
+  ```
+  3JKBQw2CK2kc9dieTYjkrhurBevzJyCH1tERvJkSBBbM
+  ```
 
 **First run and language**
 - English (US) and Tagalog, switchable without a restart, in the tray menu as well. Error messages
