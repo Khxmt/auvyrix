@@ -1,6 +1,6 @@
 # Contributing to Auvyrix
 
-Auvyrix is developed by its maintainer and is **not accepting pull requests or patches**.
+**Not accepting pull requests or patches at this time.**
 The pull-request feature is disabled on this repository.
 
 Bug reports are welcome as issues. Please include your Windows version, the Auvyrix
