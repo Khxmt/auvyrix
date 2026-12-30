@@ -88,10 +88,14 @@ Before pushing:
 
 ```sh
 npm run check                                        # Svelte + TypeScript
-cargo fmt --manifest-path src-tauri/Cargo.toml --all
+npm run build                                        # frontend production build
+cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test  --manifest-path src-tauri/Cargo.toml --all-targets
 ```
+
+CI runs the same set on `windows-latest` (`.github/workflows/ci.yml`) — a failure
+there is a failure here, so reproduce it locally with exactly these commands.
 
 ## The audio path is special
 
