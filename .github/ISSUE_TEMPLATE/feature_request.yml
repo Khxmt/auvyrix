@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest something Auvyrix does not do yet
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please check first whether it is already
+        built, planned, or deliberately not built — see the feature list in
+        README.md and the phases in docs/roadmap.md. Some things are out of
+        scope on purpose (for example ASIO output, and DSD/DSF, WavPack, APE,
+        and Musepack decoding, which have no decoder in the current backend).
+
+        Pull requests are not being accepted at this time (see
+        CONTRIBUTING.md), so this is a request for the maintainer to consider,
+        not the start of a patch.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do that Auvyrix currently stops you doing, or makes awkward?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you would like to happen, as specifically as you can describe it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you have considered
+      description: Workarounds you use now, or other ways this could be solved.
+  - type: checkboxes
+    id: area
+    attributes:
+      label: Area
+      options:
+        - label: Playback and output (devices, exclusive mode, bit-perfect)
+        - label: DSP (EQ, tone, ReplayGain, crossfade, resampling)
+        - label: Library (scanning, tags, artwork, search)
+        - label: Queue and playlists
+        - label: Streaming and downloads
+        - label: Interface and appearance
+        - label: Windows integration (tray, media keys, file associations)
+        - label: Something else

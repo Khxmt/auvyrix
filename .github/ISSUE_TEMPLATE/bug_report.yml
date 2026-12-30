@@ -1,0 +1,81 @@
+name: Bug report
+description: Something plays, looks, or behaves wrongly
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please include the version information and the
+        steps that reproduce the problem — without them it usually cannot be
+        worked on. Pull requests are not being accepted at this time (see
+        CONTRIBUTING.md), but bug reports are welcome.
+
+        **If this is a security problem, do not file it here.** Report it
+        privately instead — see SECURITY.md in the repository root.
+  - type: input
+    id: app-version
+    attributes:
+      label: Auvyrix version
+      description: The version number of the build you are running (for example 2.5.0).
+      placeholder: "2.5.0"
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version
+      description: Windows 10 or 11, including build number if you know it (Settings > System > About).
+      placeholder: "Windows 11, build 26100"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps, including the file format and where the track came from (local library or a streaming source).
+      placeholder: |
+        1. Open a FLAC file ...
+        2. Enable exclusive mode ...
+        3. Press play ...
+    validations:
+      required: true
+  - type: checkboxes
+    id: context
+    attributes:
+      label: Playback context
+      description: Tick everything that applies. Leave the playback section blank for a bug that is not about audio.
+      options:
+        - label: Local file from my library
+        - label: Streamed track (Internet Archive, Jamendo, or other source)
+        - label: WASAPI exclusive mode enabled
+        - label: Bit-perfect mode enabled
+        - label: DSP engaged (EQ, tone, ReplayGain, crossfade, tempo, limiter)
+  - type: input
+    id: device-format
+    attributes:
+      label: Audio device and format
+      description: Output device name, plus the track format and sample rate / bit depth if known.
+      placeholder: "Default endpoint, FLAC 44.1 kHz / 16-bit"
+  - type: textarea
+    id: log
+    attributes:
+      label: Log output
+      description: |
+        For audio problems a log helps a lot. Set `AUVYRIX_LOG=info` in the
+        environment, start Auvyrix, reproduce the problem, then paste the log
+        output here. Remove absolute paths, folder names, and anything
+        secret or personal from the log before pasting it.
+      placeholder: "Paste log output here"
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Screenshots, a small generated sample file that reproduces the problem, or related details. Do not attach copyrighted audio or credentials.

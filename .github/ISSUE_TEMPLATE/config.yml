@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/Khxmt/auvyrix/blob/main/README.md#documentation
+    about: Feature list, building, and links to the design documentation
+  - name: Roadmap
+    url: https://github.com/Khxmt/auvyrix/blob/main/docs/roadmap.md
+    about: What is built, what is planned, and what is deliberately out of scope
+  - name: Report a security vulnerability privately
+    url: https://github.com/Khxmt/auvyrix/security/advisories/new
+    about: Do not open a public issue for a security problem — see SECURITY.md
+  - name: Contributing
+    url: https://github.com/Khxmt/auvyrix/blob/main/CONTRIBUTING.md
+    about: Pull requests are not being accepted at this time; bug reports are welcome

@@ -243,7 +243,9 @@ build, the incremental cache for the crate is corrupt — see Troubleshooting in
 - [`docs/settings.md`](docs/settings.md) — the settings file, its defaults and versioning
 - [`docs/ui-skins.md`](docs/ui-skins.md) — the appearance axes and the skin token contract
 - [`docs/android/`](docs/android/README.md) — Android: the design for a phone version, not built yet
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — clean-room requirement, dev setup, and the audio-path rules
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — bug reports are welcome; pull requests are not being accepted at this time
+- [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — the community standards for this repository
+- [`SECURITY.md`](SECURITY.md) — supported versions, and how to report a vulnerability privately
 
 ## About this project
 
